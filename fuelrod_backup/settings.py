@@ -22,6 +22,7 @@ SECTIONS: dict[str, str] = {
     "pull": "Pull behaviour",
     "rclone": "rclone",
     "n8n": "n8n volume backup",
+    "monitoring": "Monitoring (Cronitor)",
 }
 
 
@@ -157,6 +158,11 @@ SETTINGS: tuple[Setting, ...] = (
     # ── n8n ──
     S("N8N_SERVICES", "n8n", "list", "n8n", "Docker services to snapshot with n8n-backup (space separated)"),
     S("SKIP_SERVICES", "n8n", "list", "", "Services n8n-backup must skip (space separated)"),
+
+    # ── monitoring ──
+    S("CRONITOR_API_KEY", "monitoring", "secret", "", "Cronitor telemetry API key (blank = no monitoring)"),
+    S("CRONITOR_URL", "monitoring", "text", "https://cronitor.link", "Cronitor telemetry base URL",
+      depends_on=("CRONITOR_API_KEY", "*")),
 )
 
 BY_KEY: dict[str, Setting] = {s.key: s for s in SETTINGS}

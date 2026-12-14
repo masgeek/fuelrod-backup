@@ -99,6 +99,8 @@ fails when it is out of date; regenerate it with `python -m fuelrod_backup.setti
 | `S3_SECRET_ACCESS_KEY` | — | S3 secret access key | `sync-init` |
 | `N8N_SERVICES` | `n8n` | Docker services to snapshot with n8n-backup (space separated) | `init --section n8n` |
 | `SKIP_SERVICES` | — | Services n8n-backup must skip (space separated) | `init --section n8n` |
+| `CRONITOR_API_KEY` | — | Cronitor telemetry API key (blank = no monitoring) | `init --section monitoring` |
+| `CRONITOR_URL` | `https://cronitor.link` | Cronitor telemetry base URL (only when `CRONITOR_API_KEY` is set) | `init --section monitoring` |
 <!-- settings:end -->
 
 Value conventions: booleans are `true`/`false`; lists are `|` separated (`PULL_EXCLUDE`, `PUSH_REMOTE`) or space

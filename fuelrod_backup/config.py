@@ -59,6 +59,8 @@ class Config:
     pull_keep_remote: int = 0      # PULL_KEEP_REMOTE — newest backups per database to leave on the server
     pull_exclude: str = ""         # PULL_EXCLUDE — globs of files pull never downloads, separated by |
     pull_remote: str = ""          # PULL_REMOTE — configured rclone remote to pull from (e.g. akilimo-bkp:)
+    cronitor_api_key: str = ""     # CRONITOR_API_KEY — telemetry key used by `exec` / scheduled jobs
+    cronitor_url: str = "https://cronitor.link"  # CRONITOR_URL — telemetry base URL
     manifest: bool = True          # MANIFEST — keep manifest.json (an index of all backups) up to date
     # Encryption at rest (age by default, gpg supported)
     encrypt: bool = False
@@ -155,6 +157,8 @@ def _load_ops(cfg: Config, get) -> None:
     """Parse RETENTION / lifecycle hooks / SIZE_WARN_RATIO from any lookup callable."""
     cfg.retention = get("RETENTION", "").strip()
     cfg.manifest = get("MANIFEST", "true").strip().lower() not in ("false", "0", "no", "off")
+    cfg.cronitor_api_key = get("CRONITOR_API_KEY", "").strip()
+    cfg.cronitor_url = get("CRONITOR_URL", "https://cronitor.link").strip() or "https://cronitor.link"
     cfg.hook_pre_backup = get("PRE_BACKUP_HOOK", "").strip()
     cfg.hook_post_backup = get("POST_BACKUP_HOOK", "").strip()
     try:

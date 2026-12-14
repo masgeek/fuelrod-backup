@@ -150,3 +150,9 @@ MSSQL_BACKUP_DIR=/var/opt/mssql/backups
 
 # ── Tools ───────────────────────────────────────────────────
 # PSQL_CMD=psql
+
+# ── Monitoring (Cronitor, https://cronitor.io) ──────────────
+# Used by `fr-bkp exec <monitor-key> -- <command>` and by `fr-bkp schedule --cronitor`: pings run / complete /
+# fail with the exit code and run time. Monitors are created by Cronitor on the first ping of a key.
+# CRONITOR_API_KEY=
+# CRONITOR_URL=https://cronitor.link

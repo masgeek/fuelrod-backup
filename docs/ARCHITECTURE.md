@@ -25,6 +25,7 @@
 | `pullhistory.py` | What was already pulled (path + size) and the last manifest fingerprint, kept in the user config folder |
 | `manifest.py` | `BASE_DIR/manifest.json`, a global index of every backup, read by `pull` instead of listing folders |
 | `quota.py` | Remote size monitoring and pruning of the oldest backups |
+| `cronitor.py` | Cronitor telemetry pings (`exec`, `schedule --cronitor`) |
 | `schedule.py` | cron / Task Scheduler entries for backup, pull, push, quota, verify, doctor |
 | `settings.py` | Registry of every config key, used by `init` (and tests) |
 | `engine_select.py` | Engine prompt shared by the interactive commands |
@@ -257,9 +258,22 @@ the protected backups is reported (exit 1), never "fixed" by deleting them.
 
 ## Scheduling
 
-`schedule.py` renders one entry per job (`# fuelrod-backup:<job>` in cron, task `fuelrod-backup-<job>` on
-Windows), so jobs are installed, listed and removed independently. The scheduled command always uses
-`--no-interactive --json` and absolute paths for the executable and config file.
+`schedule.py` renders one entry per job **and per engine** for the jobs that work on one engine (backup, pull,
+verify, doctor — see `JOBS`), never a combined entry; push and quota get a single entry. Entries are tagged
+`# fuelrod-backup:<job>[:<engine>]` in cron and named `fuelrod-backup-<job>[-<engine>]` on Windows, so jobs and
+engines are installed, listed and removed independently (the original combined backup entry is still recognised).
+Default start times of one job's engine entries are `STAGGER_MINUTES` apart. The scheduled command uses the short
+name `fr-bkp`, always with `--no-interactive --json` and absolute paths. Schedules are crontab expressions or macros
+(`normalise_cron`); `describe()` turns them into words and `cron_*` builders back the interactive wizard
+(`cli._schedule_wizard`), which only produces specs that go through the same `_schedule_entries` path as the flags.
+On Windows `_windows_schedule` maps minute/hour intervals, daily, weekly, monthly and `@reboot` to `schtasks` flags.
+
+## Cronitor
+
+`cronitor.py` pings the telemetry API (`<CRONITOR_URL>/p/<api-key>/<monitor-key>?state=run|complete|fail`). The
+`exec` command wraps a child `python -m fuelrod_backup.cli …` process: ping `run`, run, then `complete`/`fail` with the
+exit code and duration, propagating the exit code. `schedule --cronitor` builds the wrapped command lines
+(`build_command(monitor_key=…)`); keys default to `fuelrod-backup-<job>[-<engine>]`. Pings never raise.
 
 ## Locking
 
