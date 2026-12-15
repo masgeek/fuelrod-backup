@@ -1502,7 +1502,7 @@ class TestIncrementalCheck:
         adapter = self.Adapter(prereqs=[("fail", "log_bin is OFF", "")])
         adapter.check_connection = lambda: None
         adapter.list_databases = lambda: ["app"]
-        monkeypatch.setattr(cli_mod, "_engine_cfgs", lambda *a, **k: [cfg])
+        monkeypatch.setattr("fuelrod_backup.commands.incremental._engine_cfgs", lambda *a, **k: [cfg])
         monkeypatch.setattr("fuelrod_backup.adapters.get_adapter", lambda c: adapter)
         res = CliRunner().invoke(cli_mod.app, ["incremental-check"])
         assert res.exit_code == 3 and "blocked" in res.output
