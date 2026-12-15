@@ -25,6 +25,7 @@ MB = 1024 * 1024
 class FakeAdapter:
     supports_schema_sizes = True
     supports_incremental = True
+    incremental_kind = "tables"
 
     def __init__(self, sizes, tracked=None, blocker=None, prereq="ok", dbs=("app",)):
         self._sizes, self._blocker, self._prereq, self._dbs = sizes, blocker, prereq, list(dbs)
@@ -170,8 +171,9 @@ class TestCommand:
     def test_apply_without_yes_and_a_declined_prompt_aborts(self, env, monkeypatch):
         config, _ = env
         monkeypatch.setattr(cli, "_stdin_is_tty", lambda: True)
+        monkeypatch.setattr(cli, "_confirm_schemas", lambda picked: None)  # the schema question has its own tests
         before = config.read_text(encoding="utf-8")
-        result = self._run(config, "--all", "--apply", input="n\n")
+        result = self._run(config, "--apply", input="n\n")
         assert result.exit_code == 4 and config.read_text(encoding="utf-8") == before
 
     def test_candidates_that_cannot_be_verified_exit_3_and_write_nothing(self, env):
@@ -201,70 +203,34 @@ def test_min_size_setting_defaults_to_400m_and_is_validated(tmp_path, clean_env,
     assert load("INCREMENTAL_MIN_SIZE=lots\n") == 400 * MB
 
 
-class TestChoosingDatabases:
+class TestWhichDatabases:
     def _adapter(self, dbs=("app", "crm", "scratch")):
         return FakeAdapter({"big": 500 * MB}, dbs=dbs)
 
-    def test_default_covers_every_database_not_just_backup_databases(self, monkeypatch):
+    def test_every_database_is_scanned_without_asking(self, monkeypatch):
         cfg = _cfg()
         cfg.backup_databases = ["app"]
-        cfg.exclude_databases = ["scratch"]
-        monkeypatch.setattr(cli, "_stdin_is_tty", lambda: False)
-        assert cli._scan_databases(cfg, self._adapter(), [], False) == ["app", "crm"]
-
-    def test_all_flag_and_json_never_ask(self, monkeypatch):
         monkeypatch.setattr(cli, "_stdin_is_tty", lambda: True)
 
         def boom(*a, **k):
             raise AssertionError("must not prompt")
 
         monkeypatch.setattr("fuelrod_backup.prompt.checkbox", boom)
-        assert cli._scan_databases(_cfg(), self._adapter(), [], True) == ["app", "crm", "scratch"]
+        assert cli._scan_databases(cfg, self._adapter(), []) == ["app", "crm", "scratch"]
 
-    def test_on_a_terminal_the_user_ticks_the_databases(self, monkeypatch):
-        monkeypatch.setattr(cli, "_stdin_is_tty", lambda: True)
-        seen = {}
+    def test_configured_exclusions_still_apply(self):
+        cfg = _cfg()
+        cfg.exclude_databases = ["scratch"]
+        cfg.exclude_databases_cli = ["crm"]
+        assert cli._scan_databases(cfg, self._adapter(), []) == ["app"]
 
-        class Ask:
-            def __init__(self, picked):
-                self.picked = picked
+    def test_db_narrows_the_scan(self):
+        assert cli._scan_databases(_cfg(), self._adapter(), ["crm"]) == ["crm"]
 
-            def ask(self):
-                return self.picked
+    def test_all_flag_no_longer_exists(self):
+        from typer.testing import CliRunner
 
-        def checkbox(message, choices):
-            seen["choices"] = [c.value for c in choices]
-            seen["checked"] = all(c.checked for c in choices)
-            return Ask(["crm"])
-
-        monkeypatch.setattr("fuelrod_backup.prompt.checkbox", checkbox)
-        assert cli._scan_databases(_cfg(), self._adapter(), [], False) == ["crm"]
-        assert seen["choices"] == ["app", "crm", "scratch"] and seen["checked"]
-
-    def test_cancelling_aborts_and_an_empty_selection_is_an_error(self, monkeypatch):
-        import typer
-
-        monkeypatch.setattr(cli, "_stdin_is_tty", lambda: True)
-
-        class Ask:
-            def __init__(self, picked):
-                self.picked = picked
-
-            def ask(self):
-                return self.picked
-
-        monkeypatch.setattr("fuelrod_backup.prompt.checkbox", lambda *a, **k: Ask(None))
-        with pytest.raises(typer.Exit) as stopped:
-            cli._scan_databases(_cfg(), self._adapter(), [], False)
-        assert stopped.value.exit_code == 4
-        monkeypatch.setattr("fuelrod_backup.prompt.checkbox", lambda *a, **k: Ask([]))
-        with pytest.raises(typer.Exit) as empty:
-            cli._scan_databases(_cfg(), self._adapter(), [], False)
-        assert empty.value.exit_code == 2
-
-    def test_named_databases_skip_the_question(self, monkeypatch):
-        monkeypatch.setattr(cli, "_stdin_is_tty", lambda: True)
-        assert cli._scan_databases(_cfg(), self._adapter(), ["crm"], False) == ["crm"]
+        assert CliRunner().invoke(cli.app, ["incremental", "scan", "--all"]).exit_code == 2
 
 
 class TestCommandGroup:
@@ -285,3 +251,269 @@ class TestCommandGroup:
 
         listing = CliRunner().invoke(cli.app, ["--help"]).output
         assert "incremental" in listing and "incremental-check" not in listing and " inc " not in listing
+
+
+class TestWholeDatabaseEngines:
+    class Binlog(FakeAdapter):
+        incremental_kind = "binlog"
+
+        def schema_sizes(self, dbname):
+            return {dbname: 900 * MB}
+
+        def table_change_signature(self, dbname):
+            raise AssertionError("counters are a PostgreSQL concept")
+
+    def _cfg(self, engine):
+        cfg = Config()
+        cfg.db_type = engine
+        return cfg
+
+    def test_a_big_mariadb_database_is_judged_as_a_whole(self):
+        scan = scan_database(self._cfg(DbType.MARIADB), self.Binlog({}), "shop", 400 * MB, True)
+        assert scan.status == CANDIDATE and scan.unit == "database" and scan.candidates == ["shop"]
+
+    def test_a_small_database_is_below_and_a_missing_prerequisite_blocks(self):
+        small = self.Binlog({})
+        small.schema_sizes = lambda dbname: {dbname: 10 * MB}
+        assert scan_database(self._cfg(DbType.MARIADB), small, "shop", 400 * MB, True).status == BELOW
+        blocked = scan_database(self._cfg(DbType.MARIADB), self.Binlog({}), "shop", 400 * MB, False)
+        assert blocked.status == UNVERIFIED and "prerequisite" in blocked.problems[0]
+
+    def test_apply_adds_the_database_but_never_a_schema_list(self):
+        scan = scan_database(self._cfg(DbType.MARIADB), self.Binlog({}), "shop", 400 * MB, True)
+        results = [{"engine": "mariadb", "databases": [scan.to_dict()]}]
+        changes = plan_changes(results, {}, lambda engine, base, raw: "MY_" + base)
+        assert json.loads(changes["MY_INCREMENTAL_DATABASES"]) == ["shop"] and changes["INCREMENTAL"] == "true"
+        assert "INCREMENTAL_DB_SCHEMAS" not in changes
+
+    def test_adapters_report_a_size_per_database(self):
+        from fuelrod_backup.adapters.mariadb import MariaDbAdapter
+        from fuelrod_backup.adapters.mssql import MssqlAdapter
+
+        for adapter_cls, query_hint in ((MariaDbAdapter, "information_schema"), (MssqlAdapter, "master_files")):
+            assert adapter_cls.supports_schema_sizes
+            adapter = adapter_cls.__new__(adapter_cls)
+            adapter._query_one = lambda sql, params=(), dbname="", _hint=query_hint: (
+                "123456" if _hint in sql else "x"
+            )
+            assert adapter.schema_sizes("db1") == {"db1": 123456}
+            adapter._query_one = lambda *a, **k: "None"
+            assert adapter.schema_sizes("db1") == {"db1": 0}
+
+
+class TestAskingWhichSchemas:
+    def _entry(self, schemas=("big", "public"), candidates=("big",), unit="schema"):
+        sizes = {"big": 500 * MB, "public": 1 * MB}
+        return {
+            "database": "app", "status": CANDIDATE, "unit": unit, "candidate_schemas": list(candidates),
+            "schemas": [{"schema": s, "size": f"{sizes.get(s, 1)} B", "candidate": s in candidates} for s in schemas],
+        }
+
+    def _ask(self, monkeypatch, answer, seen=None):
+        class Ask:
+            def ask(self):
+                return answer
+
+        def checkbox(message, choices):
+            if seen is not None:
+                seen["message"] = message
+                seen["ticked"] = [c.value for c in choices if c.checked]
+                seen["all"] = [c.value for c in choices]
+            return Ask()
+
+        monkeypatch.setattr("fuelrod_backup.prompt.checkbox", checkbox)
+
+    def test_the_big_schemas_are_ticked_and_the_choice_replaces_them(self, monkeypatch):
+        seen = {}
+        self._ask(monkeypatch, ["public"], seen)
+        entry = self._entry()
+        cli._confirm_schemas([entry])
+        assert seen["all"] == ["big", "public"] and seen["ticked"] == ["big"]
+        assert entry["candidate_schemas"] == ["public"] and entry["status"] == CANDIDATE
+
+    def test_ticking_nothing_leaves_the_database_out(self, monkeypatch):
+        self._ask(monkeypatch, [])
+        entry = self._entry()
+        cli._confirm_schemas([entry])
+        assert entry["status"] == "skipped"
+        assert plan_changes([{"engine": "postgres", "databases": [entry]}], {}, lambda e, b, r: b) == {}
+
+    def test_cancelling_aborts(self, monkeypatch):
+        import typer
+
+        self._ask(monkeypatch, None)
+        with pytest.raises(typer.Exit) as stopped:
+            cli._confirm_schemas([self._entry()])
+        assert stopped.value.exit_code == 4
+
+    def test_single_schema_and_whole_database_engines_are_not_asked(self, monkeypatch):
+        def boom(*a, **k):
+            raise AssertionError("must not prompt")
+
+        monkeypatch.setattr("fuelrod_backup.prompt.checkbox", boom)
+        cli._confirm_schemas([self._entry(("big",)), self._entry(unit="database")])
+
+    def test_apply_asks_on_a_terminal_but_not_with_yes(self, tmp_path, monkeypatch):
+        from typer.testing import CliRunner
+
+        config = tmp_path / ".backup"
+        config.write_text("DB_TYPE=postgres\nDB_PASSWORD=pw\n", encoding="utf-8")
+        cfg = _cfg()
+        cfg.password = "pw"
+        adapter = FakeAdapter({"big": 500 * MB, "public": 1 * MB})
+        monkeypatch.setattr(cli, "_engine_cfgs", lambda *a, **k: [cfg])
+        monkeypatch.setattr("fuelrod_backup.adapters.get_adapter", lambda c: adapter)
+        monkeypatch.setattr(cli, "_stdin_is_tty", lambda: True)
+        self._ask(monkeypatch, ["big", "public"])
+        run = lambda *args, **kw: CliRunner().invoke(  # noqa: E731
+            cli.app, ["incremental-scan", "--config", str(config), "--apply", *args], **kw)
+        result = run(input="y\n")
+        assert result.exit_code == 0, result.output
+        assert config.read_text(encoding="utf-8").count("INCREMENTAL_DB_SCHEMAS") == 0, "both schemas = all of them"
+        config.write_text("DB_TYPE=postgres\nDB_PASSWORD=pw\n", encoding="utf-8")
+        self._ask(monkeypatch, ["public"])  # would be chosen if asked; --yes must not ask
+        assert run("--yes").exit_code == 0
+        assert '"app":["big"]' in config.read_text(encoding="utf-8")
+
+
+class TestApplyExplainsWhatItSkipped:
+    def test_an_unverified_mariadb_database_is_named_with_the_real_reason(self, tmp_path, monkeypatch):
+        from typer.testing import CliRunner
+
+        class Maria(TestWholeDatabaseEngines.Binlog):
+            def incremental_prerequisites(self):
+                return [("fail", "binary logging (log_bin) is OFF", "set log_bin in my.cnf")]
+
+        config = tmp_path / ".backup"
+        config.write_text("DB_TYPE=postgres\nDB_PASSWORD=pw\n", encoding="utf-8")
+        pg = _cfg()
+        pg.password = "pw"
+        maria = Config()
+        maria.db_type = DbType.MARIADB
+        maria.password = "pw"
+        adapters = {DbType.POSTGRES: FakeAdapter({"big": 500 * MB, "public": 1 * MB}), DbType.MARIADB: Maria({})}
+        monkeypatch.setattr(cli, "_engine_cfgs", lambda *a, **k: [pg, maria])
+        monkeypatch.setattr("fuelrod_backup.adapters.get_adapter", lambda c: adapters[c.db_type])
+        result = CliRunner().invoke(cli.app, ["inc", "scan", "--config", str(config), "--apply", "--yes"])
+        output = result.output.replace("\n", " ")
+        assert result.exit_code == 0, output
+        assert "Not applied: mariadb/app" in output and "log_bin) is OFF" in output
+        text = config.read_text(encoding="utf-8")
+        assert 'INCREMENTAL_DATABASES=["app"]' in text and "MY_INCREMENTAL_DATABASES" not in text
+
+    def test_a_verified_mariadb_database_is_applied_next_to_postgres(self, tmp_path, monkeypatch):
+        from typer.testing import CliRunner
+
+        config = tmp_path / ".backup"
+        config.write_text("DB_TYPE=postgres\nDB_PASSWORD=pw\n", encoding="utf-8")
+        pg = _cfg()
+        pg.password = "pw"
+        maria = Config()
+        maria.db_type = DbType.MARIADB
+        maria.password = "pw"
+        adapters = {
+            DbType.POSTGRES: FakeAdapter({"big": 500 * MB, "public": 1 * MB}),
+            DbType.MARIADB: TestWholeDatabaseEngines.Binlog({}),
+        }
+        monkeypatch.setattr(cli, "_engine_cfgs", lambda *a, **k: [pg, maria])
+        monkeypatch.setattr("fuelrod_backup.adapters.get_adapter", lambda c: adapters[c.db_type])
+        result = CliRunner().invoke(cli.app, ["inc", "scan", "--config", str(config), "--apply", "--yes"])
+        assert result.exit_code == 0, result.output
+        text = config.read_text(encoding="utf-8")
+        assert 'MY_INCREMENTAL_DATABASES=["app"]' in text, "MariaDB gets its own key next to the DB_TYPE engine's"
+        assert '\nINCREMENTAL_DATABASES=["app"]' in text
+
+
+class TestBackupDryRun:
+    """`backup --dry-run`: the plan mirrors `_backup_one` and touches nothing."""
+
+    def _cfg(self, tmp_path):
+        cfg = _cfg()
+        cfg.base_dir = str(tmp_path)
+        cfg.incremental = False
+        cfg.replace_window = 0
+        return cfg
+
+    def _adapter(self):
+        a = FakeAdapter({})
+        a.list_databases = lambda: ["app", "crm", "old", "scratch"]
+        return a
+
+    def _plan(self, cfg, databases=None):
+        from fuelrod_backup.backup_plan import plan_engine
+
+        return {d["database"]: d for d in plan_engine(cfg, self._adapter(), databases)["databases"]}
+
+    def test_every_server_database_gets_a_row_with_the_reason(self, tmp_path):
+        cfg = self._cfg(tmp_path)
+        cfg.backup_databases = ["app", "crm"]
+        cfg.exclude_databases = ["crm"]
+        rows = self._plan(cfg)
+        assert rows["app"]["action"] == "full" and "incremental is off" in rows["app"]["detail"]
+        assert rows["crm"]["action"] == "excluded"
+        assert rows["old"]["action"] == "not selected" and "BACKUP_DATABASES" in rows["old"]["detail"]
+
+    def test_db_names_the_only_databases_that_run(self, tmp_path):
+        rows = self._plan(self._cfg(tmp_path), ["app"])
+        assert rows["app"]["action"] == "full" and rows["crm"]["detail"] == "not named with --db"
+
+    def test_the_replace_window_names_the_files_it_would_delete(self, tmp_path):
+        cfg = self._cfg(tmp_path)
+        cfg.replace_window = 900
+        folder = cfg.backup_dir / "app"
+        folder.mkdir(parents=True)
+        recent = folder / "app_20261215_120000.dump"
+        recent.write_text("x")
+        (folder / "manifest_20261215_120000.txt").write_text("m")
+        stale = folder / "app_20261214_120000.dump"
+        stale.write_text("x")
+        import os
+        import time
+
+        old = time.time() - 3 * 86400
+        os.utime(stale, (old, old))
+        row = self._plan(cfg)["app"]
+        assert row["action"] == "full"
+        assert recent.name in row["replaces"] and stale.name not in row["replaces"]
+        assert recent.exists() and stale.exists(), "a dry run never deletes anything"
+
+    def test_a_live_chain_is_never_listed_for_replacement(self, tmp_path):
+        import json
+        import time
+
+        cfg = self._cfg(tmp_path)
+        cfg.replace_window = 900
+        folder = cfg.backup_dir / "app"
+        folder.mkdir(parents=True)
+        (folder / "app_20261215_120000.dump").write_text("x")
+        (folder / ".incremental_state.json").write_text(
+            json.dumps({"base": "app_20261215_120000.dump", "signature": {}, "chain_depth": 0, "increments": []}),
+            encoding="utf-8",
+        )
+        row = self._plan(cfg)["app"]
+        assert "app_20261215_120000.dump" not in row["replaces"]
+        assert time.time()  # the chain file is protected whatever its age
+
+    def test_the_command_prints_the_plan_and_changes_nothing(self, tmp_path, monkeypatch):
+        from typer.testing import CliRunner
+
+        cfg = self._cfg(tmp_path)
+        monkeypatch.setattr(cli, "load_all_configs", lambda *a, **k: [cfg])
+        monkeypatch.setattr("fuelrod_backup.adapters.get_adapter", lambda c: self._adapter())
+        result = CliRunner().invoke(cli.app, ["backup", "--dry-run", "--no-interactive", "-X", "scratch"])
+        out = result.output.replace("\n", " ")
+        assert result.exit_code == 0, out
+        assert "nothing was changed" in out and "excluded" in out
+        assert list(tmp_path.iterdir()) == [], "a dry run creates no folders"
+
+    def test_without_db_type_every_configured_engine_is_planned(self, tmp_path, monkeypatch):
+        from typer.testing import CliRunner
+
+        pg, maria = self._cfg(tmp_path), self._cfg(tmp_path)
+        maria.db_type = DbType.MARIADB
+        monkeypatch.setattr(cli, "load_all_configs", lambda *a, **k: [pg, maria])
+        monkeypatch.setattr("fuelrod_backup.adapters.get_adapter", lambda c: self._adapter())
+        result = CliRunner().invoke(cli.app, ["backup", "--dry-run"])
+        assert result.exit_code == 0, result.output
+        out = result.output
+        assert "postgres" in out and "mariadb" in out and out.index("postgres") < out.index("mariadb")

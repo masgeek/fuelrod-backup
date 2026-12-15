@@ -251,15 +251,17 @@ class TestBinlogCoordinates:
 
 
 class TestBinlogBaseDump:
-    def _run(self, tmp_path, monkeypatch, fail: tuple[str, ...] = ()):
+    def _run(self, tmp_path, monkeypatch, fail: tuple[str, ...] = (), client_help: str = "source-data master-data"):
         a = _mariadb()
         a._cfg.incremental = True
         seen: list[list[str]] = []
 
         def fake_run(cmd, **kwargs):
+            if "--help" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout=client_help.encode(), stderr=b"")
             seen.append(cmd)
             if any(flag in cmd for flag in fail):
-                raise subprocess.CalledProcessError(1, cmd)
+                raise subprocess.CalledProcessError(1, cmd, stderr=b"mysqldump: unknown variable 'x'\n")
             kwargs["stdout"].write(b"-- dump\n")
 
         monkeypatch.setattr("fuelrod_backup.adapters.mariadb.subprocess.run", fake_run)
@@ -275,6 +277,32 @@ class TestBinlogBaseDump:
     def test_old_server_falls_back_to_master_data(self, tmp_path, monkeypatch):
         seen = self._run(tmp_path, monkeypatch, fail=("--source-data=2",))
         assert "--master-data=2" in seen[-1]
+
+    def test_an_old_client_is_never_sent_the_new_flag(self, tmp_path, monkeypatch):
+        """The client's --help decides, so `unknown variable 'source-data=2'` is never printed."""
+        seen = self._run(tmp_path, monkeypatch, client_help="--master-data[=#]")
+        assert len(seen) == 1 and "--master-data=2" in seen[0]
+        assert not any("--source-data=2" in cmd for cmd in seen)
+
+    def test_a_client_with_only_the_new_flag_is_not_sent_the_old_one(self, tmp_path, monkeypatch):
+        seen = self._run(tmp_path, monkeypatch, client_help="--source-data[=#]")
+        assert len(seen) == 1 and "--source-data=2" in seen[0]
+
+    def test_the_client_is_probed_once(self, tmp_path, monkeypatch):
+        a = _mariadb()
+        a._cfg.incremental = True
+        probes: list[list[str]] = []
+
+        def fake_run(cmd, **kwargs):
+            if "--help" in cmd:
+                probes.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, stdout=b"source-data", stderr=b"")
+            kwargs["stdout"].write(b"-- dump\n")
+
+        monkeypatch.setattr("fuelrod_backup.adapters.mariadb.subprocess.run", fake_run)
+        for name in ("a", "b"):
+            a.backup_db(name, tmp_path / f"{name}.sql", include_schemas=[], exclude_schemas=[])
+        assert len(probes) == 1
 
     def test_no_coordinates_still_takes_a_full_dump(self, tmp_path, monkeypatch):
         seen = self._run(
@@ -2007,3 +2035,98 @@ class TestReplaceRecentBackups:
         _t.sleep(1.1)
         third = _backup_one("app", cfg, a)
         assert second.exists() and third.exists() and files is not None
+
+
+class TestDisabledEngines:
+    def _config(self, tmp_path, extra=""):
+        f = tmp_path / ".backup"
+        f.write_text(
+            "BASE_DIR=" + str(tmp_path / "bk").replace("\\", "/") + "\n"
+            "PG_USERNAME=u\nPG_PASSWORD=p\nMY_USERNAME=u\nMY_PASSWORD=p\nMS_USERNAME=u\nMS_PASSWORD=p\n" + extra,
+            encoding="utf-8",
+        )
+        return f
+
+    def test_a_disabled_engine_is_left_out_but_its_settings_stay(self, tmp_path, clean_env):
+        from fuelrod_backup.config import load_all_configs
+
+        f = self._config(tmp_path, 'DISABLED_ENGINES=["mssql"]\n')
+        assert [c.db_type.value for c in load_all_configs(f)] == ["postgres", "mariadb"]
+        assert "MS_USERNAME=u" in f.read_text(encoding="utf-8")
+
+    def test_the_environment_wins_over_the_file(self, tmp_path, clean_env, monkeypatch):
+        from fuelrod_backup.config import load_all_configs
+
+        f = self._config(tmp_path, 'DISABLED_ENGINES=["mssql"]\n')
+        monkeypatch.setenv("DISABLED_ENGINES", '["postgres","mariadb"]')
+        assert [c.db_type.value for c in load_all_configs(f)] == ["mssql"]
+
+    def test_every_engine_disabled_stops_with_exit_2(self, tmp_path, clean_env):
+        from fuelrod_backup.config import load_all_configs
+
+        f = self._config(tmp_path, 'DISABLED_ENGINES=["postgres","mariadb","mssql"]\n')
+        with pytest.raises(SystemExit) as stopped:
+            load_all_configs(f)
+        assert stopped.value.code == 2
+
+    def test_the_default_db_type_cannot_be_a_disabled_engine_but_db_type_still_can(self, tmp_path, clean_env):
+        from fuelrod_backup.config import load_config
+
+        f = self._config(tmp_path, 'DB_TYPE=mssql\nDISABLED_ENGINES=["mssql"]\n')
+        with pytest.raises(SystemExit) as stopped:
+            load_config(f)
+        assert stopped.value.code == 2
+        assert load_config(f, db_type_override="mssql").db_type.value == "mssql"
+
+    def test_validation_rejects_unknown_engines(self):
+        from fuelrod_backup.config import parse_disabled_engines
+        from fuelrod_backup.settings import BY_KEY, normalise
+
+        assert parse_disabled_engines('["MSSQL", "mssql"]') == ["mssql"]
+        with pytest.raises(ValueError):
+            normalise(BY_KEY["DISABLED_ENGINES"], '["oracle"]')
+
+    def test_the_engine_prompt_does_not_offer_disabled_engines(self, tmp_path, clean_env):
+        from fuelrod_backup.config import load_config
+        from fuelrod_backup.engine_select import candidate_engines
+
+        f = self._config(tmp_path, 'DISABLED_ENGINES=["mssql"]\n')
+        cfg = load_config(f)
+        assert "mssql" not in candidate_engines(cfg, f)
+
+
+class TestInitReplaceStep:
+    cli = __import__("fuelrod_backup.cli", fromlist=["x"])
+
+    class Q:
+        def __init__(self, confirm, text):
+            self._c, self._t = confirm, text
+
+        def confirm(self, *a, **k):
+            return type("A", (), {"ask": lambda s: self._c})()
+
+        def text(self, *a, **k):
+            return type("A", (), {"ask": lambda s: self._t})()
+
+    def test_yes_writes_the_flag_and_the_window(self, tmp_path):
+        f = tmp_path / ".backup"
+        f.write_text("DB_TYPE=postgres\n", encoding="utf-8")
+        self.cli._init_replace_window(self.Q(True, "30m"), f)
+        text = f.read_text(encoding="utf-8")
+        assert "BACKUP_REPLACE=true" in text and "BACKUP_REPLACE_WINDOW=30m" in text and "DB_TYPE=postgres" in text
+
+    def test_a_bad_answer_is_rejected_then_the_default_is_kept(self, tmp_path):
+        f = tmp_path / ".backup"
+        f.write_text("DB_TYPE=postgres\n", encoding="utf-8")
+        self.cli._init_replace_window(self.Q(True, "soon"), f)
+        text = f.read_text(encoding="utf-8")
+        assert "BACKUP_REPLACE=true" in text and "BACKUP_REPLACE_WINDOW" not in text
+
+    def test_no_leaves_a_fresh_file_alone_and_turns_an_existing_setting_off(self, tmp_path):
+        f = tmp_path / ".backup"
+        f.write_text("DB_TYPE=postgres\n", encoding="utf-8")
+        self.cli._init_replace_window(self.Q(False, ""), f)
+        assert f.read_text(encoding="utf-8") == "DB_TYPE=postgres\n"
+        f.write_text("BACKUP_REPLACE=true\nBACKUP_REPLACE_WINDOW=20m\n", encoding="utf-8")
+        self.cli._init_replace_window(self.Q(False, ""), f)
+        assert "BACKUP_REPLACE=false" in f.read_text(encoding="utf-8")
