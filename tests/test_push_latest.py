@@ -95,11 +95,11 @@ class TestPushLatestUpload:
         patch_rclone(monkeypatch, lambda args, timeout=0: (0, "", ""))
         return cfg, seen
 
-    def test_default_uploads_only_the_latest_three(self, tmp_path, monkeypatch):
+    def test_default_uploads_only_the_most_recent_backup(self, tmp_path, monkeypatch):
         cfg, seen = self._setup(tmp_path, monkeypatch)
         run_sync(cfg, interactive=False, remote="s3:b/x", delete_local=False)
-        assert seen["count"] == 3
-        assert sorted(seen["listed"]) == [f"postgres/app/app_{i}.dump" for i in (1, 2, 3)]
+        assert seen["count"] == 1
+        assert seen["listed"] == ["postgres/app/app_1.dump"]
         assert "--include" not in seen["args"]
 
     def test_latest_flag_overrides_config_and_zero_means_all(self, tmp_path, monkeypatch):
@@ -113,7 +113,7 @@ class TestPushLatestUpload:
         cfg, _seen = self._setup(tmp_path, monkeypatch)
         run_sync(cfg, interactive=False, remote="s3:b/x", delete_local=True)
         left = sorted(p.name for p in (tmp_path / "backups" / "postgres" / "app").iterdir())
-        assert left == ["app_4.dump", "app_5.dump"]
+        assert left == ["app_2.dump", "app_3.dump", "app_4.dump", "app_5.dump"]
 
     def test_temp_file_list_is_cleaned_up(self, tmp_path, monkeypatch):
         cfg, seen = self._setup(tmp_path, monkeypatch)
@@ -126,7 +126,7 @@ class TestPushLatestUpload:
         _load_pull(cfg, lambda key, default="": {"PUSH_LATEST": "5"}.get(key, default))
         assert cfg.push_latest == 5
         _load_pull(cfg, lambda key, default="": {"PUSH_LATEST": "junk"}.get(key, default))
-        assert cfg.push_latest == 3
+        assert cfg.push_latest == 1
 
 
 class TestDeleteLocalDefault:

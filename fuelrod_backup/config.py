@@ -59,7 +59,7 @@ class Config:
     push_delete_local: bool = True # PUSH_DELETE_LOCAL — delete local files after a successful push (false = keep them)
     push_include: list[str] = field(default_factory=list)  # PUSH_INCLUDE — globs push uploads (empty = all)
     pull_include: list[str] = field(default_factory=list)  # PULL_INCLUDE — globs pull downloads (empty = all)
-    push_latest: int = 3           # PUSH_LATEST — newest backups per database to upload (0 = all)
+    push_latest: int = 1           # PUSH_LATEST — newest backups per database to upload (0 = all)
     push_remote: str = ""          # PUSH_REMOTE — configured rclone remote (e.g. akilimo-bkp:/in); beats REMOTE
     pull_delete_remote: bool = False  # PULL_DELETE_REMOTE — delete server files after they are safely pulled
     pull_keep_remote: int = 0      # PULL_KEEP_REMOTE — newest backups per database to leave on the server
@@ -263,9 +263,9 @@ def _load_pull(cfg: Config, get) -> None:
     cfg.push_include = split_globs(get("PUSH_INCLUDE", ""))
     cfg.pull_include = split_globs(get("PULL_INCLUDE", ""))
     try:
-        cfg.push_latest = max(0, int(get("PUSH_LATEST", "3")))
+        cfg.push_latest = max(0, int(get("PUSH_LATEST", "1")))
     except ValueError:
-        cfg.push_latest = 3
+        cfg.push_latest = 1
 
 
 def _load_encryption(cfg: Config, get) -> None:
