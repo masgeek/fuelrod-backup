@@ -72,8 +72,17 @@ fuelrod-backup restore
 
 ```text
 fuelrod-backup init [OPTIONS]
-fuelrod-backup init incremental [OPTIONS]
-fuelrod-backup init databases [OPTIONS]
+fuelrod-backup init connection    [OPTIONS]
+fuelrod-backup init storage       [OPTIONS]
+fuelrod-backup init backup        [OPTIONS]
+fuelrod-backup init incremental   [OPTIONS]
+fuelrod-backup init databases     [OPTIONS]
+fuelrod-backup init encryption    [OPTIONS]
+fuelrod-backup init notifications [OPTIONS]
+fuelrod-backup init quota         [OPTIONS]
+fuelrod-backup init monitoring    [OPTIONS]
+fuelrod-backup init n8n           [OPTIONS]
+fuelrod-backup init rclone        [OPTIONS]
 fuelrod-backup list       [OPTIONS]
 fuelrod-backup test       [OPTIONS]
 fuelrod-backup backup     [OPTIONS]
@@ -123,6 +132,27 @@ on (for example `ENCRYPT_*` when `ENCRYPT=false`) are skipped; answers are valid
 written; clearing an answer removes the key; everything else in the file is left alone.
 
 ### `test`
+#### Focused `init` commands
+
+Each one asks only about one feature and merges the answers into the config file (`--output PATH`; `--db-type` where a
+setting needs the server). Together they cover every setting.
+
+| Command | Configures |
+|---|---|
+| `init connection` | engine, host, port, credentials, Docker/service, timeout, `MSSQL_BACKUP_DIR`, dump/restore client paths |
+| `init storage` | `BASE_DIR`, compression, manifest, `KEEP_DAYS`, `KEEP_LAST`, `RETENTION` |
+| `init backup` | `PRE_BACKUP_HOOK`, `POST_BACKUP_HOOK`, `SIZE_WARN_RATIO` |
+| `init incremental` | incremental on/off, chain length, which databases per engine |
+| `init databases` | which databases to back up, per engine |
+| `init encryption` | `ENCRYPT*` |
+| `init notifications` | `NOTIFY_*` |
+| `init push` / `init pull` | destination or source remote, then optionally the `PUSH_*` / `PULL_*` tuning |
+| `init sync` | S3 / generic rclone remote |
+| `init quota` | `PUSH_QUOTA*` |
+| `init monitoring` | Cronitor |
+| `init n8n` | n8n services |
+| `init rclone` | `RCLONE_CMD` |
+
 
 Validate the connection and print the resolved config, **for every configured engine** (`PG_*` / `MY_*` / `MS_*`
 keys, or just `DB_TYPE`). Use `--db-type` to test one. Exits 1 if any connection fails; with `--json` and several

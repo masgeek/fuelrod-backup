@@ -1191,7 +1191,8 @@ def init_config(
     (retention, hooks, notifications, encryption, push/pull, quota, rclone, n8n). Re-running it only
     changes what you answer; every other line of the file is kept.
 
-    Subcommands configure one feature: `init incremental`.
+    Subcommands configure one feature: connection, storage, backup, incremental, databases, encryption,
+    notifications, push, pull, sync, quota, monitoring, n8n, rclone.
     """
     if ctx is not None and ctx.invoked_subcommand is not None:
         return
@@ -1366,9 +1367,12 @@ def _ask_setting(q, setting, current: str | None, db_lookup=None) -> str | None:
 
 def _run_advanced(
     q, output: Path, sections: list[str] | None,
-    only_keys: set[str] | None = None, db_type: str | None = None,
+    only_keys: set[str] | None = None, db_type: str | None = None, title: str | None = None,
 ) -> None:
-    """Walk the advanced setting groups and merge the answers into the config file."""
+    """Walk the advanced setting groups and merge the answers into the config file.
+
+    *title* prints one heading instead of one per group (used by the focused `init <feature>` commands).
+    """
     from . import settings as st
     from .config import _parse_env_file
 
@@ -1397,9 +1401,13 @@ def _run_advanced(
     values = dict(existing_raw)
     changes: dict[str, str] = {}
     removals: set[str] = set()
-    for name in sections:
+    if title:
         console.print()
-        console.rule(f"[bold cyan]{st.SECTIONS[name]}[/]")
+        console.rule(f"[bold cyan]{title}[/]")
+    for name in sections:
+        if not title:
+            console.print()
+            console.rule(f"[bold cyan]{st.SECTIONS[name]}[/]")
         for setting in st.in_section(name):
             if only_keys is not None and setting.key not in only_keys:
                 continue
@@ -2360,6 +2368,7 @@ def pull_init(
         output = user_config_dir() / ".backup"
     _save_pull_source(q, output.resolve())
 
+    _run_extras(q, output.resolve(), "pull", "Pull behaviour")
 
 @init_app.command("push")
 def push_init(
@@ -2376,6 +2385,54 @@ def push_init(
         output = user_config_dir() / ".backup"
     _save_remote_target(q, output.resolve(), "PUSH")
 
+    _run_extras(q, output.resolve(), "push", "Push behaviour")
+
+
+def _run_extras(q, output: Path, name: str, title: str) -> None:
+    """After choosing a destination, offer that feature's tuning settings (include globs, latest, ...)."""
+    from . import settings as st
+
+    if not q.confirm(f"Also review the {name} tuning settings?", default=False).ask():
+        return
+    _run_advanced(q, output, [name], only_keys=set(st.INIT_EXTRAS[name]), title=title)
+
+
+def _register_init_feature(name: str, title: str, keys: tuple[str, ...]) -> None:
+    """Add `init <name>`: ask only that feature's settings and merge them into the config file."""
+
+    def command(
+            output: Annotated[
+                Path,
+                typer.Option("--output", "-o", help="Path for the config file.", dir_okay=False),
+            ] = None,
+            db_type: Annotated[
+                str | None,
+                typer.Option("--db-type", "-t", help="Engine to use when a setting needs the server."),
+            ] = None,
+    ) -> None:
+        from . import prompt as q
+        from . import settings as st
+        from .config import user_config_dir
+
+        _validate_db_type(db_type)
+        if output is None:
+            output = user_config_dir() / ".backup"
+        groups = list(dict.fromkeys(st.BY_KEY[k].group for k in keys))
+        _run_advanced(q, output.resolve(), groups, only_keys=set(keys), db_type=db_type, title=title)
+
+    command.__name__ = f"init_{name}"
+    command.__doc__ = f"{title}: {len(keys)} setting{'s' if len(keys) != 1 else ''}, without the full init wizard."
+    init_app.command(name)(command)
+
+
+def _register_init_features() -> None:
+    from . import settings as st
+
+    for _name, (_title, _keys) in st.INIT_COMMANDS.items():
+        _register_init_feature(_name, _title, _keys)
+
+
+_register_init_features()
 
 @app.command("n8n-backup")
 def n8n_backup_cmd(
