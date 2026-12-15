@@ -86,12 +86,13 @@ fuelrod-backup migrate    [OPTIONS]
 fuelrod-backup n8n-backup  [OPTIONS]
 fuelrod-backup n8n-restore [OPTIONS]
 fuelrod-backup sync        [OPTIONS]
-fuelrod-backup sync-init   [OPTIONS]
+fuelrod-backup init sync   [OPTIONS]
 fuelrod-backup remotes     [OPTIONS]
+fuelrod-backup purge       [OPTIONS]
 fuelrod-backup pull        [OPTIONS]
-fuelrod-backup pull-init   [OPTIONS]
+fuelrod-backup init pull   [OPTIONS]
 fuelrod-backup push        [OPTIONS]   (alias of sync)
-fuelrod-backup push-init   [OPTIONS]
+fuelrod-backup init push   [OPTIONS]
 fuelrod-backup quota       [OPTIONS]
 fuelrod-backup schedule    [OPTIONS]
 fuelrod-backup exec        KEY -- COMMAND
@@ -106,7 +107,7 @@ Wizard to generate a `.backup` config file.
 Re-running it on an existing file is safe: the wizard only updates the keys it asks about (in place) and keeps every
 other line — `RETENTION`, `NOTIFY_*`, `ENCRYPT_*`, `PULL_*` / `PUSH_*`, hooks, your comments. The previous file is saved
 as `.backup.bak`. The one exception is deselecting an engine in multi-engine mode, which removes that engine's
-connection keys. `sync-init`, `pull-init` and `push-init` merge the same way.
+connection keys. `init sync`, `init pull` and `init push` merge the same way.
 
 - `--output, -o PATH` — output path (default: `.backup`)
 - `--list, -l` — list **every** setting with its current value, default, description and the command that sets it
@@ -117,7 +118,7 @@ connection keys. `sync-init`, `pull-init` and `push-init` merge the same way.
 - `--advanced` — skip the connection wizard and pick the groups to review from a list
 
 The main wizard ends by offering the pull/push remotes and the advanced settings, so every key of `.backup.example` can be
-set from `init` (`pull-init`, `push-init` and `sync-init` cover the remotes). Settings that only matter when another one is
+set from `init` (`init pull`, `init push` and `init sync` cover the remotes). Settings that only matter when another one is
 on (for example `ENCRYPT_*` when `ENCRYPT=false`) are skipped; answers are validated; values equal to the default are not
 written; clearing an answer removes the key; everything else in the file is left alone.
 
@@ -268,7 +269,8 @@ engine and recorded in `.incremental_state.json`:
 | MariaDB / MySQL | `<db>_<ts>_inc.sql` — binary-log events since the base (`mysqlbinlog`) | base, then each `_inc.sql` in order |
 
 To limit incremental backups to some databases, set `INCREMENTAL_DATABASES` to a JSON list
-(`INCREMENTAL_DATABASES=["app","crm"]`; blank means every database) or pass `--incremental-db app
+(`INCREMENTAL_DATABASES=["app","crm"]`; blank means every database; the lists are per engine, so use
+`PG_` / `MY_` / `MS_INCREMENTAL_DATABASES` for engines other than `DB_TYPE`) or pass `--incremental-db app
 --incremental-db crm` to `backup`. All other databases get a full dump each run, and a database taken
 off the list has its old chain released so it ages out normally. `fuelrod-backup init --section backup`
 lists the databases on the server and keeps the JSON list in your config file for you.
@@ -342,6 +344,19 @@ before anything is created.
 - `--db-type, -t` — engine; asked when several are available
 - `--config, -c PATH`
 
+### `purge`
+
+Delete local backups under `BASE_DIR`: `--older-than DAYS`, `--keep-last N` (newest N per database kept) or `--all`.
+`--older-than` and `--keep-last` combine, so a backup goes only if it is old enough **and** outside the newest N.
+Scope it with `--engine` and `--db` (repeatable). Files of a live incremental chain are kept unless `--all`.
+
+It shows what will go and asks for confirmation (default no, exit code 4); `--yes` skips the prompt, which is required
+with `--json` or without a terminal, and `--dry-run` only previews. Deleting is permanent and covers backups that were
+never synced, so check `list` first. Remote copies are not touched; limit those with `quota` or `sync --days`.
+Manifests are removed with their backups, and `manifest.json` is refreshed.
+
+- `--config, -c PATH`, `--json`
+
 ### `remotes`
 
 List the rclone remotes available on this host with their backend type (`s3`, `drive`, `sftp`, …) and which settings
@@ -351,30 +366,33 @@ flagged `missing`. Secrets are never shown. Supports `--json`.
 
 - `--config, -c PATH`
 
-### `sync-init`
+### `init sync`
 
 Configure the off-site `sync`/`push` remote without running the full `init` wizard: a guided S3 setup (writes the
-rclone remote and the `S3_*` keys) or a generic rclone remote spec (`REMOTE`). `pull-init` and `push-init` choose
+rclone remote and the `S3_*` keys) or a generic rclone remote spec (`REMOTE`). `init pull` and `init push` choose
 the rclone remotes / folders used by `pull` and `push`. All three merge into the existing config file.
 
 - `--output, -o PATH` — config file to update
 
 ### `init databases`
 
-Choose which databases `backup` covers when `--db` is not given: tick them from the server's list and they are
-stored as a JSON list in `BACKUP_DATABASES` (`BACKUP_DATABASES=["app","crm"]`; blank means every database).
-`backup --db NAME` (repeatable) still overrides it for a single run, and the interactive picker pre-ticks the
-configured names. Names that no longer exist on the server are skipped with a warning.
+Choose, **per engine**, which databases `backup` covers when `--db` is not given. It asks which engines to configure
+(PostgreSQL, MariaDB, SQL Server — the ones with backups, credentials or `DB_TYPE`), lists each engine's databases from
+its own server and stores the choice as a JSON list in that engine's key: `PG_BACKUP_DATABASES`, `MY_BACKUP_DATABASES`
+or `MS_BACKUP_DATABASES`. The plain `BACKUP_DATABASES` is the shorthand for the `DB_TYPE` engine only and is ignored for
+other engines; a blank list means every database. `backup --db NAME` (repeatable) still overrides it for one run, the
+interactive picker pre-ticks the configured names, and names missing from the server are skipped with a warning.
 
 - `--output, -o PATH` — config file to update
-- `--db-type, -t` — engine whose databases are listed
+- `--db-type, -t` — configure just this engine
 
 ### `init incremental`
 
 Configure incremental backups without the full `init` wizard: turn `INCREMENTAL` on or off, set
-`INCREMENTAL_KEEP`, and tick which databases use incremental backups. The databases are listed from the
-server (typed by hand when it is unreachable) and stored as a JSON list in `INCREMENTAL_DATABASES`.
-Existing keys are merged, never rewritten.
+`INCREMENTAL_KEEP`, then tick, **per engine**, which databases use incremental backups. Each engine's databases are
+listed from its own server (typed by hand when it is unreachable) and stored as a JSON list in `PG_` / `MY_` /
+`MS_INCREMENTAL_DATABASES` (plain `INCREMENTAL_DATABASES` is the shorthand for the `DB_TYPE` engine). Existing keys are
+merged, never rewritten.
 
 - `--output, -o PATH` — config file to update
 - `--db-type, -t` — engine whose databases are listed
@@ -516,7 +534,7 @@ folder (`pull-history.json`). So if `push` (or you) removes the local copy, the 
   refuses to run on a directory that has none (use `--engine NAME` to override).
 - `PULL_REMOTE` (config) — the remote to pull from by default, so a plain `pull` works (cron-friendly). Order:
   `--remote`, then `PULL_REMOTE`, then `REMOTE` / `S3_*`. `PUSH_REMOTE` is the same for `sync` / `push`.
-- `pull-init` / `push-init` — pick one of your configured rclone remotes (`rclone listremotes`), enter the path
+- `init pull` / `init push` — pick one of your configured rclone remotes (`rclone listremotes`), enter the path
   inside it, and optionally test the connection. They write `PULL_REMOTE` / `PUSH_REMOTE` to your config file,
   and `init` offers to run them at the end.
 - `--rclone PATH` / `RCLONE_CMD` (config) — rclone executable to use when it is not on `PATH`, e.g. `D:/tools/rclone.exe`.
@@ -578,7 +596,7 @@ deleted only after a successful upload.
   any selected incremental dump). Default `PUSH_LATEST=3`; `0` uploads every file. Only the uploaded files are
   deleted locally.
 - `PUSH_REMOTE` (config) — destination(s) to upload to by default, `|`-separated. `push` is an alias of `sync`, and
-  `push-init` sets it interactively: pick rclone remotes or a local folder (for example your OneDrive folder), and
+  `init push` sets it interactively: pick rclone remotes or a local folder (for example your OneDrive folder), and
   add as many as you like (`init` offers it too).
 - `--rclone PATH` — rclone executable to use
 - `--verbose, -v` — show every rclone command (credentials masked) and its log live: each file copied, skipped or
