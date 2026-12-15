@@ -1,0 +1,191 @@
+name: CI
+
+# Stages:  lint → (test ‖ integration)
+#   lint         ruff, the gate for everything below
+#   test         unit tests on every supported Python
+#   integration  real PostgreSQL + MariaDB service containers
+
+on:
+  push:
+    branches:
+        - '**'
+    # Only run when something the package or its tests depend on changed.
+    paths:
+      - "fuelrod_backup/**"
+      - "tests/**"
+      - "pyproject.toml"
+      - "poetry.lock"
+      - "poetry.toml"
+      # Doc tests compare README, docs/ and .backup.example with the code, so edits there must run CI too.
+      - "README.md"
+      - "docs/**"
+      - ".backup.example"
+      - ".github/workflows/ci.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.15"
+
+      - name: Install Poetry
+        uses: snok/install-poetry@v1
+        with:
+          virtualenvs-in-project: true
+
+      - name: Cache virtualenv
+        uses: actions/cache@v6
+        with:
+          path: .venv
+          key: venv-lint-${{ runner.os }}-${{ hashFiles('poetry.lock') }}
+
+      - name: Install dependencies
+        run: poetry install
+
+      - name: Lint with ruff
+        run: poetry run ruff check .
+
+  test:
+    name: Test (Python ${{ matrix.python-version }})
+    needs: [ lint ]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: [ "3.13", "3.14", "3.15" ]
+    concurrency:
+      group: test-py${{ matrix.python-version }}-${{ github.head_ref || github.ref_name }}
+      cancel-in-progress: true
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install Poetry
+        uses: snok/install-poetry@v1
+        with:
+          virtualenvs-in-project: true
+
+      - name: Cache virtualenv
+        uses: actions/cache@v6
+        with:
+          path: .venv
+          key: venv-${{ matrix.python-version }}-${{ runner.os }}-${{ hashFiles('poetry.lock') }}
+
+      - name: Install dependencies
+        run: poetry install
+
+      - name: Run tests
+        run: poetry run pytest -v --tb=short --junitxml=test-results.xml
+
+      - name: Smoke-test CLI entry point
+        run: poetry run fuelrod-backup --help
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-results-py${{ matrix.python-version }}
+          path: test-results.xml
+          retention-days: 1
+
+  integration:
+    name: Integration (real databases)
+    needs: [ lint ]
+    runs-on: ubuntu-latest
+    concurrency:
+      group: integration-${{ github.head_ref || github.ref_name }}
+      cancel-in-progress: true
+
+    services:
+      postgres:
+        image: postgres:18  # keep in step with the postgresql-client major installed below
+        env:
+          POSTGRES_PASSWORD: it-password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+      mariadb:
+        image: mariadb:13
+        env:
+          MARIADB_ROOT_PASSWORD: it-password
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "healthcheck.sh --connect --innodb_initialized"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+    env:
+      IT_PG_HOST: 127.0.0.1
+      IT_PG_PORT: "5432"
+      IT_PG_USER: postgres
+      IT_PG_PASSWORD: it-password
+      IT_MY_HOST: 127.0.0.1
+      IT_MY_PORT: "3306"
+      IT_MY_USER: root
+      IT_MY_PASSWORD: it-password
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Install database client tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends postgresql-client mariadb-client
+          pg_dump --version
+          mariadb-dump --version
+
+      - name: Install Poetry
+        uses: snok/install-poetry@v1
+        with:
+          virtualenvs-in-project: true
+
+      - name: Cache virtualenv
+        uses: actions/cache@v6
+        with:
+          path: .venv
+          key: venv-it-${{ runner.os }}-${{ hashFiles('poetry.lock') }}
+
+      - name: Install dependencies
+        run: poetry install
+
+      - name: Run integration tests
+        run: poetry run pytest tests/integration -v --tb=short --junitxml=integration-results.xml
+
+      - name: Upload integration results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: integration-results
+          path: integration-results.xml
+          retention-days: 1
