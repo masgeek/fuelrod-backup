@@ -40,6 +40,7 @@
 | `restoretest.py` | `verify --restore-test`: restore the newest backups into a throwaway database |
 | `fileutil.py` | gunzip helper, human-readable sizes, empty-folder removal |
 | `procenv.py` | Minimal subprocess environments |
+| `backup_plan.py` | `backup --dry-run`: per database, whether the next backup is a full dump, an increment or skipped, and which earlier full backups the replace window would delete |
 | `incremental_scan.py` | Finds big schemas (`INCREMENTAL_MIN_SIZE`), verifies they can be backed up incrementally and plans the config changes `incremental scan --apply` writes |
 | `incremental_check.py` | Readiness of databases for incremental backups: engine prerequisites (adapter hooks) plus the state of each backup chain |
 | `pull_select.py` | Interactive choice for `pull --pick`: which databases and which of their backups to download |

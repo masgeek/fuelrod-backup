@@ -440,15 +440,26 @@ before anything is created.
 
 ### Finding what to back up incrementally (`incremental scan`)
 
-`fuelrod-backup incremental scan` sizes (short form `inc scan`; the old `incremental-scan` still works) every PostgreSQL schema (tables, materialized views, indexes and TOAST) and
-marks those at or above `INCREMENTAL_MIN_SIZE` (default `400M`, or `--min-size 2G`) as candidates. Each candidate
-database is then verified: `track_counts` is on, nothing blocks incremental backups, and the big schemas have tables
-with change counters. Without `--apply` it only reports.
+`fuelrod-backup incremental scan` (short form `inc scan`; the old `incremental-scan` still works) finds what is big
+enough to deserve incremental backups. Candidates are those at or above `INCREMENTAL_MIN_SIZE` (default `400M`, or
+`--min-size 2G`):
+
+- **PostgreSQL:** every user schema is sized (tables, materialized views, indexes and TOAST), because increments can
+  be limited to chosen schemas.
+- **MariaDB and SQL Server:** increments cover the whole database, so each database is sized and judged as a whole
+  (MariaDB: data plus indexes; SQL Server: data files).
+
+Each candidate database is then verified. The engine's prerequisites must hold (PostgreSQL `track_counts`, MariaDB
+binary logging and `mariadb-binlog`, SQL Server differentials), nothing may block incremental backups, and for
+PostgreSQL the big schemas need tables with change counters. Without `--apply` it only reports.
 
 With `--apply` the verified candidates are written to the config file: `INCREMENTAL=true`, the database added to
-`INCREMENTAL_DATABASES` (the `PG_` form in a multi-engine file) and its big schemas to `INCREMENTAL_DB_SCHEMAS`.
-Existing entries are kept, a `.bak` of the file is left, and re-running changes nothing. It asks first, or use `--yes`
-to run unattended. Exit 3 means there were candidates but none could be verified (nothing is written); 4 means the
+`INCREMENTAL_DATABASES` (the `PG_` / `MY_` / `MS_` form in a multi-engine file) and, for PostgreSQL, its big schemas
+to `INCREMENTAL_DB_SCHEMAS`.
+Existing entries are kept, a `.bak` of the file is left, and re-running changes nothing. On a terminal it asks,
+for each PostgreSQL database with more than one schema, which schemas increments should track (the big ones are
+ticked; tick none to leave the database out), then asks to confirm. With `--yes` (or no terminal) it takes the big
+schemas without asking, so it can run unattended. Exit 3 means there were candidates but none could be verified (nothing is written); 4 means the
 confirmation was declined. The first backup after applying is a full dump. `init incremental` asks for
 `INCREMENTAL_MIN_SIZE`.
 
@@ -469,6 +480,32 @@ are deleted, as long as the base reached a destination:
   times. Older readers ignore the extra field.
 
 Restoring still needs the base and increments on disk: `pull` them first.
+
+### Switching an engine off (`DISABLED_ENGINES`)
+
+`DISABLED_ENGINES=["mssql"]` (a JSON list of `postgres`, `mariadb`, `mssql`; `init connection` offers a checkbox)
+turns an engine off while keeping its `PG_` / `MY_` / `MS_` settings in the file. Multi-engine commands
+(`--all-engines`, `doctor`, `incremental check`/`scan`, `backup --dry-run`) skip it and say so. It also stops the
+default `DB_TYPE` engine from being picked and removes it from the interactive engine prompt. `--db-type NAME`
+still reaches a disabled engine for a one-off run. If every configured engine is disabled the command stops with
+exit code 2. Remove the entry to switch the engine back on.
+
+### Previewing a backup (`--dry-run`)
+
+`fuelrod-backup backup --dry-run` covers every configured engine (`--db-type NAME` narrows it to one), lists every
+database on each server and says what the next run would do with it, without dumping, deleting or writing anything:
+
+| Plan | Meaning |
+|---|---|
+| `full` | a full dump, with the reason (incremental off, not on the incremental list, no chain yet, chain full) |
+| `increment` | an increment on the current base (PostgreSQL also says how many tables changed) |
+| `skip` | an incremental database with no changes since its last backup |
+| `excluded` | left out by `BACKUP_EXCLUDE_DATABASES` / `--exclude-db` |
+| `not selected` | not in `BACKUP_DATABASES`, or not named with `--db` |
+
+The *Replaces* column names the earlier full backups the replace window (`BACKUP_REPLACE`, `--replace`) would delete
+once the new one finishes; files of a live incremental chain are never listed. It honours `--db`, `--exclude-db`,
+`--incremental-db`, `--replace` / `--replace-within` and `--json`, and exits 1 only when no engine could be planned.
 
 ### Replacing repeated backups
 
