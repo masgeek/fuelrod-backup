@@ -4,7 +4,8 @@
 
 | Module | Responsibility |
 |--------|---------------|
-| `cli.py` | Typer app — all command entry points |
+| `cli.py` | Typer app, callback and command registration (the entry point) |
+| `commands/` | One module per command group (command bodies, wizards, helpers); `commands/common.py` holds the shared option definitions, console and `_fail` / `_enable_json` / `_stdin_is_tty` helpers |
 | `config.py` | Config parsing, three-layer merge, auto-discovery |
 | `adapters/` | Engine implementations (postgres, mariadb, mssql) |
 | `backup.py` | Backup wizard, execution, retention cleanup |

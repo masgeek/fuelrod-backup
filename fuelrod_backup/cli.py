@@ -8,13 +8,27 @@ from pathlib import Path
 from typing import Annotated
 
 import typer
-from rich.console import Console
 from rich.panel import Panel
 
+from .commands.common import (
+    _CONFIG_OPT,
+    _DB_TYPE_OPT,
+    _DOCKER_OPT,
+    _JSON_OPT,
+    _RCLONE_OPT,
+    _VERBOSE_OPT,
+    _apply_docker_override,
+    _enable_json,
+    _engine_cfgs,
+    _fail,
+    _stdin_is_tty,
+    _validate_db_type,
+    console,
+)
 from .config import Config, DbType, load_all_configs, load_config
 from .engine_select import load_config_choosing_engine as _choose_cfg
 from .notify import EXIT_ABORTED, EXIT_FAILURE, EXIT_USAGE, EXIT_VERIFY_FAILED
-from .output import emit, enable_json, error, json_enabled, register, warn
+from .output import emit, error, json_enabled, warn
 
 _VERSION = _pkg_version("fuelrod-backup")
 
@@ -70,55 +84,6 @@ def _main(
     _enable_json(as_json)
     if ctx.invoked_subcommand is None:
         ctx.invoke(backup, as_json=as_json)  # bare `fuelrod-backup` / `fr-bkp` is the same as `backup`
-console = register(Console())
-
-# Reusable option definitions
-_CONFIG_OPT = typer.Option("--config", "-c", help="Path to .backup or .env config file.", exists=True, dir_okay=False)
-_DOCKER_OPT = typer.Option("--docker/--no-docker", help="Override USE_DOCKER from config (highest priority).")
-_VERBOSE_OPT = typer.Option(
-    "--verbose", "-v", count=True,
-    help="Show every rclone command and file as it happens (-v), or rclone's debug output (-vv).",
-)
-_RCLONE_OPT = typer.Option("--rclone", help="Path to the rclone executable, e.g. D:/tools/rclone.exe (RCLONE_CMD).")
-_DB_TYPE_OPT = typer.Option("--db-type", "-t", help="Database engine: postgres | mariadb | mssql.")
-_JSON_OPT = typer.Option(
-    "--json",
-    help="Emit a machine-readable JSON document on stdout instead of human output.",
-)
-
-
-def _enable_json(as_json: bool) -> bool:
-    """
-    Switch the process into JSON output mode; returns whether it is active.
-
-    Sticky by design: a global `--json` before the subcommand must not be undone
-    by a subcommand that defaults to False, so this only ever turns the mode on.
-    """
-    if as_json:
-        enable_json(True)
-    return json_enabled()
-
-
-def _apply_docker_override(cfg, use_docker: bool | None) -> None:
-    """Apply --docker/--no-docker CLI flag if explicitly provided."""
-    if use_docker is not None:
-        cfg.use_docker = use_docker
-
-
-def _fail(msg: str, code: int) -> None:
-    """Report a fatal message on stderr and exit with the contract's code."""
-    if json_enabled():
-        error(msg)
-    else:
-        console.print(f"[bold red]ERROR:[/] {msg}")
-    raise typer.Exit(code=code)
-
-
-def _validate_db_type(db_type: str | None) -> None:
-    if db_type is not None and db_type.lower() not in (e.value for e in DbType):
-        _fail(f"Unknown --db-type '{db_type}'. Choose: postgres, mariadb, mssql", EXIT_USAGE)
-        raise typer.Exit(code=1)
-
 
 @app.command()
 def backup(
@@ -494,17 +459,6 @@ def _apply_incremental_dbs(cfg, names: list[str], schemas: list[str] | None = No
         cfg.incremental = True
         cfg.incremental_schemas = list(dict.fromkeys(schemas))
         cfg.incremental_schema_map = {}  # the flag applies to every database, whatever the config says per database
-
-
-def _engine_cfgs(config_file: Path | None, db_type: str | None, use_docker: bool | None = None) -> list:
-    """One config per configured engine, or just *db_type* when given. Never prompts."""
-    if db_type is not None:
-        cfgs = [load_config(config_file, db_type_override=db_type)]
-    else:
-        cfgs = load_all_configs(config_file)
-    for c in cfgs:
-        _apply_docker_override(c, use_docker)
-    return cfgs
 
 
 @app.command("purge")
@@ -1208,10 +1162,6 @@ def _confirm_schemas(candidates: list[dict]) -> None:
         if not picked:
             entry["status"] = SKIPPED
             console.print(f"  [dim]{entry['database']}: no schema chosen, left out.[/]")
-
-
-def _stdin_is_tty() -> bool:
-    return sys.stdin.isatty()
 
 
 @app.command("incremental-scan", hidden=True, help="Alias of `incremental scan`.")
