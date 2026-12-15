@@ -57,6 +57,8 @@ class Config:
     push_quota_target: int = 90    # PUSH_QUOTA_TARGET — prune down to this percent of the quota
     push_quota_keep: int = 1       # PUSH_QUOTA_KEEP — newest backups per database that are never pruned
     push_delete_local: bool = True # PUSH_DELETE_LOCAL — delete local files after a successful push (false = keep them)
+    restore_dirs: list[str] = field(default_factory=list)  # RESTORE_DIRS — extra roots restore can read
+    restore_dir: str = ""          # runtime: root chosen for this restore (empty = BASE_DIR), not a setting
     push_include: list[str] = field(default_factory=list)  # PUSH_INCLUDE — globs push uploads (empty = all)
     pull_include: list[str] = field(default_factory=list)  # PULL_INCLUDE — globs pull downloads (empty = all)
     push_latest: int = 1           # PUSH_LATEST — newest backups per database to upload (0 = all)
@@ -116,6 +118,25 @@ class Config:
         """
         return Path(self.base_dir) / self.db_type.value
 
+    def restore_root(self) -> str:
+        """The folder restore reads backups from: the one picked for this run, else BASE_DIR."""
+        return self.restore_dir or self.base_dir
+
+    def restore_roots(self) -> list[str]:
+        """BASE_DIR first, then RESTORE_DIRS, without duplicates (compared case-insensitively on Windows)."""
+        import os
+
+        seen: set[str] = set()
+        roots: list[str] = []
+        for root in [self.base_dir, *self.restore_dirs]:
+            if not root:
+                continue
+            key = os.path.normcase(os.path.abspath(os.path.expanduser(root)))
+            if key not in seen:
+                seen.add(key)
+                roots.append(root)
+        return roots
+
 
 def _parse_env_file(path: Path) -> dict[str, str]:
     """
@@ -149,6 +170,11 @@ def _parse_env_file(path: Path) -> dict[str, str]:
 
         result[key] = val
     return result
+
+
+def split_paths(text: str) -> list[str]:
+    """``D:\\a b | E:\\c`` -> ['D:\\a b', 'E:\\c'] (``|`` separated; spaces inside a path are kept)."""
+    return [p.strip().strip('"') for p in (text or "").split("|") if p.strip().strip('"')]
 
 
 def split_globs(text: str) -> list[str]:
@@ -260,6 +286,7 @@ def _load_pull(cfg: Config, get) -> None:
         cfg.push_quota_keep = max(0, int(get("PUSH_QUOTA_KEEP", "1")))
     except ValueError:
         cfg.push_quota_keep = 1
+    cfg.restore_dirs = split_paths(get("RESTORE_DIRS", ""))
     cfg.push_include = split_globs(get("PUSH_INCLUDE", ""))
     cfg.pull_include = split_globs(get("PULL_INCLUDE", ""))
     try:

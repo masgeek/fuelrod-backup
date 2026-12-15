@@ -14,6 +14,8 @@
 
 # ── Shared ──────────────────────────────────────────────────────────────────
 BASE_DIR=./db-backup
+# Extra folders `restore` can read from, | separated; restore asks which root to use (BASE_DIR is always offered)
+# RESTORE_DIRS=D:\archive\db-backup | E:\usb\db-backup
 COMPRESS_FILE=true
 KEEP_DAYS=7
 CONNECTION_TIMEOUT=30

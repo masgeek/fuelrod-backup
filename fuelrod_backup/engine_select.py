@@ -17,7 +17,8 @@ def available_engines(base_dir: str | Path) -> list[str]:
 
 def candidate_engines(cfg: Config, config_file: Path | None) -> list[str]:
     """Engines the user could mean: backup folders, prefixed credentials, and the configured one."""
-    found = set(available_engines(cfg.base_dir)) if cfg.base_dir else set()
+    root = cfg.restore_root()
+    found = set(available_engines(root)) if root else set()
     found.update(c.db_type.value for c in load_all_configs(config_file))
     found.add(cfg.db_type.value)
     return [e.value for e in DbType if e.value in found]

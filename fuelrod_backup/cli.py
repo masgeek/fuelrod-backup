@@ -225,6 +225,14 @@ def restore(
                 help="Project/group folder under BASE_DIR (omit when BASE_DIR/<engine> exists).",
             ),
         ] = None,
+        from_dir: Annotated[
+            Path | None,
+            typer.Option(
+                "--from-dir",
+                help="Backup root to restore from. Default: BASE_DIR, or a prompt when RESTORE_DIRS adds more roots.",
+                file_okay=False,
+            ),
+        ] = None,
         databases: Annotated[
             list[str],
             typer.Option("--db", "-d", help="Database(s) to restore (repeatable)."),
@@ -296,14 +304,22 @@ def restore(
     latest backup, and --yes is required to actually execute (otherwise the
     plan is printed and nothing is changed).
     """
-    from .restore import run_restore
+    from .restore import choose_restore_root, run_restore
 
     _validate_db_type(db_type)
     _enable_json(as_json)
+    prompt_root = not no_interactive and not as_json
+    source = str(from_dir) if from_dir else None
     if all_engines:
         configs = load_all_configs(config_file)
+        if configs:
+            source = choose_restore_root(configs[0], source, prompt_root) if (source or prompt_root) else None
+            if source == configs[0].base_dir:
+                source = None  # BASE_DIR picked: leave restore_dir empty for every engine
         for cfg in configs:
             _apply_docker_override(cfg, use_docker)
+            if source:
+                cfg.restore_dir = source
         if len(configs) > 1:
             console.print(
                 f"[bold cyan]Restoring {len(configs)} engine(s):[/] "
@@ -321,7 +337,18 @@ def restore(
     elif len(databases) > 1 and not no_interactive:
         _fail("Interactive restore handles one database at a time.", EXIT_USAGE)
 
-    cfg = _choose_cfg(config_file, db_type, interactive=not no_interactive and not as_json, loader=load_config)
+    picked: dict[str, str] = {}
+
+    def load_with_root(path, db_type_override=None):
+        """Load the config, then pick the restore root once (the engine prompt may reload the config)."""
+        loaded = load_config(path, db_type_override=db_type_override)
+        if "root" not in picked:
+            picked["root"] = choose_restore_root(loaded, source, prompt_root)
+        elif picked["root"] != loaded.base_dir:
+            loaded.restore_dir = picked["root"]
+        return loaded
+
+    cfg = _choose_cfg(config_file, db_type, interactive=prompt_root, loader=load_with_root)
     _apply_docker_override(cfg, use_docker)
 
     if len(databases) > 1:
@@ -1192,8 +1219,8 @@ def init_config(
     (retention, hooks, notifications, encryption, push/pull, quota, rclone, n8n). Re-running it only
     changes what you answer; every other line of the file is kept.
 
-    Subcommands configure one feature: connection, storage, backup, incremental, databases, encryption,
-    notifications, push, pull, sync, quota, monitoring, n8n, rclone.
+    Subcommands configure one feature: connection, storage, backup, incremental, databases, restore,
+    encryption, notifications, push, pull, sync, quota, monitoring, n8n, rclone.
     """
     if ctx is not None and ctx.invoked_subcommand is not None:
         return
@@ -2177,6 +2204,96 @@ def incremental_init(
     output = output.resolve()
     _run_advanced(q, output, ["backup"], only_keys={"INCREMENTAL", "INCREMENTAL_KEEP"}, db_type=db_type)
     _configure_engine_lists(q, output, "INCREMENTAL_DATABASES", db_type)
+
+
+@init_app.command("restore")
+def restore_init(
+        output: Annotated[
+            Path,
+            typer.Option("--output", "-o", help="Path for the config file.", dir_okay=False),
+        ] = None,
+        add: Annotated[
+            list[str],
+            typer.Option("--add", "-a", help="Add a restore root without prompting (repeatable)."),
+        ] = [],
+        remove: Annotated[
+            list[str],
+            typer.Option("--remove", "-r", help="Remove a restore root without prompting (repeatable)."),
+        ] = [],
+        clear: Annotated[bool, typer.Option("--clear", help="Remove every extra restore root.")] = False,
+) -> None:
+    """Define the extra folders `restore` can read backups from (RESTORE_DIRS).
+
+    BASE_DIR is always offered; `restore` asks which root to use when more than one exists.
+    Without options a small menu adds and removes roots; --add / --remove / --clear skip it.
+    """
+    import os
+
+    from . import prompt as q
+    from .config import _parse_env_file, split_paths, user_config_dir
+
+    if output is None:
+        output = user_config_dir() / ".backup"
+    output = output.resolve()
+    raw = _parse_env_file(output) if output.is_file() else {}
+    base = (raw.get("BASE_DIR") or "").strip()
+    roots = split_paths(raw.get("RESTORE_DIRS", ""))
+
+    def same(a: str, b: str) -> bool:
+        return os.path.normcase(os.path.abspath(os.path.expanduser(a))) == os.path.normcase(
+            os.path.abspath(os.path.expanduser(b)))
+
+    def add_root(path: str) -> None:
+        path = path.strip().strip('"')
+        if not path:
+            return
+        if base and same(path, base):
+            console.print(f"  [yellow]{path} is BASE_DIR, which is always offered.[/]")
+        elif any(same(path, r) for r in roots):
+            console.print(f"  [yellow]{path} is already listed.[/]")
+        else:
+            roots.append(path)
+            if not Path(path).expanduser().is_dir():
+                console.print(f"  [yellow]Note:[/] {path} does not exist right now (restore skips it until it does).")
+
+    if clear:
+        roots.clear()
+    for path in remove:
+        roots[:] = [r for r in roots if not same(r, path)]
+    for path in add:
+        add_root(path)
+
+    if not (clear or add or remove):
+        console.print(f"\n  BASE_DIR     : {base or '(default)'}")
+        while True:
+            console.print("  Extra roots : " + (", ".join(roots) if roots else "[dim](none)[/]"))
+            actions = [q.Choice("Add a folder", value="add"), q.Choice("Done", value="done")]
+            if roots:
+                actions.insert(1, q.Choice("Remove a folder", value="remove"))
+                actions.insert(2, q.Choice("Remove all", value="clear"))
+            action = q.select("RESTORE_DIRS", choices=actions).ask()
+            if action in (None, "done"):
+                break
+            if action == "add":
+                add_root(q.text("Folder to add (absolute path)").ask() or "")
+            elif action == "remove":
+                gone = q.select("Remove which folder?", choices=roots).ask()
+                roots[:] = [r for r in roots if r != gone]
+            elif action == "clear":
+                roots.clear()
+
+    new_value = " | ".join(roots)
+    if new_value == (raw.get("RESTORE_DIRS") or "").strip() or (not roots and "RESTORE_DIRS" not in raw):
+        console.print("\n[yellow]No changes.[/]")
+        return
+    console.print(f"\n  RESTORE_DIRS={new_value}" if roots else "\n  RESTORE_DIRS removed")
+    if not (add or remove or clear) and not q.confirm(f"Save these changes to {output}?", default=True).ask():
+        console.print("[yellow]Aborted.[/]")
+        raise typer.Exit(EXIT_ABORTED)
+    if output.is_file():
+        _update_config_keys(output, {"RESTORE_DIRS": new_value} if roots else {}, None if roots else {"RESTORE_DIRS"})
+    else:
+        _write_config(output, [f"RESTORE_DIRS={new_value}"] if roots else [], False)
 
 
 @init_app.command("sync")

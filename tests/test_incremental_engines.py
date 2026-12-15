@@ -919,3 +919,136 @@ class TestCommandAliases:
         panel = listing.split("Commands")[-1]  # the intro names the aliases; the command table must not list them
         assert not any(f"│ {alias} " in panel for alias in cli_mod.COMMAND_ALIASES)
         assert "bk = backup" in listing
+
+
+class TestRestoreRoots:
+    def _cfg(self, tmp_path, *extra):
+        from fuelrod_backup.config import Config
+
+        cfg = Config()
+        (tmp_path / "main" / "postgres").mkdir(parents=True, exist_ok=True)
+        cfg.base_dir = str(tmp_path / "main")
+        cfg.restore_dirs = [str(p) for p in extra]
+        return cfg
+
+    def test_config_parses_pipe_separated_paths_keeping_spaces(self):
+        from fuelrod_backup.config import split_paths
+
+        assert split_paths('D:\\one drive\\db | "E:\\usb" |  ') == ["D:\\one drive\\db", "E:\\usb"]
+
+    def test_restore_dirs_load_from_config(self, tmp_path, clean_env):
+        from fuelrod_backup.config import load_config
+
+        f = tmp_path / ".backup"
+        f.write_text(f"BASE_DIR={tmp_path}\nRESTORE_DIRS={tmp_path}/a | {tmp_path}/b\n", encoding="utf-8")
+        assert load_config(f).restore_dirs == [f"{tmp_path}/a", f"{tmp_path}/b"]
+
+    def test_roots_start_with_base_dir_and_drop_duplicates(self, tmp_path):
+        cfg = self._cfg(tmp_path, tmp_path / "main", tmp_path / "archive")
+        assert cfg.restore_roots() == [cfg.base_dir, str(tmp_path / "archive")]
+        assert cfg.restore_root() == cfg.base_dir
+
+    def test_from_dir_wins_and_must_exist(self, tmp_path):
+        from fuelrod_backup.restore import choose_restore_root
+
+        cfg = self._cfg(tmp_path)
+        other = tmp_path / "usb"
+        other.mkdir()
+        assert choose_restore_root(cfg, str(other), interactive=False) == str(other.resolve())
+        with pytest.raises(SystemExit):
+            choose_restore_root(self._cfg(tmp_path), str(tmp_path / "nope"), interactive=False)
+
+    def test_prompts_when_several_roots_exist(self, tmp_path, monkeypatch):
+        import fuelrod_backup.restore as restore_mod
+
+        archive = tmp_path / "archive"
+        archive.mkdir()
+        cfg = self._cfg(tmp_path, archive, tmp_path / "gone")
+        seen = {}
+
+        class Ask:
+            def __init__(self, v):
+                self.v = v
+
+            def ask(self):
+                return self.v
+
+        def select(message, choices, default=None):
+            seen["titles"] = [c.title for c in choices]
+            seen["disabled"] = [c.disabled for c in choices]
+            return Ask(str(archive))
+
+        monkeypatch.setattr(restore_mod.questionary, "select", select)
+        monkeypatch.setattr(restore_mod.sys.stdin, "isatty", lambda: True, raising=False)
+        assert restore_mod.choose_restore_root(cfg, None, interactive=True) == str(archive.resolve())
+        assert cfg.restore_root() == str(archive.resolve())
+        assert "(BASE_DIR)" in seen["titles"][0] and "[postgres]" in seen["titles"][0]
+        assert seen["disabled"][2] and "not found" in seen["titles"][2]
+
+    def test_non_interactive_uses_base_dir_and_single_root_never_prompts(self, tmp_path, monkeypatch):
+        import fuelrod_backup.restore as restore_mod
+
+        archive = tmp_path / "archive"
+        archive.mkdir()
+        cfg = self._cfg(tmp_path, archive)
+        monkeypatch.setattr(restore_mod.questionary, "select", lambda *a, **k: pytest.fail("must not prompt"))
+        assert restore_mod.choose_restore_root(cfg, None, interactive=False) == cfg.base_dir
+        solo = self._cfg(tmp_path)
+        monkeypatch.setattr(restore_mod.sys.stdin, "isatty", lambda: True, raising=False)
+        assert restore_mod.choose_restore_root(solo, None, interactive=True) == solo.base_dir
+
+    def test_missing_base_dir_falls_back_to_the_only_existing_root(self, tmp_path):
+        from fuelrod_backup.restore import choose_restore_root
+
+        cfg = self._cfg(tmp_path, tmp_path / "archive")
+        (tmp_path / "archive").mkdir()
+        import shutil
+
+        shutil.rmtree(tmp_path / "main")
+        assert choose_restore_root(cfg, None, interactive=False) == str((tmp_path / "archive").resolve())
+
+    def test_engine_choice_looks_in_the_chosen_root(self, tmp_path):
+        from fuelrod_backup.engine_select import candidate_engines
+
+        archive = tmp_path / "archive"
+        (archive / "mariadb").mkdir(parents=True)
+        cfg = self._cfg(tmp_path)
+        cfg.restore_dir = str(archive)
+        assert "mariadb" in candidate_engines(cfg, None)
+
+
+class TestInitRestore:
+    def _run(self, cfg_file, *args):
+        from typer.testing import CliRunner
+
+        import fuelrod_backup.cli as cli_mod
+
+        return CliRunner().invoke(cli_mod.app, ["init", "restore", "--output", str(cfg_file), *args])
+
+    def test_add_remove_and_clear_merge_into_the_config(self, tmp_path):
+        from fuelrod_backup.config import _parse_env_file
+
+        f = tmp_path / ".backup"
+        f.write_text("BASE_DIR=./db\nKEEP_DAYS=7\n# keep me\n", encoding="utf-8")
+        usb = tmp_path / "usb drive"
+        usb.mkdir()
+        res = self._run(f, "--add", str(usb), "--add", "./db", "--add", str(tmp_path / "later"))
+        assert res.exit_code == 0, res.output
+        raw = _parse_env_file(f)
+        assert raw["RESTORE_DIRS"] == f"{usb} | {tmp_path / 'later'}"  # BASE_DIR itself is not duplicated
+        assert raw["KEEP_DAYS"] == "7" and "# keep me" in f.read_text(encoding="utf-8")
+
+        assert self._run(f, "--remove", str(usb)).exit_code == 0
+        assert _parse_env_file(f)["RESTORE_DIRS"] == str(tmp_path / "later")
+
+        assert self._run(f, "--clear").exit_code == 0
+        assert "RESTORE_DIRS" not in _parse_env_file(f)
+        assert "No changes" in self._run(f, "--clear").output
+
+    def test_creates_the_file_when_missing(self, tmp_path):
+        from fuelrod_backup.config import _parse_env_file
+
+        f = tmp_path / "new" / ".backup"
+        f.parent.mkdir()
+        assert self._run(f, "--add", str(tmp_path)).exit_code == 0
+        assert _parse_env_file(f)["RESTORE_DIRS"] == str(tmp_path)
