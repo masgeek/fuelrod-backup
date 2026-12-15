@@ -44,6 +44,7 @@ fails when it is out of date; regenerate it with `python -m fuelrod_backup.setti
 | Key | Default | Description | Set with |
 |-----|---------|-------------|----------|
 | `DB_TYPE` | `postgres` | Database engine | `init` |
+| `DISABLED_ENGINES` | — | Engines to switch off without deleting their settings, a JSON list such as ["mssql"]; multi-engine runs skip them and the default DB_TYPE cannot be one (--db-type still can) | `init` |
 | `DB_USERNAME` | — | Database user | `init` |
 | `DB_PASSWORD` | — | Database password | `init` |
 | `DB_HOST` | `127.0.0.1` | Database host | `init` |
@@ -70,7 +71,7 @@ fails when it is out of date; regenerate it with `python -m fuelrod_backup.setti
 | `RETENTION` | — | GFS retention, e.g. daily=7,weekly=4,monthly=12 (overrides KEEP_DAYS; blank = use KEEP_DAYS) | `init --section storage` |
 | `MANIFEST` | `true` | Keep manifest.json, an index of all backups that pull reads | `init --section storage` |
 | `INCREMENTAL` | `false` | Incremental backups (PostgreSQL: changed tables; MSSQL: differential; MariaDB: binary log) | `init --section backup` |
-| `INCREMENTAL_MIN_SIZE` | `400M` | PostgreSQL schemas at least this big are suggested for incremental backups by `incremental scan` (e.g. 400M, 2G) (only when `INCREMENTAL` is set) | `init --section backup` |
+| `INCREMENTAL_MIN_SIZE` | `400M` | Schemas (PostgreSQL) or databases (MariaDB, SQL Server) at least this big are suggested for incremental backups by `incremental scan` (e.g. 400M, 2G) (only when `INCREMENTAL` is set) | `init --section backup` |
 | `INCREMENTAL_KEEP` | `5` | Incremental dumps to keep per base (only when `INCREMENTAL` is set) | `init --section backup` |
 | `BACKUP_EXCLUDE_DATABASES` | — | DB_TYPE engine: databases that are never backed up, a JSON list such as ["scratch","test"]; they are skipped when no --db is given, whatever BACKUP_DATABASES says (other engines use PG_/MY_/MS_ forms) | `init --section backup` |
 | `BACKUP_DATABASES` | — | DB_TYPE engine: databases to back up when --db is not given, a JSON list such as ["app","crm"] (blank = all; other engines use PG_/MY_/MS_BACKUP_DATABASES) | `init --section backup` |
