@@ -517,3 +517,35 @@ class TestBackupDryRun:
         assert result.exit_code == 0, result.output
         out = result.output
         assert "postgres" in out and "mariadb" in out and out.index("postgres") < out.index("mariadb")
+
+
+class TestAppliedIndicator:
+    def _scan(self, **cfg_values):
+        cfg = _cfg()
+        for k, v in cfg_values.items():
+            setattr(cfg, k, v)
+        adapter = FakeAdapter({"big": 500 * MB, "public": 1 * MB}, dbs=("app", "crm"))
+        from fuelrod_backup.incremental_scan import scan_engine
+
+        return {d["database"]: d for d in scan_engine(cfg, adapter, ["app", "crm"], 400 * MB)["databases"]}
+
+    def test_listed_databases_are_applied_with_their_tracked_schemas(self):
+        rows = self._scan(incremental=True, incremental_databases=["app"], incremental_schemas=["big"])
+        assert rows["app"]["applied"] and rows["app"]["tracked_schemas"] == ["big"]
+        assert not rows["crm"]["applied"] and rows["crm"]["tracked_schemas"] == []
+
+    def test_an_empty_list_means_every_database_and_off_means_none(self):
+        assert all(r["applied"] for r in self._scan(incremental=True, incremental_databases=[]).values())
+        assert not any(r["applied"] for r in self._scan(incremental=False).values())
+
+    def test_the_table_marks_applied_databases_and_tracked_schemas(self, capsys):
+        from fuelrod_backup.incremental_scan import scan_engine
+
+        cfg = _cfg()
+        cfg.incremental, cfg.incremental_databases, cfg.incremental_schemas = True, ["app"], ["big"]
+        adapter = FakeAdapter({"big": 500 * MB, "public": 1 * MB}, dbs=("app", "crm"))
+        result = scan_engine(cfg, adapter, ["app", "crm"], 400 * MB)
+        cli._print_incremental_scan([result])
+        out = capsys.readouterr().out
+        assert "applied" in out and "tracked" in out and "not applied" in out
+        assert "already applied to 1 of 2 database(s): app" in out.replace("\n", " ")
