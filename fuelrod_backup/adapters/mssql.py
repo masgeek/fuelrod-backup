@@ -17,7 +17,7 @@ import subprocess
 from pathlib import Path
 
 from ..config import Config
-from .base import DbAdapter
+from .base import DbAdapter, IncrementalUnavailable
 
 # Identifiers interpolated into DDL (BACKUP/RESTORE/DROP/CREATE/KILL) cannot
 # be parameterised in T-SQL.  Validate them against a safe allowlist instead.
@@ -41,6 +41,8 @@ class MssqlAdapter(DbAdapter):
     supports_schemas: bool = True
     supports_roles: bool = False
     supports_toc: bool = False
+    supports_incremental: bool = True
+    incremental_kind: str = "differential"
     dump_extension: str = ".bak"
 
     def __init__(self, cfg: Config) -> None:
@@ -148,16 +150,21 @@ class MssqlAdapter(DbAdapter):
         Run T-SQL BACKUP DATABASE writing to the container/host backup directory,
         then copy the .bak to *out_file* on the host.
         """
+        self._backup_to_file(dbname, out_file, differential=False)
+
+    def _backup_to_file(self, dbname: str, out_file: Path, *, differential: bool) -> None:
+        """Take a full or differential backup and copy it out of the container."""
         _validate_identifier(dbname, "database name")
         cfg = self._cfg
         bak_name = out_file.stem + ".bak"
+        clause = "DIFFERENTIAL, INIT" if differential else "FORMAT, INIT"
 
         if cfg.use_docker:
             ctr_path = f"{cfg.mssql_backup_dir}/{bak_name}"
             sql = (
                 f"BACKUP DATABASE [{dbname}] "
                 f"TO DISK = N'{ctr_path}' "
-                "WITH FORMAT, INIT, COMPRESSION, STATS = 10"
+                f"WITH {clause}, COMPRESSION, STATS = 10"
             )
             self._execute(sql, "master")
 
@@ -177,9 +184,123 @@ class MssqlAdapter(DbAdapter):
             sql = (
                 f"BACKUP DATABASE [{dbname}] "
                 f"TO DISK = N'{out_file}' "
-                "WITH FORMAT, INIT, COMPRESSION, STATS = 10"
+                f"WITH {clause}, COMPRESSION, STATS = 10"
             )
             self._execute(sql, "master")
+
+    # ── incremental (differential backups) ─────────────────────────
+
+    def _latest_full(self, dbname: str) -> tuple[str, str] | None:
+        """(LSN, backup_set_id) of the most recent full backup, or None if unknown."""
+        try:
+            row = self._query_one(
+                "SELECT TOP 1 "
+                "CONVERT(NVARCHAR(64), database_backup_lsn, 1) + N'|' + "
+                "CONVERT(NVARCHAR(20), backup_set_id) "
+                "FROM msdb.dbo.backupset "
+                "WHERE database_name = %s AND type = 'D' "
+                "ORDER BY backup_set_id DESC",
+                (dbname,),
+            )
+        except Exception:  # noqa: BLE001 — change tracking is best-effort
+            return None
+        if not row or "|" not in row:
+            return None
+        lsn, set_id = row.split("|", 1)
+        return (lsn, set_id) if lsn and set_id else None
+
+    def incremental_state_after_full(self, dbname: str, dump_file: Path) -> dict:
+        latest = self._latest_full(dbname)
+        if latest is None:
+            return {}
+        return {"base_lsn": latest[0], "base_set_id": latest[1]}
+
+    def can_incremental(self, dbname: str, state: dict) -> bool:
+        """The differential base is the newest full backup, identified by LSN and set id."""
+        base_lsn = state.get("base_lsn")
+        base_set_id = state.get("base_set_id")
+        if not base_lsn or not base_set_id:
+            return False
+        return self._latest_full(dbname) == (base_lsn, base_set_id)
+
+    def backup_incremental(
+        self,
+        dbname: str,
+        out_file: Path,
+        *,
+        base_file: Path,
+        state: dict,
+    ) -> dict:
+        try:
+            self._backup_to_file(dbname, out_file, differential=True)
+        except Exception as exc:  # noqa: BLE001 — e.g. a SIMPLE recovery model
+            # A server that cannot take differentials still accepts full dumps.
+            # Let _backup_one() throw the partial artifact away and start over.
+            raise IncrementalUnavailable(f"differential backup failed: {exc}") from exc
+        return {}
+
+    def _stage_for_restore(self, dump_file: Path) -> tuple[str, str | None]:
+        """Return the server-visible path for *dump_file* and a container path to clean up."""
+        cfg = self._cfg
+        if not cfg.use_docker:
+            return str(dump_file), None
+        safe_name = os.path.basename(dump_file.name)
+        if not re.match(r"^[A-Za-z0-9_.-]+$", safe_name):
+            raise MssqlError(f"Unsafe backup file name: {dump_file.name}")
+        ctr_path = f"{cfg.mssql_backup_dir}/{safe_name}"
+        subprocess.run(
+            ["docker", "cp", str(dump_file), f"{cfg.service}:{ctr_path}"],
+            check=True,
+        )
+        return ctr_path, ctr_path
+
+    def restore_chain(
+        self,
+        dbname: str,
+        base_file: Path,
+        increments: list[Path],
+        *,
+        schemas: list[str],
+        no_owner: bool,
+    ) -> None:
+        """
+        Restore the base WITH NORECOVERY, then the newest differential WITH RECOVERY.
+
+        Differential backups are cumulative from the base, so they are never
+        layered on top of one another; :func:`restore._resolve_chain` keeps only
+        the newest one.
+        """
+        if not increments:
+            self.restore_db(dbname, base_file, schemas=schemas, no_owner=no_owner)
+            return
+        _validate_identifier(dbname, "database name")
+        staged: list[str] = []
+        try:
+            base_path, ctr = self._stage_for_restore(base_file)
+            if ctr:
+                staged.append(ctr)
+            self._execute(
+                f"RESTORE DATABASE [{dbname}] FROM DISK = N'{base_path}' "
+                "WITH REPLACE, NORECOVERY, STATS = 10",
+                "master",
+            )
+
+            for i, increment in enumerate(increments):
+                inc_path, ctr = self._stage_for_restore(increment)
+                if ctr:
+                    staged.append(ctr)
+                recovery = "RECOVERY" if i == len(increments) - 1 else "NORECOVERY"
+                self._execute(
+                    f"RESTORE DATABASE [{dbname}] FROM DISK = N'{inc_path}' "
+                    f"WITH {recovery}, STATS = 10",
+                    "master",
+                )
+        finally:
+            for ctr_path in staged:
+                subprocess.run(
+                    ["docker", "exec", self._cfg.service, "rm", "-f", ctr_path],
+                    check=False,
+                )
 
     def restore_db(
         self,
@@ -193,21 +314,8 @@ class MssqlAdapter(DbAdapter):
         Copy the .bak into the container (Docker mode), then run RESTORE DATABASE.
         """
         _validate_identifier(dbname, "database name")
-        cfg = self._cfg
 
-        if cfg.use_docker:
-            safe_name = os.path.basename(dump_file.name)
-            if not re.match(r"^[A-Za-z0-9_.-]+$", safe_name):
-                raise MssqlError(f"Unsafe backup file name: {dump_file.name}")
-            ctr_path = f"{cfg.mssql_backup_dir}/{safe_name}"
-            subprocess.run(
-                ["docker", "cp", str(dump_file), f"{cfg.service}:{ctr_path}"],
-                check=True,
-            )
-            bak_path = ctr_path
-        else:
-            bak_path = str(dump_file)
-
+        bak_path, ctr_path = self._stage_for_restore(dump_file)
         sql = (
             f"RESTORE DATABASE [{dbname}] "
             f"FROM DISK = N'{bak_path}' "
@@ -216,9 +324,9 @@ class MssqlAdapter(DbAdapter):
         try:
             self._execute(sql, "master")
         finally:
-            if cfg.use_docker:
+            if ctr_path:
                 subprocess.run(
-                    ["docker", "exec", cfg.service, "rm", "-f", ctr_path],
+                    ["docker", "exec", self._cfg.service, "rm", "-f", ctr_path],
                     check=False,
                 )
 

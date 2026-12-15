@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from dataclasses import dataclass, field
@@ -38,11 +39,14 @@ class Config:
     base_dir: str = ""  # backup root directory (raw root)
     compress: bool = False
     days_to_keep: int = 7
-    # Incremental (PostgreSQL only) — dump only tables that changed since the
-    # last full dump; the base dump is kept until it is superseded.
+    # Incremental backups — dump only what changed since the last full dump;
+    # the base dump is kept until a new chain supersedes it.
     incremental: bool = False
     incremental_keep: int = 5
+    incremental_databases: list[str] = field(default_factory=list)  # empty = every database
+    backup_databases: list[str] = field(default_factory=list)  # empty = every database
     # Operations: retention profile, lifecycle hooks, size-trend warning
+    keep_last: int = 0  # keep only the newest N backups per database (0 = off)
     retention: str = ""            # RETENTION — e.g. "daily=7,weekly=4,monthly=12" (overrides KEEP_DAYS)
     hook_pre_backup: str = ""      # PRE_BACKUP_HOOK — command; non-zero exit aborts the backup
     hook_post_backup: str = ""     # POST_BACKUP_HOOK — command; failure only warns
@@ -97,6 +101,7 @@ class Config:
     # MariaDB / MySQL specific
     mysql_dump_cmd: str = "mariadb-dump"
     mysql_cmd: str = "mysql"
+    mysql_binlog_cmd: str = "mysqlbinlog"
     # MSSQL specific
     mssql_backup_dir: str = "/var/opt/mssql/backups"  # path inside container
     config_source: Path | None = field(default=None, repr=False)  # which file was loaded
@@ -144,9 +149,43 @@ def _parse_env_file(path: Path) -> dict[str, str]:
     return result
 
 
+def parse_db_list(text: str) -> list[str]:
+    """
+    Parse a database list: a JSON array (``["app","crm"]``) or, leniently, comma separated names.
+
+    Raises ValueError when a JSON array holds anything but strings.
+    """
+    value = (text or "").strip()
+    if not value:
+        return []
+    if value.startswith("["):
+        try:
+            items = json.loads(value)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"not valid JSON: {exc.msg}") from None
+        if not isinstance(items, list) or not all(isinstance(i, str) for i in items):
+            raise ValueError("must be a JSON list of database names")
+    else:
+        items = value.split(",")
+    names: list[str] = []
+    for item in items:
+        name = item.strip()
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
 def _load_incremental(cfg: Config, get) -> None:
-    """Parse INCREMENTAL / INCREMENTAL_KEEP from any lookup callable."""
+    """Parse INCREMENTAL / INCREMENTAL_KEEP / INCREMENTAL_DATABASES from any lookup callable."""
     cfg.incremental = get("INCREMENTAL", "false").strip().lower() in ("true", "1", "yes")
+    try:
+        cfg.backup_databases = parse_db_list(get("BACKUP_DATABASES", ""))
+    except ValueError:
+        cfg.backup_databases = []
+    try:
+        cfg.incremental_databases = parse_db_list(get("INCREMENTAL_DATABASES", ""))
+    except ValueError:
+        cfg.incremental_databases = []
     try:
         cfg.incremental_keep = int(get("INCREMENTAL_KEEP", "5"))
     except ValueError:
@@ -156,6 +195,10 @@ def _load_incremental(cfg: Config, get) -> None:
 def _load_ops(cfg: Config, get) -> None:
     """Parse RETENTION / lifecycle hooks / SIZE_WARN_RATIO from any lookup callable."""
     cfg.retention = get("RETENTION", "").strip()
+    try:
+        cfg.keep_last = max(0, int(get("KEEP_LAST", "0")))
+    except ValueError:
+        cfg.keep_last = 0
     cfg.manifest = get("MANIFEST", "true").strip().lower() not in ("false", "0", "no", "off")
     cfg.cronitor_api_key = get("CRONITOR_API_KEY", "").strip()
     cfg.cronitor_url = get("CRONITOR_URL", "https://cronitor.link").strip() or "https://cronitor.link"
@@ -372,6 +415,7 @@ def load_config(config_file: Path | None = None, db_type_override: str | None = 
     # MariaDB / MySQL
     cfg.mysql_dump_cmd = _get("MYSQL_DUMP_CMD", "mysqldump")
     cfg.mysql_cmd = _get("MYSQL_CMD", "mysql")
+    cfg.mysql_binlog_cmd = _get("MYSQL_BINLOG_CMD", "mysqlbinlog")
 
     # MSSQL
     cfg.mssql_backup_dir = _get("MSSQL_BACKUP_DIR", "/var/opt/mssql/backups")
@@ -475,6 +519,7 @@ def _load_prefixed_config(
     elif db_type == DbType.MARIADB:
         cfg.mysql_dump_cmd = _ep("DUMP_CMD", "mysqldump")
         cfg.mysql_cmd = _ep("CMD", "mysql")
+        cfg.mysql_binlog_cmd = _ep("BINLOG_CMD", "mysqlbinlog")
     elif db_type == DbType.MSSQL:
         cfg.mssql_backup_dir = _ep("BACKUP_DIR", "/var/opt/mssql/backups")
 

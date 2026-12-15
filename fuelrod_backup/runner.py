@@ -400,6 +400,65 @@ class PgRunner:
     #  Stats helpers
     # ──────────────────────────────────────────────────────────────
 
+    def detach_tables(self, dbname: str, tables: list[tuple[str, str]]) -> list[str]:
+        """
+        Drop *tables* (``(schema, name)`` pairs) so an incremental dump can recreate them.
+
+        Foreign keys that other tables hold onto the dropped ones are remembered and
+        returned as ``ALTER TABLE … ADD CONSTRAINT`` statements for :meth:`reattach_tables`.
+        Refuses when views or rules depend on a table: dropping those would silently lose them.
+        """
+        if not tables:
+            return []
+        with self._connect(dbname, autocommit=True) as conn, conn.cursor() as cur:
+            oids: list[int] = []
+            for schema, name in tables:
+                cur.execute("SELECT to_regclass(%s)::oid", (pgsql.Identifier(schema, name).as_string(conn),))
+                row = cur.fetchone()
+                if row and row[0] is not None:
+                    oids.append(int(row[0]))
+            if not oids:
+                return []
+
+            cur.execute(
+                "SELECT DISTINCT v.relname FROM pg_depend d "
+                "JOIN pg_rewrite r ON r.oid = d.objid AND d.classid = 'pg_rewrite'::regclass "
+                "JOIN pg_class v ON v.oid = r.ev_class "
+                "WHERE d.refobjid = ANY(%s) AND v.oid <> ALL(%s)",
+                (oids, oids),
+            )
+            dependents = sorted(r[0] for r in cur.fetchall())
+            if dependents:
+                raise PgError(
+                    "Cannot replace tables from an incremental dump: view(s) "
+                    f"{', '.join(dependents)} depend on them. Restore a full backup instead."
+                )
+
+            cur.execute(
+                "SELECT conrelid::regclass::text, conname, pg_get_constraintdef(oid) "
+                "FROM pg_constraint WHERE contype = 'f' AND confrelid = ANY(%s) AND conrelid <> ALL(%s)",
+                (oids, oids),
+            )
+            fk_statements = [
+                f"ALTER TABLE {rel} ADD CONSTRAINT {pgsql.Identifier(con).as_string(conn)} {definition}"
+                for rel, con, definition in cur.fetchall()
+            ]
+
+            for schema, name in tables:
+                cur.execute(pgsql.SQL("DROP TABLE IF EXISTS {} CASCADE").format(pgsql.Identifier(schema, name)))
+        return fk_statements
+
+    def reattach_tables(self, dbname: str, fk_statements: list[str]) -> None:
+        """Re-create the foreign keys :meth:`detach_tables` had to drop."""
+        if not fk_statements:
+            return
+        with self._connect(dbname, autocommit=True) as conn, conn.cursor() as cur:
+            for statement in fk_statements:
+                try:
+                    cur.execute(statement)  # type: ignore[arg-type]
+                except psycopg.Error as exc:
+                    raise PgError(f"Could not restore foreign key after incremental restore: {exc}") from exc
+
     def ensure_schemas(self, dbname: str, schemas: list[str]) -> None:
         """
         Create any schemas that don't already exist in the target database.

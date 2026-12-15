@@ -65,16 +65,33 @@ Each adapter declares capability flags that control which restore and drop optio
 
 Multi-engine mode (`--all-engines`) runs each engine in parallel via `ThreadPoolExecutor`.
 
-### Incremental PostgreSQL dumps
+### Incremental backups
 
-`INCREMENTAL=true` enables a logical increment strategy behind the `supports_incremental` capability
-flag. `PgRunner.table_change_signature()` returns `{table: n_tup_ins + n_tup_upd + n_tup_del}` from
-`pg_stat_user_tables`; `backup.changed_tables()` diffs it against `.incremental_state.json` in the
-database directory. No state (or a vanished base) means a full dump plus a new sidecar. Changes
-produce `<db>_<ts>_inc.dump` via `backup_tables()` (`pg_dump -t`), applied on top of the base with
-`pg_restore`. The counter only moves within a stats epoch, so a stats reset degrades to a larger
-dump — never to a missing one. `prune_incremental()` rotates `_inc` files; the base is protected
-from age-based retention via `_protected_bases()`.
+`INCREMENTAL=true` enables the strategy named by `adapter.incremental_kind`, behind the
+`supports_incremental` capability flag. `backup._backup_one()` owns the shared bookkeeping — base
+selection, `_inc.<ext>` naming, `.incremental_state.json`, chain depth, pruning, and the fall-back to
+a full dump — while adapters supply the engine mechanics:
+
+- **`tables` (PostgreSQL)** — `PgRunner.table_change_signature()` returns
+  `{table: n_tup_ins + n_tup_upd + n_tup_del}` from `pg_stat_user_tables`;
+  `backup.changed_tables()` diffs it against the sidecar. No state (or a vanished base) means a full
+  dump plus a new sidecar. Changes produce `<db>_<ts>_inc.dump` via `backup_tables()`
+  (`pg_dump -t`), applied on top of the base with `pg_restore`. The counter only moves within a
+  stats epoch, so a stats reset degrades to a larger dump — never to a missing one.
+- **`differential` (MSSQL)** — `incremental_state_after_full()` records the newest full-backup LSN
+  from `msdb.dbo.backupset`; `can_incremental()` refuses when another full backup superseded it.
+  `backup_incremental()` runs `BACKUP DATABASE … WITH DIFFERENTIAL, INIT`. Increments are cumulative
+  from the base, so `prune_incremental(..., base_file=…)` keeps only the newest.
+- **`binlog` (MariaDB/MySQL)** — the full dump is taken with `--master-data=2`;
+  `incremental_state_after_full()` parses `MASTER_LOG_FILE`/`MASTER_LOG_POS` from its header.
+  `can_incremental()` checks the base log still exists in `SHOW BINARY LOGS`;
+  `backup_incremental()` captures `mysqlbinlog --read-from-remote-server --start-position …
+  --stop-position … --database` into the increment. Purged logs raise `IncrementalUnavailable`, which
+  makes `_backup_one()` delete the partial file and take a fresh full dump.
+
+`prune_incremental()` rotates `_inc` files; the base is protected from age-based retention via
+`_active_chain_files()`, which protects every artifact of a live chain. `incremental_chain()` is
+kind-aware: `differential` chains resolve to the newest increment only.
 
 ## Restore Flow
 
@@ -84,7 +101,11 @@ from age-based retention via `_protected_bases()`.
    - **PostgreSQL** — TOC analysis (`pg_restore -l`); optional schema/table/role filtering; `pg_restore`.
    - **MariaDB** — pipe `.sql` (or decompress `.sql.gz` / `.zip`) through the MySQL client.
    - **MSSQL** — T-SQL `RESTORE DATABASE` via pymssql; copies `.bak` into container with `docker cp` if needed.
-4. Print restore summary and post-restore stats (PostgreSQL).
+4. Apply an incremental chain when requested: `restore._resolve_chain()` lists the `_inc` artifacts
+   newer than the base (for `differential`, only the newest). `adapter.restore_chain()` restores the
+   base and layers the increments — PostgreSQL via `pg_restore`, MSSQL with
+   `NORECOVERY` → `RECOVERY`, MariaDB by replaying the captured binlog SQL.
+5. Print restore summary and post-restore stats (PostgreSQL).
 
 `restore.py` also exposes a non-interactive path (`run_restore(interactive=False)`, CLI `-n`) for
 cron/CI: `--project` and `--db` replace the directory prompts, `--file` defaults to the newest

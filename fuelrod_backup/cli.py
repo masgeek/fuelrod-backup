@@ -31,6 +31,10 @@ app = typer.Typer(
     add_completion=False,
 )
 
+# `init` is a group: bare `init` runs the full wizard, `init incremental` a focused one.
+init_app = typer.Typer(help="Create or update the .backup config file.", invoke_without_command=True)
+app.add_typer(init_app, name="init")
+
 
 def _force_utf8_output() -> None:
     """
@@ -140,11 +144,22 @@ def backup(
         ] = None,
         databases: Annotated[
             list[str],
-            typer.Option("--db", "-d", help="Database(s) to back up (repeatable). Default: all."),
+            typer.Option(
+                "--db", "-d",
+                help="Database(s) to back up (repeatable). Default: BACKUP_DATABASES, else all.",
+            ),
         ] = [],
         schemas: Annotated[
             list[str],
             typer.Option("--schema", "-s", help="Schemas to back up (repeatable). Only applies to supported engines."),
+        ] = [],
+        incremental_db: Annotated[
+            list[str],
+            typer.Option(
+                "--incremental-db", "-I",
+                help="Use incremental backups for this database only (repeatable). Overrides "
+                     "INCREMENTAL_DATABASES; every other database gets a full dump.",
+            ),
         ] = [],
         use_docker: Annotated[bool | None, _DOCKER_OPT] = None,
         db_type: Annotated[str | None, _DB_TYPE_OPT] = None,
@@ -164,6 +179,7 @@ def backup(
         configs = load_all_configs(config_file)
         for cfg in configs:
             _apply_docker_override(cfg, use_docker)
+            _apply_incremental_dbs(cfg, incremental_db)
         if encrypt is not None:
             for c in configs:
                 c.encrypt = encrypt
@@ -179,6 +195,7 @@ def backup(
 
     cfg = _choose_cfg(config_file, db_type, interactive=not no_interactive and not as_json, loader=load_config)
     _apply_docker_override(cfg, use_docker)
+    _apply_incremental_dbs(cfg, incremental_db)
     if encrypt is not None:
         cfg.encrypt = encrypt
     run_backup(
@@ -345,6 +362,13 @@ def restore(
         force=force,
         safety_dump=safety_dump,
     )
+
+
+def _apply_incremental_dbs(cfg, names: list[str]) -> None:
+    """--incremental-db NAME…: switch incremental on for exactly those databases."""
+    if names:
+        cfg.incremental = True
+        cfg.incremental_databases = list(dict.fromkeys(names))
 
 
 def _engine_cfgs(config_file: Path | None, db_type: str | None, use_docker: bool | None = None) -> list:
@@ -990,8 +1014,9 @@ def _test_one(cfg, use_docker: bool | None, as_json: bool) -> dict:
     return {**payload, "connection_successful": True}
 
 
-@app.command("init")
+@init_app.callback(invoke_without_command=True)
 def init_config(
+        ctx: typer.Context = None,
         output: Annotated[
             Path,
             typer.Option("--output", "-o", help="Path for the config file.", dir_okay=False),
@@ -1019,7 +1044,11 @@ def init_config(
     The main wizard covers the connection and storage basics and then offers the advanced settings
     (retention, hooks, notifications, encryption, push/pull, quota, rclone, n8n). Re-running it only
     changes what you answer; every other line of the file is kept.
+
+    Subcommands configure one feature: `init incremental`.
     """
+    if ctx is not None and ctx.invoked_subcommand is not None:
+        return
     from . import prompt as q
     from .config import _find_config_file, _parse_env_file, user_config_dir
     from .settings import SECTIONS
@@ -1124,9 +1153,43 @@ def _init_generic_remote(q, output: Path, updating: bool, existing_raw: dict[str
     return {"REMOTE": remote} if remote else {}
 
 
-def _ask_setting(q, setting, current: str | None) -> str | None:
+def _pick_databases(q, setting, current: str | None, db_lookup) -> str | None:
+    """Choose databases from the live server when reachable, else type them; stored as a JSON list."""
+    from .config import parse_db_list
+    from .settings import format_db_list, normalise
+
+    try:
+        selected = parse_db_list(current or "")
+    except ValueError:
+        selected = []
+    available = db_lookup() if db_lookup else None
+    label = f"{setting.help} ({setting.key})"
+    if available:
+        # Keep names already in the config even if the server no longer lists them.
+        names = available + [d for d in selected if d not in available]
+        picked = q.checkbox(
+            f"{setting.help}\n(none ticked = every database)",
+            choices=[q.Choice(n, checked=n in selected) for n in names],
+        ).ask()
+        return None if picked is None else format_db_list(picked)
+    console.print("  [dim]Could not list databases from the server — type names, comma separated.[/]")
+    for _attempt in range(3):
+        raw = q.text(label, default=format_db_list(selected)).ask()
+        if raw is None:
+            return None
+        try:
+            return normalise(setting, raw)
+        except ValueError as exc:
+            console.print(f"  [red]{exc}[/]")
+    return None
+
+
+def _ask_setting(q, setting, current: str | None, db_lookup=None) -> str | None:
     """Prompt for one setting. Returns the normalised value, or None to leave it untouched."""
     from .settings import normalise
+
+    if setting.kind == "jsonlist":
+        return _pick_databases(q, setting, current, db_lookup)
 
     label = f"{setting.help} ({setting.key})"
     shown = current if current is not None else setting.default
@@ -1155,7 +1218,10 @@ def _ask_setting(q, setting, current: str | None) -> str | None:
     return None
 
 
-def _run_advanced(q, output: Path, sections: list[str] | None) -> None:
+def _run_advanced(
+    q, output: Path, sections: list[str] | None,
+    only_keys: set[str] | None = None, db_type: str | None = None,
+) -> None:
     """Walk the advanced setting groups and merge the answers into the config file."""
     from . import settings as st
     from .config import _parse_env_file
@@ -1170,6 +1236,18 @@ def _run_advanced(q, output: Path, sections: list[str] | None) -> None:
             console.print("[yellow]Nothing selected.[/]")
             return
 
+    def db_lookup() -> list[str] | None:
+        """Databases on the configured server, or None when it cannot be reached."""
+        from .adapters import get_adapter
+
+        try:
+            cfg = load_config(output, db_type_override=db_type)
+            adapter = get_adapter(cfg)
+            adapter.check_connection()
+            return adapter.list_databases()
+        except Exception:  # noqa: BLE001 — unreachable server just means "type the names instead"
+            return None
+
     values = dict(existing_raw)
     changes: dict[str, str] = {}
     removals: set[str] = set()
@@ -1177,9 +1255,11 @@ def _run_advanced(q, output: Path, sections: list[str] | None) -> None:
         console.print()
         console.rule(f"[bold cyan]{st.SECTIONS[name]}[/]")
         for setting in st.in_section(name):
+            if only_keys is not None and setting.key not in only_keys:
+                continue
             if not st.applies(setting, values):
                 continue
-            answer = _ask_setting(q, setting, values.get(setting.key))
+            answer = _ask_setting(q, setting, values.get(setting.key), db_lookup)
             if answer is None:
                 continue
             present = setting.key in existing_raw
@@ -1819,6 +1899,56 @@ def _init_single_engine(q, output: Path, updating: bool, existing_cfg, existing_
                 lines.append("")
 
     _write_config(output, lines, updating)
+
+
+@init_app.command("databases")
+def databases_init(
+        output: Annotated[
+            Path,
+            typer.Option("--output", "-o", help="Path for the config file.", dir_okay=False),
+        ] = None,
+        db_type: Annotated[
+            str | None,
+            typer.Option("--db-type", "-t", help="Engine whose databases are listed (default: DB_TYPE)."),
+        ] = None,
+) -> None:
+    """Choose which databases `backup` covers when --db is not given (BACKUP_DATABASES, a JSON list)."""
+    from . import prompt as q
+    from .config import user_config_dir
+
+    _validate_db_type(db_type)
+    if output is None:
+        output = user_config_dir() / ".backup"
+    _run_advanced(q, output.resolve(), ["backup"], only_keys={"BACKUP_DATABASES"}, db_type=db_type)
+
+
+@init_app.command("incremental")
+def incremental_init(
+        output: Annotated[
+            Path,
+            typer.Option("--output", "-o", help="Path for the config file.", dir_okay=False),
+        ] = None,
+        db_type: Annotated[
+            str | None,
+            typer.Option("--db-type", "-t", help="Engine whose databases are listed (default: DB_TYPE)."),
+        ] = None,
+) -> None:
+    """Configure incremental backups: on/off, chain length and which databases use them.
+
+    Merges INCREMENTAL, INCREMENTAL_KEEP and INCREMENTAL_DATABASES (a JSON list) into the
+    config file without running the full init wizard.
+    """
+    from . import prompt as q
+    from .config import user_config_dir
+
+    _validate_db_type(db_type)
+    if output is None:
+        output = user_config_dir() / ".backup"
+    _run_advanced(
+        q, output.resolve(), ["backup"],
+        only_keys={"INCREMENTAL", "INCREMENTAL_KEEP", "INCREMENTAL_DATABASES"},
+        db_type=db_type,
+    )
 
 
 @app.command("sync-init")

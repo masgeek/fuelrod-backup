@@ -42,6 +42,7 @@ PG_RESTORE_CMD=pg_restore
 # MariaDB commands
 MYSQL_DUMP_CMD=mariadb-dump
 MYSQL_CMD=mysql
+MYSQL_BINLOG_CMD=mysqlbinlog
 
 # MSSQL backup location inside container
 MSSQL_BACKUP_DIR=/var/opt/mssql/backups
@@ -71,6 +72,7 @@ MSSQL_BACKUP_DIR=/var/opt/mssql/backups
 #MY_USE_DOCKER=true
 #MY_DUMP_CMD=mariadb-dump
 #MY_CMD=mysql
+#MY_BINLOG_CMD=mysqlbinlog             # binary-log reader (MariaDB incremental backups)
 
 # ── MSSQL (MS_) ──────────────────────────────────────────────────────────────
 #MS_USERNAME=sa
@@ -83,6 +85,9 @@ MSSQL_BACKUP_DIR=/var/opt/mssql/backups
 
 # ── Operations ──────────────────────────────────────────────
 # GFS retention profile (overrides KEEP_DAYS): newest backup of each of the last N periods
+# Keep only the newest N backups per database; older ones are deleted even if never synced (0 = off).
+# Overrides KEEP_DAYS and RETENTION.
+# KEEP_LAST=2
 # RETENTION=daily=7,weekly=4,monthly=12
 # Lifecycle hooks: PRE_BACKUP_HOOK aborts the backup on non-zero exit; POST_BACKUP_HOOK only warns
 # PRE_BACKUP_HOOK=
@@ -116,9 +121,17 @@ MSSQL_BACKUP_DIR=/var/opt/mssql/backups
 # rclone executable when it is not on PATH
 # RCLONE_CMD=D:/tools/rclone.exe
 
-# ── Incremental backups (PostgreSQL) ────────────────────────
+# ── Incremental backups ─────────────────────────────────────
+# PostgreSQL: only tables changed since the base dump; MSSQL: differential backups;
+# MariaDB: binary-log capture (requires log_bin and a replication-capable user).
+# Back up only these databases when --db is not given (JSON list; blank = every database).
+# `fuelrod-backup init databases` maintains it.
+# BACKUP_DATABASES=["app","crm"]
 # INCREMENTAL=false
 # INCREMENTAL_KEEP=5
+# Limit incremental backups to these databases (JSON list; blank = every database).
+# Other databases get a full dump each run. `fuelrod-backup init --section backup` maintains it.
+# INCREMENTAL_DATABASES=["app","crm"]
 
 # ── Encryption at rest ──────────────────────────────────────
 # ENCRYPT=false

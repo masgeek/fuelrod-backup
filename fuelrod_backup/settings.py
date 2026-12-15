@@ -30,7 +30,7 @@ SECTIONS: dict[str, str] = {
 class Setting:
     key: str
     group: str  # a SECTIONS name, or "core" / "remote" for keys other wizards own
-    kind: str  # text | bool | int | float | choice | secret | path | size | list
+    kind: str  # text | bool | int | float | choice | secret | path | size | list | jsonlist
     default: str
     help: str
     choices: tuple[str, ...] = ()
@@ -67,6 +67,22 @@ def _check_ratio(value: str) -> None:
         raise ValueError("must be 0 or more")
 
 
+def _check_db_list(value: str) -> None:
+    from .config import parse_db_list
+
+    parse_db_list(value)
+
+
+def format_db_list(value: str | list[str]) -> str:
+    """Canonical JSON text for a database list, e.g. ``["app","crm"]``; empty list -> ``""``."""
+    import json
+
+    from .config import parse_db_list
+
+    names = value if isinstance(value, list) else parse_db_list(value)
+    return json.dumps(names, separators=(",", ":")) if names else ""
+
+
 S = Setting
 SETTINGS: tuple[Setting, ...] = (
     # ── connection + core storage (asked by the main `init` wizard) ──
@@ -86,18 +102,30 @@ SETTINGS: tuple[Setting, ...] = (
     S("PSQL_CMD", "core", "text", "psql", "psql command"),
     S("MYSQL_DUMP_CMD", "core", "text", "mysqldump", "mysqldump / mariadb-dump command"),
     S("MYSQL_CMD", "core", "text", "mysql", "mysql client command"),
+    S("MYSQL_BINLOG_CMD", "core", "text", "mysqlbinlog",
+      "mysqlbinlog / mariadb-binlog command (MariaDB incremental backups)"),
     S("MSSQL_BACKUP_DIR", "core", "text", "/var/opt/mssql/backups", "SQL Server backup directory inside the container"),
 
     # ── storage ──
+    S("KEEP_LAST", "storage", "int", "0",
+      "Keep only the newest N backups per database and delete the rest, synced or not "
+      "(overrides KEEP_DAYS and RETENTION; 0 = off)", minimum=0),
     S("RETENTION", "storage", "text", "",
       "GFS retention, e.g. daily=7,weekly=4,monthly=12 (overrides KEEP_DAYS; blank = use KEEP_DAYS)",
       validate=_check_retention),
     S("MANIFEST", "storage", "bool", "true", "Keep manifest.json, an index of all backups that pull reads"),
 
     # ── backup behaviour ──
-    S("INCREMENTAL", "backup", "bool", "false", "Incremental backups (PostgreSQL: dump only changed tables)"),
+    S("INCREMENTAL", "backup", "bool", "false",
+      "Incremental backups (PostgreSQL: changed tables; MSSQL: differential; MariaDB: binary log)"),
     S("INCREMENTAL_KEEP", "backup", "int", "5", "Incremental dumps to keep per base", minimum=1,
       depends_on=("INCREMENTAL", "true")),
+    S("BACKUP_DATABASES", "backup", "jsonlist", "",
+      'Databases to back up when --db is not given, a JSON list such as ["app","crm"] (blank = all of them)',
+      validate=_check_db_list),
+    S("INCREMENTAL_DATABASES", "backup", "jsonlist", "",
+      'Databases that use incremental backups, a JSON list such as ["app","crm"] (blank = all of them)',
+      depends_on=("INCREMENTAL", "true"), validate=_check_db_list),
     S("SIZE_WARN_RATIO", "backup", "float", "0.5",
       "Warn when a dump is smaller than this fraction of the previous one (0 = off)", validate=_check_ratio),
     S("PRE_BACKUP_HOOK", "backup", "text", "", "Command run before a backup; a non-zero exit aborts it"),
@@ -210,6 +238,8 @@ def normalise(setting: Setting, raw: str) -> str:
         raise ValueError("choose one of: " + ", ".join(c or "(none)" for c in setting.choices))
     if value and setting.validate is not None:
         setting.validate(value)
+    if setting.kind == "jsonlist" and value:
+        return format_db_list(value)
     return value
 
 

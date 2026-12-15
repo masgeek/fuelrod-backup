@@ -703,6 +703,10 @@ def _perform_restore(
     """
     _guard_target(cfg, adapter, target_db, interactive=interactive, force=force, safety_dump=safety_dump)
 
+    # Increments can be encrypted like any other artifact; decrypt them before
+    # the adapter sees them.
+    extra_files = [_decrypt_for_restore(p, cfg) for p in (extra_files or [])]
+
     console.print()
     console.print(f"  Restoring [bold]{backup_file.name}[/] → [bold]{target_db}[/]")
 
@@ -739,6 +743,22 @@ def _perform_restore(
 
                 progress.update(task, description=f"[cyan]Running pg_restore ({backup_file.name})…[/]")
                 _execute_pg_restore_v2(backup_file, target_db, restore_args, cfg)
+            elif extra_files:
+                # Engine-native chains (MSSQL differential, MariaDB binlog) are
+                # applied as a single unit, because the base may need to be left
+                # unrecovered (NORECOVERY) until the last increment lands.
+                no_owner = "--no-owner" in role_args
+                progress.update(
+                    task,
+                    description=f"[cyan]Restoring {backup_file.name} + {len(extra_files)} increment(s)…[/]",
+                )
+                adapter.restore_chain(
+                    target_db,
+                    backup_file,
+                    extra_files,
+                    schemas=selected_schemas,
+                    no_owner=no_owner,
+                )
             else:
                 progress.update(task, description=f"[cyan]Restoring {backup_file.name}…[/]")
                 no_owner = "--no-owner" in role_args
@@ -757,12 +777,17 @@ def _perform_restore(
                     except Exception as exc:  # noqa: BLE001
                         console.print(f"  [yellow]WARN:[/] remap {src} → {dst} failed: {exc}")
 
-            for i, extra in enumerate(extra_files or [], 1):
-                progress.update(
-                    task,
-                    description=f"[cyan]Applying increment {i}/{len(extra_files)} ({extra.name})…[/]",
-                )
-                _execute_pg_restore_v2(extra, target_db, incremental_args, cfg)
+            if adapter.supports_toc:
+                for i, extra in enumerate(extra_files or [], 1):
+                    progress.update(
+                        task,
+                        description=f"[cyan]Applying increment {i}/{len(extra_files)} ({extra.name})…[/]",
+                    )
+                    # An increment holds whole tables that the base already restored, so
+                    # replace them: drop first (keeping foreign keys), restore, re-add the keys.
+                    fk_statements = adapter.detach_tables(target_db, _tables_in_toc(adapter.read_toc(extra)))
+                    _execute_pg_restore_v2(extra, target_db, incremental_args, cfg)
+                    adapter.reattach_tables(target_db, fk_statements)
 
             progress.update(task, description=f"[green]✓ Restore complete → {target_db}[/]", total=1, completed=1)
 
@@ -876,9 +901,14 @@ def _run_restore(
 
     # Step 4 — Select backup file from that folder only
     backup_file = _step_select_file(db_dir, database)
+    backup_file = _increment_base(backup_file)
 
     if incremental_chain:
         _die("--incremental-chain requires --no-interactive (the base file must be explicit).")
+
+    # Resolve the chain from the artifact on disk, before decryption copies the
+    # base to a temporary directory away from its increments.
+    chain = _resolve_chain(backup_file, incremental_chain, adapter)
 
     if is_encrypted(backup_file):
         console.print(f"  [cyan]Encrypted[/] artifact — decrypting with {cfg.encrypt_tool}…")
@@ -999,7 +1029,7 @@ def _run_restore(
         table_args=table_args,
         role_args=role_args,
         jobs=jobs,
-        extra_files=_resolve_chain(backup_file, incremental_chain, adapter),
+        extra_files=chain,
         interactive=True,
         safety_dump=safety_dump,
     )
@@ -1067,7 +1097,12 @@ def run_restore_noninteractive(
         _die(f"Database directory not found: {db_dir}")
 
     backup_file = _resolve_backup_file(db_dir, database, file_name)
+    backup_file = _increment_base(backup_file)
     target_db = target or database
+    # Resolve the chain from the artifact on disk: decryption copies the base to a
+    # temporary directory, away from the increments that sit next to the original.
+    chain = _resolve_chain(backup_file, incremental_chain, adapter)
+    _guard_binlog_target(adapter, chain, database, target_db)
     backup_file = _decrypt_for_restore(backup_file, cfg)
 
     # ── Engine-specific options, derived from the dump itself ────────────
@@ -1122,7 +1157,6 @@ def run_restore_noninteractive(
         console.print(f"  Scope       : {scope}")
         console.print(f"  Drop first  : {'yes' if clean_args else 'no'}")
         console.print(f"  No-owner    : {'yes' if no_owner else 'no'}")
-    chain = _resolve_chain(backup_file, incremental_chain, adapter)
     console.print(f"  Increments : {len(chain) if chain else 'none'}")
     console.print(f"  Drop target : {'yes' if _target_exists(adapter, target_db) else 'no (will be created)'}")
     console.print()
@@ -1176,12 +1210,48 @@ def _resolve_chain(backup_file: Path, wanted: bool, adapter: DbAdapter) -> list[
         _die(f"{adapter.__class__.__name__} has no incremental backups — dropping the flag.")
     from .backup import incremental_chain
 
-    chain = incremental_chain(backup_file.parent, backup_file)
+    chain = incremental_chain(backup_file.parent, backup_file, adapter.incremental_kind)
     if not chain:
         console.print("  [dim]No incremental dumps newer than this base — restoring the base only.[/]")
     else:
         console.print(f"  [cyan]Chain:[/] {backup_file.name} + {len(chain)} increment(s)")
     return chain
+
+
+_TOC_TABLE_RE = re.compile(r"^\d+;\s+\d+\s+\d+\s+TABLE\s+(\S+)\s+(\S+)\s+\S+\s*$", re.MULTILINE)
+
+
+def _tables_in_toc(toc: str) -> list[tuple[str, str]]:
+    """``(schema, table)`` for every TABLE entry in a ``pg_restore --list`` listing."""
+    return [(m.group(1), m.group(2)) for m in _TOC_TABLE_RE.finditer(toc)]
+
+
+def _guard_binlog_target(
+    adapter: DbAdapter,
+    chain: list[Path],
+    source_db: str,
+    target_db: str,
+) -> None:
+    """Binlog events carry their database name, so a MariaDB chain cannot be renamed."""
+    if chain and adapter.incremental_kind == "binlog" and target_db != source_db:
+        _die(
+            f"MariaDB binlog increments replay into '{source_db}', not '{target_db}'. "
+            f"Restore the chain to '{source_db}', or restore a full dump to rename."
+        )
+
+
+def _increment_base(backup_file: Path) -> Path:
+    """Swap an increment artifact for the base backup its chain needs."""
+    if "_inc." not in backup_file.name:
+        return backup_file
+    from .backup import _load_incremental_state
+
+    state = _load_incremental_state(backup_file.parent)
+    base = state.get("base") if state else None
+    if not base or not (backup_file.parent / base).is_file():
+        _die(f"{backup_file.name} is an increment and its base backup is missing.")
+    console.print(f"  [cyan]Increment selected[/] — restoring from its base [bold]{base}[/]")
+    return backup_file.parent / base
 
 
 def _target_exists(adapter: DbAdapter, target: str) -> bool:

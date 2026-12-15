@@ -101,3 +101,59 @@ class TestMariaDb:
     def test_restore_drill_passes(self, my_cfg, my_source):
         run_backup(my_cfg, interactive=False, databases=[my_source])
         assert run_restore_test(my_cfg, database=my_source) == 0
+
+
+class TestPostgresIncremental:
+    """A full dump plus a table-level increment must restore to the latest state, FKs intact."""
+
+    def test_chain_restore_replaces_changed_tables_and_keeps_foreign_keys(self, pg_cfg, pg_source, tmp_path):
+        import time
+
+        import psycopg
+
+        from fuelrod_backup.backup import _backup_one, incremental_chain
+        from fuelrod_backup.restore import _perform_restore
+
+        def connect(dbname: str):
+            return psycopg.connect(
+                host=pg_cfg.host, port=pg_cfg.port, user=pg_cfg.user, password=pg_cfg.password,
+                dbname=dbname, autocommit=True,
+            )
+
+        pg_cfg.incremental = True
+        adapter = get_adapter(pg_cfg)
+        with connect(pg_source) as conn:
+            conn.execute("CREATE TABLE notes (id int PRIMARY KEY, item_id int REFERENCES items(id), body text)")
+            conn.execute("INSERT INTO notes VALUES (1, 1, 'n1')")
+        time.sleep(1.5)  # pg_stat counters are flushed asynchronously
+
+        full = _backup_one(pg_source, pg_cfg, adapter)
+        assert full is not None
+
+        with connect(pg_source) as conn:
+            conn.execute("INSERT INTO items (name) VALUES ('d')")  # items is referenced by notes
+        time.sleep(1.5)
+        increment = _backup_one(pg_source, pg_cfg, adapter)
+        assert increment is not None and "_inc" in increment.name
+
+        target = pg_source + "_r"
+        with connect("postgres") as admin:
+            admin.execute(f'CREATE DATABASE "{target}"')
+        try:
+            _perform_restore(
+                pg_cfg, adapter, full, target,
+                toc=adapter.read_toc(full), selected_schemas=[], schema_args=[], schema_remap={},
+                scope_args=[], clean_args=[], table_args=[], role_args=["--no-owner"], jobs=1,
+                extra_files=incremental_chain(full.parent, full, adapter.incremental_kind),
+                interactive=False, force=True,
+            )
+            with connect(target) as conn:
+                assert conn.execute("SELECT count(*) FROM items").fetchone()[0] == 4
+                assert conn.execute("SELECT count(*) FROM notes").fetchone()[0] == 1
+                fks = conn.execute(
+                    "SELECT count(*) FROM pg_constraint WHERE conrelid = 'notes'::regclass AND contype = 'f'"
+                ).fetchone()[0]
+                assert fks == 1
+        finally:
+            with connect("postgres") as admin:
+                admin.execute(f'DROP DATABASE IF EXISTS "{target}" WITH (FORCE)')
