@@ -7,7 +7,6 @@ import hashlib
 import os
 import re
 import shutil
-import sys
 import zipfile
 import zlib
 from concurrent.futures import ThreadPoolExecutor
@@ -21,8 +20,9 @@ from rich.table import Column, Table
 
 from .config import Config
 from .fileutil import human_size
-from .notify import EXIT_FAILURE, EXIT_OK, EXIT_VERIFY_FAILED, notify, report_delivery_errors
-from .output import emit, error, json_enabled, register
+from .notify import EXIT_OK, EXIT_VERIFY_FAILED, notify, report_delivery_errors
+from .output import die as _die
+from .output import emit, json_enabled, register
 
 console = register(Console())
 
@@ -41,14 +41,6 @@ _ARTIFACT_SUFFIXES = (
 
 _STATUS_ORDER = {"fail": 0, "warn": 1, "skip": 2, "ok": 3}
 _STATUS_ICON = {"ok": "[green]✓[/]", "warn": "[yellow]![/]", "fail": "[red]✗[/]", "skip": "[dim]-[/]"}
-
-
-def _die(msg: str) -> None:
-    if json_enabled():
-        error(msg)
-        sys.exit(EXIT_FAILURE)
-    console.print(f"[bold red]ERROR:[/] {msg}")
-    sys.exit(1)
 
 
 @dataclass
