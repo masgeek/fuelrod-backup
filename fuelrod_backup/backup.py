@@ -958,92 +958,62 @@ def run_backup(cfg: Config, **kwargs) -> None:
         _die(str(exc))
 
 
-def _run_backup(
-        cfg: Config,
-        *,
-        interactive: bool = True,
-        databases: list[str] | None = None,
-        compress: bool | None = None,
-        keep_days: int | None = None,
-        schemas: list[str] | None = None,
-) -> None:
-    """Main backup workflow."""
-    adapter = get_adapter(cfg)
-
-    if cfg.encrypt:
-        try:
-            validate_config(cfg)
-        except CryptoError as exc:
-            _die(str(exc))
-
-    # Apply CLI overrides before wizard (wizard may further override)
-    if compress is not None:
-        cfg.compress = compress
-    if keep_days is not None:
-        cfg.days_to_keep = keep_days
-
+def _select_interactively(cfg: Config, adapter: DbAdapter) -> tuple[list[str], dict[str, list[str]]]:
+    """The wizard: connection, databases, schemas, options, then a confirmation. Returns (databases, schemas per db)."""
     db_schemas: dict[str, list[str]] = {}
+    console.print(Panel(f"[bold cyan]{cfg.db_type.value.upper()} Backup Wizard[/]", expand=False))
 
-    if interactive:
-        console.print(Panel(f"[bold cyan]{cfg.db_type.value.upper()} Backup Wizard[/]", expand=False))
+    _wizard_connection(cfg, adapter)
 
-        _wizard_connection(cfg, adapter)
+    selected_dbs = _wizard_databases(cfg, adapter)
 
-        selected_dbs = _wizard_databases(cfg, adapter)
+    # Collect schemas for each selected database
+    for db in selected_dbs:
+        db_schemas[db] = _wizard_schemas(cfg, adapter, db)
 
-        # Collect schemas for each selected database
-        for db in selected_dbs:
-            db_schemas[db] = _wizard_schemas(cfg, adapter, db)
+    _wizard_options(cfg)
 
-        _wizard_options(cfg)
+    # Summary + confirm
+    _section("Summary")
+    console.print(f"  Engine      : [cyan]{cfg.db_type.value}[/]")
+    console.print(f"  Databases   : [bold]{', '.join(selected_dbs)}[/]")
+    for db in selected_dbs:
+        if db_schemas.get(db):
+            console.print(f"    - {db}: schemas {', '.join(db_schemas[db])}")
+    console.print(f"  Compress    : {cfg.compress}")
+    console.print(f"  Retention   : {cfg.days_to_keep} days")
+    console.print(f"  Output dir  : {cfg.backup_dir}")
+    console.print()
 
-        # Summary + confirm
-        _section("Summary")
-        console.print(f"  Engine      : [cyan]{cfg.db_type.value}[/]")
-        console.print(f"  Databases   : [bold]{', '.join(selected_dbs)}[/]")
-        for db in selected_dbs:
-            if db_schemas.get(db):
-                console.print(f"    - {db}: schemas {', '.join(db_schemas[db])}")
-        console.print(f"  Compress    : {cfg.compress}")
-        console.print(f"  Retention   : {cfg.days_to_keep} days")
-        console.print(f"  Output dir  : {cfg.backup_dir}")
-        console.print()
+    if not questionary.confirm("Proceed with backup?", default=True).ask():
+        console.print("[yellow]Aborted by user.[/]")
+        sys.exit(EXIT_ABORTED)
 
-        if not questionary.confirm("Proceed with backup?", default=True).ask():
-            console.print("[yellow]Aborted by user.[/]")
-            sys.exit(EXIT_ABORTED)
+    return selected_dbs, db_schemas
 
-        dbs_to_backup = selected_dbs
-    else:
-        # Non-interactive path
-        if not cfg.password:
-            _die("Password is required. Set it in .backup.")
 
-        try:
-            questionary.check_connection_with_countdown(adapter.check_connection, cfg.connection_timeout)
-        except TimeoutError as exc:
-            _die(str(exc))
-        console.print("[green]Connection OK.[/]")
+def _select_non_interactively(cfg: Config, adapter: DbAdapter, databases: list[str] | None) -> list[str]:
+    """Check the connection and resolve the database list from the options."""
+    if not cfg.password:
+        _die("Password is required. Set it in .backup.")
 
-        dbs_to_backup, problem = _resolve_databases(databases, cfg, adapter)
-        if problem:
-            _die(problem.capitalize() + ".")
-
-    if not cfg.base_dir:
-        _die("BASE_DIR is not set. Add it to .backup/.env config.")
-
-    Path(cfg.backup_dir).mkdir(parents=True, exist_ok=True)
-
-    from .hooks import HookError, run_hook
-
-    hook_ctx = {"engine": cfg.db_type.value, "backup_dir": str(cfg.backup_dir)}
     try:
-        run_hook(cfg.hook_pre_backup, "pre_backup", hook_ctx)
-    except HookError as exc:
-        _die(f"Backup aborted: {exc}")
+        questionary.check_connection_with_countdown(adapter.check_connection, cfg.connection_timeout)
+    except TimeoutError as exc:
+        _die(str(exc))
+    console.print("[green]Connection OK.[/]")
 
-    _section("Running Backup")
+    dbs_to_backup, problem = _resolve_databases(databases, cfg, adapter)
+    if problem:
+        _die(problem.capitalize() + ".")
+    return dbs_to_backup
 
+
+def _dump_databases(
+        cfg: Config, adapter: DbAdapter, dbs_to_backup: list[str], db_schemas: dict[str, list[str]],
+        schemas: list[str] | None,
+) -> list[dict]:
+    """Dump each database with a progress bar; returns one result entry per database."""
     n = len(dbs_to_backup)
     dumped: list[dict] = []
     with Progress(
@@ -1079,7 +1049,54 @@ def _run_backup(
                 progress.update(task_id, description=f"[red]✗ {db}[/]", completed=1)
                 _die(f"Backup failed for '{db}': {exc}")
             progress.update(overall, advance=1, description=f"[bold cyan]{i}/{n} databases[/]")
+    return dumped
 
+
+def _run_backup(
+        cfg: Config,
+        *,
+        interactive: bool = True,
+        databases: list[str] | None = None,
+        compress: bool | None = None,
+        keep_days: int | None = None,
+        schemas: list[str] | None = None,
+) -> None:
+    """Main backup workflow."""
+    adapter = get_adapter(cfg)
+
+    if cfg.encrypt:
+        try:
+            validate_config(cfg)
+        except CryptoError as exc:
+            _die(str(exc))
+
+    # Apply CLI overrides before wizard (wizard may further override)
+    if compress is not None:
+        cfg.compress = compress
+    if keep_days is not None:
+        cfg.days_to_keep = keep_days
+
+    if interactive:
+        dbs_to_backup, db_schemas = _select_interactively(cfg, adapter)
+    else:
+        dbs_to_backup, db_schemas = _select_non_interactively(cfg, adapter, databases), {}
+
+    if not cfg.base_dir:
+        _die("BASE_DIR is not set. Add it to .backup/.env config.")
+
+    Path(cfg.backup_dir).mkdir(parents=True, exist_ok=True)
+
+    from .hooks import HookError, run_hook
+
+    hook_ctx = {"engine": cfg.db_type.value, "backup_dir": str(cfg.backup_dir)}
+    try:
+        run_hook(cfg.hook_pre_backup, "pre_backup", hook_ctx)
+    except HookError as exc:
+        _die(f"Backup aborted: {exc}")
+
+    _section("Running Backup")
+
+    dumped = _dump_databases(cfg, adapter, dbs_to_backup, db_schemas, schemas)
 
     _cleanup_cfg(cfg)
     _write_manifest(cfg)
