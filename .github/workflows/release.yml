@@ -139,11 +139,17 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add pyproject.toml
-          git commit -m "chore: release ${{ steps.tag_version.outputs.new_tag }}"
-          # main was checked out at its tip and releases are serialised, so this is a fast-forward;
-          # the rebase only guards against someone pushing to main while this run was working.
-          git pull --rebase origin main
-          git push origin HEAD:main
+          if git diff --cached --quiet; then
+            # pyproject.toml already carries this version (e.g. it was bumped by hand or by an
+            # earlier run), so there is nothing to commit; building from main's tip is correct.
+            echo "pyproject.toml already at ${{ steps.tag_version.outputs.new_tag }}; no bump commit needed."
+          else
+            git commit -m "chore: release ${{ steps.tag_version.outputs.new_tag }}"
+            # main was checked out at its tip and releases are serialised, so this is a fast-forward;
+            # the rebase only guards against someone pushing to main while this run was working.
+            git pull --rebase origin main
+            git push origin HEAD:main
+          fi
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
   # ── Stage 4: build ───────────────────────────────────────────────────────────
