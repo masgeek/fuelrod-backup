@@ -11,7 +11,7 @@ import typer
 from rich.console import Console
 from rich.panel import Panel
 
-from .config import DbType, load_all_configs, load_config
+from .config import Config, DbType, load_all_configs, load_config
 from .engine_select import load_config_choosing_engine as _choose_cfg
 from .notify import EXIT_ABORTED, EXIT_FAILURE, EXIT_USAGE
 from .output import emit, enable_json, error, json_enabled, register, warn
@@ -226,13 +226,24 @@ def restore(
             ),
         ] = None,
         from_dir: Annotated[
-            Path | None,
+            str | None,
             typer.Option(
                 "--from-dir",
-                help="Backup root to restore from. Default: BASE_DIR, or a prompt when RESTORE_DIRS adds more roots.",
-                file_okay=False,
+                help="Backup root to restore from: a folder or an rclone remote such as s3:bucket/db-backup. "
+                     "Default: BASE_DIR, or a prompt when RESTORE_DIRS adds more roots.",
             ),
         ] = None,
+        fetch_latest: Annotated[
+            int,
+            typer.Option(
+                "--fetch-latest", min=0,
+                help="From a remote root, download only the newest N backups of each database (0 = all).",
+            ),
+        ] = 3,
+        keep_download: Annotated[
+            bool,
+            typer.Option("--keep-download", help="Keep backups downloaded from a remote root (default: delete)."),
+        ] = False,
         databases: Annotated[
             list[str],
             typer.Option("--db", "-d", help="Database(s) to restore (repeatable)."),
@@ -309,7 +320,16 @@ def restore(
     _validate_db_type(db_type)
     _enable_json(as_json)
     prompt_root = not no_interactive and not as_json
-    source = str(from_dir) if from_dir else None
+    source = from_dir or None
+
+    def stage_remote(cfg_: Config) -> None:
+        """A remote root is downloaded (newest backups only) into a temporary folder the wizard then reads."""
+        from .config import looks_remote
+        from .restore_source import stage_remote_root
+
+        if cfg_.restore_dir and looks_remote(cfg_.restore_dir):
+            cfg_.restore_dir = str(stage_remote_root(cfg_, fetch_latest, keep_download))
+
     if all_engines:
         configs = load_all_configs(config_file)
         if configs:
@@ -320,6 +340,7 @@ def restore(
             _apply_docker_override(cfg, use_docker)
             if source:
                 cfg.restore_dir = source
+            stage_remote(cfg)
         if len(configs) > 1:
             console.print(
                 f"[bold cyan]Restoring {len(configs)} engine(s):[/] "
@@ -350,6 +371,7 @@ def restore(
 
     cfg = _choose_cfg(config_file, db_type, interactive=prompt_root, loader=load_with_root)
     _apply_docker_override(cfg, use_docker)
+    stage_remote(cfg)
 
     if len(databases) > 1:
         # Multi-database automation: one target database per source.
@@ -2206,6 +2228,66 @@ def incremental_init(
     _configure_engine_lists(q, output, "INCREMENTAL_DATABASES", db_type)
 
 
+def _restore_suggestions(output: Path, taken) -> list[tuple[str, str]]:
+    """Places backups already go to or come from (push destinations, pull source), minus the roots already listed."""
+    from .storage import resolve_destinations
+
+    try:
+        cfg = load_config(output if output.is_file() else None)
+    except Exception:  # noqa: BLE001 — a broken config just means no suggestions
+        return []
+    found: list[tuple[str, str]] = []
+    for spec in resolve_destinations(cfg):
+        found.append((spec, "push destination"))
+    if cfg.pull_remote:
+        found.append((cfg.pull_remote, "pull source"))
+    seen: set[str] = set()
+    unique = []
+    for spec, label in found:
+        if spec and spec not in seen and not taken(spec):
+            seen.add(spec)
+            unique.append((spec, label))
+    return unique
+
+
+def _ask_restore_root(q, output: Path, taken) -> str:
+    """Ask what kind of place holds the backups (suggested push destination, rclone remote / S3, folder)."""
+    from .storage import list_remotes, rclone_available
+
+    names: list[str] = []
+    if rclone_available():
+        try:
+            names = list_remotes()
+        except SystemExit:  # rclone could not list its remotes
+            names = []
+    choices = [
+        q.Choice(f"{spec}  ({label})", value=f"use:{spec}") for spec, label in _restore_suggestions(output, taken)
+    ]
+    choices.append(q.Choice(
+        "An rclone remote / S3 (pick from the remotes configured on this machine)" if names
+        else "An rclone remote / S3 (none configured: run `rclone config` first)",
+        value="remote", disabled=None if names else "no rclone remotes found",
+    ))
+    choices += [
+        q.Choice("A local or network folder", value="local"),
+        q.Choice("Type a folder or remote (name:path) by hand", value="manual"),
+        q.Choice("Cancel", value="cancel"),
+    ]
+    kind = q.select("Where are the backups?", choices=choices).ask()
+    if kind in (None, "cancel"):
+        return ""
+    if kind.startswith("use:"):
+        return kind[4:]
+    if kind == "remote":
+        added = _init_rclone_target(
+            q, {}, "RESTORE", names, "Folder inside the remote that holds the postgres/mariadb/mssql folders "
+            "(blank = remote root)", must_exist=True,
+        )
+        return added.get("RESTORE_REMOTE", "")
+    prompt = "Folder path (e.g. D:/archive/db-backup)" if kind == "local" else "Folder or remote (name:path)"
+    return (q.text(prompt).ask() or "").strip()
+
+
 @init_app.command("restore")
 def restore_init(
         output: Annotated[
@@ -2222,7 +2304,7 @@ def restore_init(
         ] = [],
         clear: Annotated[bool, typer.Option("--clear", help="Remove every extra restore root.")] = False,
 ) -> None:
-    """Define the extra folders `restore` can read backups from (RESTORE_DIRS).
+    """Define the extra folders or rclone remotes (S3 …) `restore` can read backups from (RESTORE_DIRS).
 
     BASE_DIR is always offered; `restore` asks which root to use when more than one exists.
     Without options a small menu adds and removes roots; --add / --remove / --clear skip it.
@@ -2230,7 +2312,8 @@ def restore_init(
     import os
 
     from . import prompt as q
-    from .config import _parse_env_file, split_paths, user_config_dir
+    from .config import _parse_env_file, looks_remote, split_paths, user_config_dir
+    from .storage import list_remotes as remote_names
 
     if output is None:
         output = user_config_dir() / ".backup"
@@ -2246,6 +2329,21 @@ def restore_init(
     def add_root(path: str) -> None:
         path = path.strip().strip('"')
         if not path:
+            return
+        if looks_remote(path):
+            if any(r.strip().rstrip("/").lower() == path.rstrip("/").lower() for r in roots):
+                console.print(f"  [yellow]{path} is already listed.[/]")
+                return
+            roots.append(path)
+            try:
+                known = remote_names()
+            except SystemExit:
+                known = None  # rclone is not installed here; the entry is still saved
+            if known is not None and path.partition(":")[0] not in known:
+                console.print(
+                    f"  [yellow]Note:[/] rclone has no remote named '{path.partition(':')[0]}' on this machine "
+                    "(see `fuelrod-backup remotes`)."
+                )
             return
         if base and same(path, base):
             console.print(f"  [yellow]{path} is BASE_DIR, which is always offered.[/]")
@@ -2275,7 +2373,10 @@ def restore_init(
             if action in (None, "done"):
                 break
             if action == "add":
-                add_root(q.text("Folder to add (absolute path)").ask() or "")
+                add_root(_ask_restore_root(q, output, lambda spec: any(
+                    same(spec, r) if not looks_remote(spec) and not looks_remote(r)
+                    else spec.rstrip("/").lower() == r.rstrip("/").lower() for r in [*roots, *([base] if base else [])]
+                )))
             elif action == "remove":
                 gone = q.select("Remove which folder?", choices=roots).ask()
                 roots[:] = [r for r in roots if r != gone]

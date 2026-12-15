@@ -38,6 +38,7 @@
 | `restoretest.py` | `verify --restore-test`: restore the newest backups into a throwaway database |
 | `fileutil.py` | gunzip helper, human-readable sizes, empty-folder removal |
 | `procenv.py` | Minimal subprocess environments |
+| `restore_source.py` | Restore from a remote (rclone / S3) backup root: lists it, downloads the newest backups per database into a temporary folder, cleans up on exit |
 | `migrate/` | MariaDB → PostgreSQL migration subsystem (`report.to_dict()` feeds both `--report` and `--json`) |
 | `prompt.py` | questionary wrapper with safe Ctrl+C handling |
 

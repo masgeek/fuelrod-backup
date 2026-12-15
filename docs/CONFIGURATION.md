@@ -54,7 +54,7 @@ fails when it is out of date; regenerate it with `python -m fuelrod_backup.setti
 | `COMPRESS_FILE` | `false` | Compress backups with gzip | `init` |
 | `KEEP_DAYS` | `7` | Keep backups for N days (0 = forever) | `init` |
 | `CONNECTION_TIMEOUT` | `30` | Connection timeout in seconds | `init` |
-| `RESTORE_DIRS` | — | Extra folders `restore` can read backups from, | separated (BASE_DIR is always offered; you pick one) | `init` |
+| `RESTORE_DIRS` | — | Extra folders or rclone remotes (s3:b/dir) `restore` can read from, | separated; BASE_DIR is always offered | `init` |
 | `PG_DUMP_CMD` | `pg_dump` | pg_dump command | `init` |
 | `PG_RESTORE_CMD` | `pg_restore` | pg_restore command | `init` |
 | `PSQL_CMD` | `psql` | psql command | `init` |
