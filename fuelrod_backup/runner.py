@@ -113,8 +113,9 @@ class PgRunner:
         stats reset). It only ever increases within a stats epoch; after a
         reset every table looks changed, which falls back to a full dump.
         """
+        # Keys are schema-qualified: a table outside `public` cannot be selected by its bare name.
         query = (
-            "SELECT relname, (n_tup_ins + n_tup_upd + n_tup_del)::bigint "
+            "SELECT schemaname || '.' || relname, (n_tup_ins + n_tup_upd + n_tup_del)::bigint "
             "FROM pg_stat_user_tables"
         )
         with self._connect(dbname) as conn:

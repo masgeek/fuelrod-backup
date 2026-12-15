@@ -9,6 +9,19 @@ from ..runner import PgRunner
 from .base import DbAdapter
 
 
+def _table_pattern(qualified: str) -> str:
+    """
+    A ``schema.table`` name as a pg_dump ``-t`` pattern.
+
+    pg_dump matches a bare name only against the search path, so a table in another schema is
+    "not found" and the dump comes out empty. Each part is double-quoted so that case, dots and
+    the pattern characters ``*`` and ``?`` inside a name are taken literally.
+    """
+    schema, _, table = qualified.rpartition(".")
+    quote = lambda part: '"' + part.replace('"', '""') + '"'  # noqa: E731
+    return f"{quote(schema)}.{quote(table)}" if schema else quote(table)
+
+
 class PostgresAdapter(DbAdapter):
     supports_schemas: bool = True
     supports_roles: bool = True
@@ -105,7 +118,7 @@ class PostgresAdapter(DbAdapter):
             dbname,
         ]
         for table in tables:
-            args += ["-t", table]
+            args += ["-t", _table_pattern(table)]
 
         with out_file.open("wb") as f_out:
             self._runner.pg_dump(*args, stdout=f_out.fileno())
