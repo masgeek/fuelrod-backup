@@ -94,7 +94,7 @@ Integration tests skip unless `IT_PG_HOST` / `IT_MY_HOST` (plus matching `_PORT`
 ## Git / workflow
 
 - `develop` is the integration branch, `main` is release. PRs target `main`/`develop`.
-- `build` and `auto-approve` fire via `workflow_run` after a green `CI`; `release` runs when a PR is
+- `build` is the last stage of `CI` (the standalone build workflow was folded in); `release-pr` opens the develop→main PR via `workflow_run` after a green `CI` on `develop`; all jobs share `.github/actions/setup-poetry`; `release` runs when a PR is
   merged into `main` (and on manual dispatch).
 - Conventional Commits (`feat:`, `fix:`, `refactor:`, `chore:`, `test:`); bodies reference `VUL-nn` / issues.
 - `CLAUDE.md` only contains `@AGENTS.md` — edit this file, not both.

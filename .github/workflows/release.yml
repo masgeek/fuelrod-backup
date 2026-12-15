@@ -26,10 +26,6 @@ concurrency:
   group: release
   cancel-in-progress: false
 
-env:
-  PYTHON_VERSION: "3.15"
-  POETRY_VERSION: "2.5.3"
-
 jobs:
   # ── Stage 1: prepare ─────────────────────────────────────────────────────────
   prepare:
@@ -82,24 +78,7 @@ jobs:
           ref: main
           fetch-depth: 1
 
-      - uses: actions/setup-python@v7
-        with:
-          python-version: ${{ env.PYTHON_VERSION }}
-
-      - name: Install Poetry
-        uses: snok/install-poetry@v1
-        with:
-          virtualenvs-in-project: true
-          version: ${{ env.POETRY_VERSION }}
-
-      - name: Cache virtualenv
-        uses: actions/cache@v6
-        with:
-          path: .venv
-          key: venv-release-${{ runner.os }}-${{ hashFiles('poetry.lock') }}
-
-      - name: Install dependencies
-        run: poetry install
+      - uses: ./.github/actions/setup-poetry
 
       - name: Lint
         run: poetry run ruff check .
@@ -137,15 +116,9 @@ jobs:
       - name: Fetch tags
         run: git fetch --tags
 
-      - uses: actions/setup-python@v7
+      - uses: ./.github/actions/setup-poetry
         with:
-          python-version: ${{ env.PYTHON_VERSION }}
-
-      - name: Install Poetry
-        uses: snok/install-poetry@v1
-        with:
-          virtualenvs-in-project: true
-          version: ${{ env.POETRY_VERSION }}
+          install: "false"
 
       - name: Generate tag
         id: tag_version
@@ -185,24 +158,7 @@ jobs:
           ref: ${{ needs.version.outputs.sha }}
           fetch-depth: 1
 
-      - uses: actions/setup-python@v7
-        with:
-          python-version: ${{ env.PYTHON_VERSION }}
-
-      - name: Install Poetry
-        uses: snok/install-poetry@v1
-        with:
-          virtualenvs-in-project: true
-          version: ${{ env.POETRY_VERSION }}
-
-      - name: Cache virtualenv
-        uses: actions/cache@v6
-        with:
-          path: .venv
-          key: venv-release-${{ runner.os }}-${{ hashFiles('poetry.lock') }}
-
-      - name: Install dependencies
-        run: poetry install
+      - uses: ./.github/actions/setup-poetry
 
       - name: Build
         run: poetry build
@@ -250,15 +206,9 @@ jobs:
           makeLatest: true
           allowUpdates: true
 
-      - uses: actions/setup-python@v7
+      - uses: ./.github/actions/setup-poetry
         with:
-          python-version: ${{ env.PYTHON_VERSION }}
-
-      - name: Install Poetry
-        uses: snok/install-poetry@v1
-        with:
-          virtualenvs-in-project: true
-          version: ${{ env.POETRY_VERSION }}
+          install: "false"
 
       - name: Publish to PyPI
         run: poetry publish
