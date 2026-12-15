@@ -439,6 +439,307 @@ def check_n8n_services(cfg: Config, report: Report) -> None:
 #  Orchestration
 # ──────────────────────────────────────────────────────────────────────────────
 
+# ──────────────────────────────────────────────────────────────────────────────
+#  Server-aware checks: backup state, configuration against the server, tool versions
+# ──────────────────────────────────────────────────────────────────────────────
+
+# A database whose newest backup is older than this has probably stopped being backed up.
+_STALE_DAYS = 3
+
+
+def _server(cfg: Config):
+    """``(adapter, databases)`` when the server answers, else ``(None, reason)``."""
+    from .adapters import get_adapter
+
+    if not cfg.password:
+        return None, "no password configured"
+    try:
+        adapter = get_adapter(cfg)
+        adapter.check_connection()
+        return adapter, adapter.list_databases()
+    except Exception as exc:  # noqa: BLE001 — a driver error is a diagnosis, not a crash
+        return None, str(exc).splitlines()[0][:160] if str(exc) else type(exc).__name__
+
+
+def check_incremental_chains(cfg: Config, report: Report, *, skip_connection: bool = False) -> None:
+    """Per database: is the next run an increment, a skip, a new full — or can it not be incremental at all."""
+    from .incremental_check import BLOCKED, DISABLED, EXCLUDED, NEEDS_FULL, READY, check_engine
+
+    if not cfg.incremental:
+        return
+    if skip_connection:
+        report.add("Incremental chains", "skip", "connection checks skipped")
+        return
+    adapter, databases = _server(cfg)
+    if adapter is None:
+        report.add("Incremental chains", "skip", f"server not reachable: {databases}")
+        return
+    if not adapter.supports_incremental:
+        report.add("Incremental chains", "skip", f"{cfg.db_type.value} does not support incremental backups")
+        return
+    names = [d for d in databases if not cfg.backup_databases or d in cfg.backup_databases]
+    result = check_engine(cfg, adapter, names)
+    if cfg.db_type.value != "mariadb":  # MariaDB's prerequisites are reported by check_incremental
+        for row in result["prerequisites"]:
+            report.add(
+                "Incremental prerequisite", "ok" if row["status"] == "ok" else "fail", row["message"], row["hint"],
+            )
+    status = {READY: "ok", NEEDS_FULL: "warn", BLOCKED: "fail", EXCLUDED: "skip", DISABLED: "skip"}
+    hint = {
+        NEEDS_FULL: "Fine: the next backup takes a full dump to start a new chain.",
+        BLOCKED: "Every backup of this database is a full dump until this is fixed (see `incremental-check`).",
+    }
+    skipped = [r["database"] for r in result["databases"] if r["status"] in (EXCLUDED, DISABLED)]
+    if skipped:  # one row for all of them: a long list of "excluded" lines hides the ones that matter
+        shown = ", ".join(skipped[:6]) + (f" (+{len(skipped) - 6} more)" if len(skipped) > 6 else "")
+        report.add("Incremental: other databases", "skip", f"full dump every run (not selected): {shown}")
+    for row in (r for r in result["databases"] if r["status"] not in (EXCLUDED, DISABLED)):
+        report.add(
+            f"Incremental: {row['database']}", status.get(row["status"], "warn"),
+            f"{row['status']} — next run: {row['next_run']}; {row['detail']}", hint.get(row["status"], ""),
+        )
+
+
+def check_backup_state(cfg: Config, report: Report) -> None:
+    """What is actually on disk: empty files that would break a restore, and databases that stopped being backed up."""
+    from .catalog import list_backups
+
+    entries = list_backups(cfg.base_dir, [cfg.db_type.value]) if cfg.base_dir else []
+    if not entries:
+        report.add("Existing backups", "skip", f"none found under {cfg.backup_dir}")
+        return
+
+    empty = [e for e in entries if e.size == 0]
+    if empty:
+        shown = ", ".join(Path(e.file).name for e in empty[:5])
+        if len(empty) > 5:
+            shown += f" (+{len(empty) - 5} more)"
+        report.add(
+            "Empty backup files", "warn", f"{len(empty)} zero-byte file(s): {shown}",
+            "A failed dump left these behind; an empty increment breaks `restore --incremental-chain`. Delete them.",
+        )
+    else:
+        report.add("Empty backup files", "ok", f"none among {len(entries)} backup(s)")
+
+    newest: dict[str, float] = {}
+    for e in entries:
+        if e.size:
+            newest[e.database] = max(newest.get(e.database, 0.0), e.mtime)
+    now = time.time()
+    stale = {db: (now - m) / 86400 for db, m in newest.items() if now - m > _STALE_DAYS * 86400}
+    if stale:
+        detail = ", ".join(f"{db} ({age:.0f}d)" for db, age in sorted(stale.items(), key=lambda kv: -kv[1])[:5])
+        report.add(
+            "Backup freshness", "warn", f"no backup for over {_STALE_DAYS} days: {detail}",
+            "Is the schedule still running? See `fuelrod-backup schedule`.",
+        )
+    else:
+        report.add("Backup freshness", "ok", f"every database has a backup from the last {_STALE_DAYS} days")
+
+    for db in cfg.backup_databases:
+        if db not in newest:
+            report.add(f"Backup: {db}", "warn", "listed in BACKUP_DATABASES but no backup exists yet")
+
+
+def check_disk_headroom(cfg: Config, report: Report) -> None:
+    """Free space against what the next dump needs: twice the largest recent full backup."""
+    from .catalog import list_backups
+
+    if not cfg.base_dir or not Path(cfg.base_dir).is_dir():
+        return
+    fulls: dict[str, tuple[float, int]] = {}
+    for e in list_backups(cfg.base_dir, [cfg.db_type.value]):
+        if not e.incremental and e.size and e.mtime >= fulls.get(e.database, (0.0, 0))[0]:
+            fulls[e.database] = (e.mtime, e.size)
+    if not fulls:
+        return
+    largest_db, (_, largest) = max(fulls.items(), key=lambda kv: kv[1][1])
+    try:
+        free = shutil.disk_usage(cfg.base_dir).free
+    except OSError:
+        return
+    need = largest * 2
+    detail = f"{human_size(free)} free; the largest full backup ({largest_db}) is {human_size(largest)}"
+    if free < largest:
+        report.add("Disk headroom", "fail", detail, "The next full backup of that database will not fit.")
+    elif free < need:
+        report.add(
+            "Disk headroom", "warn", detail,
+            "Aim for twice the largest backup (the dump plus its compressed or encrypted copy).",
+        )
+    else:
+        report.add("Disk headroom", "ok", detail)
+
+
+def _schemas_of(adapter, name: str) -> list[str]:
+    try:
+        return adapter.get_user_schemas(name)
+    except Exception:  # noqa: BLE001 — one unreadable database must not hide the rest
+        return []
+
+
+def check_config_against_server(cfg: Config, report: Report, *, skip_connection: bool = False) -> None:
+    """Names in BACKUP_DATABASES / INCREMENTAL_DATABASES / INCREMENTAL_SCHEMAS that do not exist on the server."""
+    if not (cfg.backup_databases or cfg.incremental_databases or cfg.incremental_schemas):
+        return
+    if skip_connection:
+        report.add("Configured names", "skip", "connection checks skipped")
+        return
+    adapter, databases = _server(cfg)
+    if adapter is None:
+        report.add("Configured names", "skip", f"server not reachable: {databases}")
+        return
+
+    problems = 0
+    lists = (("BACKUP_DATABASES", cfg.backup_databases), ("INCREMENTAL_DATABASES", cfg.incremental_databases))
+    for key, names in lists:
+        missing = [n for n in names if n not in databases]
+        if missing:
+            problems += 1
+            report.add(
+                f"{key} names", "warn", f"not on the server: {', '.join(missing)}",
+                "Typo, or the database was dropped.",
+            )
+    if cfg.backup_databases and cfg.incremental_databases:
+        unbacked = [n for n in cfg.incremental_databases if n not in cfg.backup_databases]
+        if unbacked:
+            problems += 1
+            report.add(
+                "INCREMENTAL_DATABASES names", "warn",
+                f"never backed up (not in BACKUP_DATABASES): {', '.join(unbacked)}",
+            )
+    if cfg.incremental_schemas and adapter.supports_schemas:
+        present: set[str] = set()
+        for name in cfg.incremental_databases or cfg.backup_databases or databases:
+            if name in databases:
+                present.update(_schemas_of(adapter, name))
+        missing = [n for n in cfg.incremental_schemas if n not in present]
+        if missing:
+            problems += 1
+            report.add(
+                "INCREMENTAL_SCHEMAS names", "warn", f"no such schema in the selected databases: {', '.join(missing)}",
+                "Tables of a misspelled schema are never tracked, so increments would stay empty.",
+            )
+    if not problems:
+        report.add("Configured names", "ok", "every database and schema in the config exists on the server")
+
+
+def _tool_major(binary: str) -> int | None:
+    from .procenv import minimal_env
+
+    try:
+        out = subprocess.run(
+            [binary, "--version"], capture_output=True, text=True, timeout=15, env=minimal_env(),
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    import re
+
+    m = re.search(r"(\d+)(?:\.\d+)*", out.split(")")[-1] if ")" in out else out)
+    return int(m.group(1)) if m else None
+
+
+def check_pg_tool_versions(cfg: Config, report: Report, *, skip_connection: bool = False) -> None:
+    """pg_dump refuses to dump a server newer than itself: compare the major versions."""
+    if cfg.db_type.value != "postgres" or cfg.use_docker:
+        return
+    if skip_connection:
+        report.add("pg_dump version", "skip", "connection checks skipped")
+        return
+    adapter, info = _server(cfg)
+    if adapter is None:
+        report.add("pg_dump version", "skip", f"server not reachable: {info}")
+        return
+    try:
+        server_major = int(adapter._runner._query_one("SHOW server_version_num").strip()) // 10000  # noqa: SLF001
+    except Exception as exc:  # noqa: BLE001
+        report.add("pg_dump version", "skip", f"could not read the server version: {exc}")
+        return
+    for label, binary in (("pg_dump", cfg.pg_dump_cmd), ("pg_restore", cfg.pg_restore_cmd)):
+        if not shutil.which(binary):
+            continue
+        major = _tool_major(binary)
+        if major is None:
+            report.add(f"{label} version", "skip", "could not read the version")
+        elif major < server_major:
+            report.add(
+                f"{label} version", "fail", f"{label} {major} is older than the server ({server_major})",
+                f"Install PostgreSQL {server_major} client tools — {label} refuses to work against a newer server.",
+            )
+        else:
+            report.add(f"{label} version", "ok", f"{label} {major}, server {server_major}")
+
+
+def check_restore_roots(cfg: Config, report: Report, *, skip_connection: bool = False) -> None:
+    """Every extra place `restore` can read from (RESTORE_DIRS): does it exist and hold engine folders?"""
+    from .config import looks_remote
+    from .engine_select import available_engines
+
+    extra = [r for r in cfg.restore_roots() if r != cfg.restore_roots()[0]]
+    for root in extra:
+        name = f"Restore root {root}"
+        if looks_remote(root):
+            if skip_connection:
+                report.add(name, "skip", "connection tests skipped")
+                continue
+            from .restore_source import remote_engines
+
+            engines = remote_engines(root, cfg)
+            if engines:
+                report.add(name, "ok", f"remote; holds {', '.join(engines)}")
+            else:
+                report.add(
+                    name, "warn", "remote is unreachable or has no postgres/mariadb/mssql folders",
+                    "Run `fuelrod-backup remotes`, and check the folder layout `<engine>/<database>/<files>`.",
+                )
+        elif not Path(root).is_dir():
+            report.add(
+                name, "warn", "folder not found",
+                "Drive or network share not mounted? Remove it with `init restore`.",
+            )
+        else:
+            engines = available_engines(root)
+            if engines:
+                report.add(name, "ok", f"holds {', '.join(engines)}")
+            else:
+                report.add(
+                    name, "warn", "no postgres/mariadb/mssql folders inside",
+                    "Restore expects `<engine>/<database>/<files>`.",
+                )
+
+
+def check_rclone_oauth(cfg: Config, report: Report) -> None:
+    """Google Drive remotes on rclone's shared OAuth client are rate limited and easy to get flagged."""
+    from .config import looks_remote
+
+    specs = set(sync_destinations(cfg)) | {r for r in cfg.restore_roots() if looks_remote(r)}
+    names = {s.split(":", 1)[0] for s in specs if looks_remote(s)}
+    if not names or not shutil.which(rclone_bin()):
+        return
+    try:
+        import json
+
+        result = run_rclone_process(["config", "dump"], 30)
+        remotes = json.loads(result.stdout.decode(errors="replace") or "{}") if result.returncode == 0 else {}
+    except Exception:  # noqa: BLE001 — an unreadable rclone config is reported by the rclone checks
+        return
+    for name in sorted(names):
+        conf = remotes.get(name)
+        if not isinstance(conf, dict) or conf.get("type") != "drive":
+            continue
+        label = f"Google Drive remote {name}"
+        if conf.get("service_account_file") or conf.get("service_account_credentials"):
+            report.add(label, "ok", "uses a service account")
+        elif not conf.get("client_id"):
+            report.add(
+                label, "warn", "uses rclone's shared OAuth client (no client_id)",
+                "Shared quota and abuse limits apply. Create your own OAuth client, set client_id and "
+                f"client_secret, then `rclone config reconnect {name}:` — or use S3-compatible storage for backups.",
+            )
+        else:
+            report.add(label, "ok", "uses its own OAuth client")
+
+
 def run_doctor(cfg: Config, *, skip_connection: bool = False, collect: list | None = None) -> int:
     """Run every diagnostic. Returns a process exit code.
 
@@ -456,9 +757,16 @@ def run_doctor(cfg: Config, *, skip_connection: bool = False, collect: list | No
     if not skip_connection:
         check_connection(cfg, report)
     check_incremental(cfg, report, skip_connection=skip_connection)
+    check_incremental_chains(cfg, report, skip_connection=skip_connection)
+    check_backup_state(cfg, report)
+    check_disk_headroom(cfg, report)
+    check_config_against_server(cfg, report, skip_connection=skip_connection)
+    check_pg_tool_versions(cfg, report, skip_connection=skip_connection)
     check_encryption(cfg, report)
     check_rclone(cfg, report)
     check_destinations(cfg, report, skip_connection=skip_connection)
+    check_restore_roots(cfg, report, skip_connection=skip_connection)
+    check_rclone_oauth(cfg, report)
     check_n8n_services(cfg, report)
 
     if json_enabled():
