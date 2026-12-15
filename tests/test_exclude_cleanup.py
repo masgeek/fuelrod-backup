@@ -42,6 +42,7 @@ class TestRemoveEmptyDirs:
         (base / "postgres" / "app").mkdir(parents=True)
         (base / "postgres" / "app" / "app_1.dump").write_text("x")
         cfg = Config()
+        cfg.pull_latest = 0  # these tests cover every file; the default is the newest backup only
         cfg.base_dir = str(base)
         monkeypatch.setattr(storage, "rclone_available", lambda: True)
         monkeypatch.setattr(storage, "_upload", lambda *a, **k: None)
@@ -55,6 +56,7 @@ class TestRemoveEmptyDirs:
         (base / "postgres" / "app").mkdir(parents=True)
         (base / "postgres" / "app" / "app_1.dump").write_text("x")
         cfg = Config()
+        cfg.pull_latest = 0  # these tests cover every file; the default is the newest backup only
         cfg.base_dir = str(base)
         monkeypatch.setattr(storage, "rclone_available", lambda: True)
         monkeypatch.setattr(storage, "_upload", lambda *a, **k: None)
@@ -67,6 +69,7 @@ class TestRemoveEmptyDirs:
         (base / "postgres" / "app").mkdir(parents=True)
         (base / "postgres" / "app" / "app_1.dump").write_text("x")
         cfg = Config()
+        cfg.pull_latest = 0  # these tests cover every file; the default is the newest backup only
         cfg.base_dir = str(base)
         calls = []
         monkeypatch.setattr(storage, "rclone_available", lambda: True)
@@ -127,6 +130,7 @@ class TestExclude:
 
     def test_config_patterns_are_merged_with_the_flags(self):
         cfg = Config()
+        cfg.pull_latest = 0  # these tests cover every file; the default is the newest backup only
         _load_pull(cfg, lambda key, default="": {"PULL_EXCLUDE": " *.tmp | *_inc.* |*.tmp"}.get(key, default))
         assert cfg.pull_exclude == "*.tmp | *_inc.* |*.tmp"
         assert _exclude_list(cfg, ["x*", "*.tmp"]) == ["x*", "*.tmp", "*_inc.*"]
