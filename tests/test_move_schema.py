@@ -350,9 +350,9 @@ class TestInteractive:
             return mod.MoveReport(schema, source, target)
 
         cfg = _cfg(tmp_path)
-        monkeypatch.setattr(cli, "load_config", lambda *a, **k: cfg)
+        monkeypatch.setattr("fuelrod_backup.commands.move_schema.load_config", lambda *a, **k: cfg)
         monkeypatch.setattr("fuelrod_backup.adapters.get_adapter", lambda c: Adapter(c))
-        monkeypatch.setattr(cli, "_stdin_is_tty", lambda: True)
+        monkeypatch.setattr("fuelrod_backup.commands.move_schema._stdin_is_tty", lambda: True)
         monkeypatch.setattr(prompt, "select", fake_select)
         monkeypatch.setattr(prompt, "text", lambda message, **kw: Question(text))
         monkeypatch.setattr(mod, "move_schema", fake_move)
@@ -384,8 +384,8 @@ class TestInteractive:
 
         from fuelrod_backup import cli
 
-        monkeypatch.setattr(cli, "load_config", lambda *a, **k: _cfg(tmp_path))
-        monkeypatch.setattr(cli, "_stdin_is_tty", lambda: False)
+        monkeypatch.setattr("fuelrod_backup.commands.move_schema.load_config", lambda *a, **k: _cfg(tmp_path))
+        monkeypatch.setattr("fuelrod_backup.commands.move_schema._stdin_is_tty", lambda: False)
 
         class Adapter:
             def __init__(self, cfg):
