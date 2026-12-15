@@ -282,6 +282,7 @@ class TestFocusedInitCommands:
         dedicated = {  # asked by their own interactive flow rather than the generic per-feature loop
             "INCREMENTAL": "init incremental", "INCREMENTAL_KEEP": "init incremental",
             "INCREMENTAL_DATABASES": "init incremental", "BACKUP_DATABASES": "init databases",
+            "RESTORE_DIRS": "init restore",
         }
         for key, command in dedicated.items():
             owners.setdefault(key, []).append(command)

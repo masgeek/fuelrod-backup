@@ -97,6 +97,8 @@ SETTINGS: tuple[Setting, ...] = (
     S("COMPRESS_FILE", "core", "bool", "false", "Compress backups with gzip"),
     S("KEEP_DAYS", "core", "int", "7", "Keep backups for N days (0 = forever)", minimum=0),
     S("CONNECTION_TIMEOUT", "core", "int", "30", "Connection timeout in seconds", minimum=1),
+    S("RESTORE_DIRS", "core", "list", "",
+      "Extra folders `restore` can read backups from, | separated (BASE_DIR is always offered; you pick one)"),
     S("PG_DUMP_CMD", "core", "text", "pg_dump", "pg_dump command"),
     S("PG_RESTORE_CMD", "core", "text", "pg_restore", "pg_restore command"),
     S("PSQL_CMD", "core", "text", "psql", "psql command"),

@@ -77,6 +77,7 @@ fuelrod-backup init storage       [OPTIONS]
 fuelrod-backup init backup        [OPTIONS]
 fuelrod-backup init incremental   [OPTIONS]
 fuelrod-backup init databases     [OPTIONS]
+fuelrod-backup init restore       [OPTIONS]
 fuelrod-backup init encryption    [OPTIONS]
 fuelrod-backup init notifications [OPTIONS]
 fuelrod-backup init quota         [OPTIONS]
@@ -144,6 +145,7 @@ setting needs the server). Together they cover every setting.
 | `init backup` | `PRE_BACKUP_HOOK`, `POST_BACKUP_HOOK`, `SIZE_WARN_RATIO` |
 | `init incremental` | incremental on/off, chain length, which databases per engine |
 | `init databases` | which databases to back up, per engine |
+| `init restore` | extra backup roots `restore` can read from (`RESTORE_DIRS`): menu, or `--add` / `--remove` / `--clear` |
 | `init encryption` | `ENCRYPT*` |
 | `init notifications` | `NOTIFY_*` |
 | `init push` / `init pull` | destination or source remote, then optionally the `PUSH_*` / `PULL_*` tuning |
@@ -203,7 +205,9 @@ Interactive restore wizard with engine-specific options. PostgreSQL includes TOC
 
 The wizard navigates the backup directory in these steps:
 
-1. **Engine** — asked when several are available (`--db-type` skips it)
+0. **Backup folder** — asked first when `RESTORE_DIRS` lists extra roots (BASE_DIR is always one of them); only existing
+   folders can be picked, and each shows which engine folders it holds. `--from-dir` skips the prompt; define the roots with `init restore`
+1. **Engine** — asked when several are available (`--db-type` skips it); based on the folder chosen above
 2. **Project directory** — only when backups sit under a project folder; if `BASE_DIR/<engine>` exists (what
    `backup` writes) it is used directly
 3. **Database** — pick the database folder within the engine directory
@@ -214,7 +218,9 @@ over active connections unless you confirm (interactive) or pass `--force`. A pe
 overlapping a backup.
 
 - `--no-interactive, -n` — skip the wizard; requires `--db` (and `--project` only if backups sit under a project folder)
-- `--project, -p TEXT` — project/group folder under `BASE_DIR` (only for a project-folder layout)
+- `--from-dir PATH` — backup root to restore from (default: `BASE_DIR`; with `--no-interactive` extra `RESTORE_DIRS` are
+  only used when you pass them here)
+- `--project, -p TEXT` — project/group folder under the chosen root (only for a project-folder layout)
 - `--db, -d TEXT` — repeatable; database(s) to restore
 - `--file, -f TEXT` — backup file name inside the database folder (default: latest by mtime)
 - `--target-db TEXT` — restore into a different database name

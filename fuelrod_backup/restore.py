@@ -173,7 +173,7 @@ def _step_connection(cfg: Config, adapter: DbAdapter) -> None:
     else:
         console.print(f"  Mode   : Direct — {cfg.host}:{cfg.port}")
     console.print(f"  User   : {cfg.user}")
-    console.print(f"  Source : {cfg.base_dir}")
+    console.print(f"  Source : {cfg.restore_root()}")
     console.print()
 
     if questionary.confirm("Override connection settings?", default=False).ask():
@@ -192,11 +192,45 @@ def _step_connection(cfg: Config, adapter: DbAdapter) -> None:
     console.print("[green]Connection OK.[/]")
 
 
+def choose_restore_root(cfg: Config, source_dir: str | None = None, interactive: bool = True) -> str:
+    """
+    Decide which backup root this restore reads from and store it in ``cfg.restore_dir``.
+
+    ``--from-dir`` wins. Otherwise BASE_DIR plus RESTORE_DIRS are the candidates; when more than one
+    exists and the run is interactive the user picks one. Non-interactive runs use BASE_DIR.
+    """
+    if source_dir:
+        path = Path(source_dir).expanduser()
+        if not path.is_dir():
+            _die(f"--from-dir is not a directory: {path}")
+        cfg.restore_dir = str(path.resolve())
+        return cfg.restore_dir
+    existing = [r for r in cfg.restore_roots() if Path(r).is_dir()]
+    if len(existing) > 1 and interactive and sys.stdin.isatty():
+        from .engine_select import available_engines
+
+        choices = []
+        for root in cfg.restore_roots():
+            found = ", ".join(available_engines(root)) if Path(root).is_dir() else ""
+            note = f"[{found}]" if found else ("[no engine folders]" if Path(root).is_dir() else "[not found]")
+            tag = "  (BASE_DIR)" if root == cfg.base_dir else ""
+            choices.append(questionary.Choice(title=f"{root}{tag}  {note}", value=root, disabled=(
+                None if Path(root).is_dir() else "directory not found"
+            )))
+        picked = questionary.select("Restore from which backup folder?", choices=choices, default=existing[0]).ask()
+        if not picked:
+            _die("No backup folder selected.")
+        cfg.restore_dir = str(Path(picked).resolve())
+    elif len(existing) == 1 and existing[0] != cfg.base_dir:
+        cfg.restore_dir = str(Path(existing[0]).resolve())  # BASE_DIR is missing; the one root that exists
+    return cfg.restore_root()
+
+
 def _step_select_top_dir(cfg: Config) -> Path:
     """Step 2: pick a top-level project/group folder from BASE_DIR."""
     _section("Step 2 — Select Project Directory")
 
-    base = Path(cfg.base_dir).resolve()
+    base = Path(cfg.restore_root()).resolve()
     top_dirs = sorted([d for d in base.iterdir() if d.is_dir() and not d.is_symlink()])
     if not top_dirs:
         _die(f"No directories found in {base}")
@@ -220,7 +254,7 @@ def _step_select_top_dir(cfg: Config) -> Path:
 
 def _direct_engine_dir(cfg: Config) -> Path | None:
     """BASE_DIR/<engine> when backups are written straight under BASE_DIR (no project level)."""
-    engine_dir = Path(cfg.base_dir).resolve() / cfg.db_type.value
+    engine_dir = Path(cfg.restore_root()).resolve() / cfg.db_type.value
     return engine_dir if engine_dir.is_dir() and not engine_dir.is_symlink() else None
 
 
@@ -880,8 +914,8 @@ def _run_restore(
 
     if not cfg.password:
         _die("Password is required. Set the appropriate *_PASSWORD variable in .backup.")
-    if not cfg.base_dir or not Path(cfg.base_dir).is_dir():
-        _die(f"Backup directory not found: {cfg.base_dir}")
+    if not cfg.restore_root() or not Path(cfg.restore_root()).is_dir():
+        _die(f"Backup directory not found: {cfg.restore_root()}")
 
     console.print(Panel(f"[bold cyan]{cfg.db_type.value.upper()} Restore Wizard[/]", expand=False))
 
@@ -1068,8 +1102,8 @@ def run_restore_noninteractive(
 
     if not cfg.password:
         _die("Password is required. Set the appropriate *_PASSWORD variable in .backup.")
-    if not cfg.base_dir or not Path(cfg.base_dir).is_dir():
-        _die(f"Backup directory not found: {cfg.base_dir}")
+    if not cfg.restore_root() or not Path(cfg.restore_root()).is_dir():
+        _die(f"Backup directory not found: {cfg.restore_root()}")
     if scope not in _SCOPE_ARGS:
         _die(f"Invalid scope {scope!r}. Use one of: {', '.join(_SCOPE_ARGS)}.")
     if not database:
@@ -1080,7 +1114,7 @@ def run_restore_noninteractive(
         expand=False,
     ))
 
-    base = Path(cfg.base_dir).resolve()
+    base = Path(cfg.restore_root()).resolve()
     if project:
         top_dir = (base / project).resolve()
         _validate_resolved_path(top_dir, base)
