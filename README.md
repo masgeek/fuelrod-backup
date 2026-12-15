@@ -107,7 +107,8 @@ fuelrod-backup schedule    [OPTIONS]
 fuelrod-backup exec        KEY -- COMMAND
 ```
 
-The short alias `fr-bkp` is equivalent to `fuelrod-backup` for all commands.
+The short aliases `fr-bkp` and `fbkp` are equivalent to `fuelrod-backup` for all commands, and `python -m fuelrod_backup`
+works without installing the scripts. Hidden command aliases: `bk` = `backup`, `rs` = `restore`, `ls` = `list`.
 
 ### `init`
 
@@ -131,7 +132,6 @@ set from `init` (`init pull`, `init push` and `init sync` cover the remotes). Se
 on (for example `ENCRYPT_*` when `ENCRYPT=false`) are skipped; answers are validated; values equal to the default are not
 written; clearing an answer removes the key; everything else in the file is left alone.
 
-### `test`
 #### Focused `init` commands
 
 Each one asks only about one feature and merges the answers into the config file (`--output PATH`; `--db-type` where a
@@ -153,6 +153,7 @@ setting needs the server). Together they cover every setting.
 | `init n8n` | n8n services |
 | `init rclone` | `RCLONE_CMD` |
 
+### `test`
 
 Validate the connection and print the resolved config, **for every configured engine** (`PG_*` / `MY_*` / `MS_*`
 keys, or just `DB_TYPE`). Use `--db-type` to test one. Exits 1 if any connection fails; with `--json` and several
