@@ -138,8 +138,8 @@ class Ops:
                 line = line.strip()
                 if line.startswith("drop cascades to "):
                     line = line[len("drop cascades to "):]
-                elif not line or line.startswith("drop cascades"):
-                    continue
+                if not line or re.match(r"^\d+ other objects?$", line):
+                    continue  # the summary line; the objects themselves follow as detail lines
                 if re.match(r"^and \d+ other objects", line):
                     found.append("more objects than PostgreSQL lists (the list is cut off)")
                 elif not any(m in line for m in mine) and line != f"schema {schema}":
