@@ -54,6 +54,8 @@ fails when it is out of date; regenerate it with `python -m fuelrod_backup.setti
 | `COMPRESS_FILE` | `false` | Compress backups with gzip | `init` |
 | `KEEP_DAYS` | `7` | Keep backups for N days (0 = forever) | `init` |
 | `CONNECTION_TIMEOUT` | `30` | Connection timeout in seconds | `init` |
+| `PG_DUMP_JOBS` | `1` | PostgreSQL: tables dumped in parallel (pg_dump -j). 1 = a single process; above 1 the dump is built in a temporary folder and packed into one file (host mode; Docker falls back to 1) (only when `DB_TYPE` is set) | `init` |
+| `PG_DUMP_LEVEL` | — | PostgreSQL: pg_dump compression level 0-9 (blank = pg_dump default, 6). Lower is faster; 0 stores uncompressed data so COMPRESS_FILE can compress it (only when `DB_TYPE` is set) | `init` |
 | `RESTORE_DIRS` | — | Extra folders or rclone remotes (s3:b/dir) `restore` can read from, | separated; BASE_DIR is always offered | `init` |
 | `PG_DUMP_CMD` | `pg_dump` | pg_dump command | `init` |
 | `PG_RESTORE_CMD` | `pg_restore` | pg_restore command | `init` |
@@ -92,6 +94,10 @@ fails when it is out of date; regenerate it with `python -m fuelrod_backup.setti
 | `MS_INCREMENTAL_DATABASES` | — | SQL Server: databases that use incremental backups, a JSON list (blank = all) | `init` |
 | `PUSH_INCLUDE` | — | Globs of files push uploads, | separated, e.g. postgres/** *.dump.gz (blank = every backup) | `init --section push` |
 | `PUSH_LATEST` | `1` | Newest backups per database a push uploads (0 = all) | `init --section push` |
+| `PUSH_BWLIMIT` | `2M` | Upload bandwidth cap, e.g. 2M or 10M (rclone syntax); 0 or off = unlimited. The 2M default is the main reason a push is slow on a fast link | `init --section push` |
+| `PUSH_TPSLIMIT` | `10` | Remote API calls per second (0 = unlimited); a low value keeps providers such as Google Drive from flagging the account | `init --section push` |
+| `PUSH_TRANSFERS` | `4` | Files uploaded in parallel | `init --section push` |
+| `PUSH_STREAMS` | `4` | Connections used to upload one large file (S3 multipart concurrency); raise it on a fast link | `init --section push` |
 | `PUSH_DELETE_LOCAL` | `true` | Delete local files after a successful push | `init --section push` |
 | `PUSH_QUOTA` | — | Remote size limit, e.g. 50G (blank = no quota) | `init --section quota` |
 | `PUSH_QUOTA_TARGET` | `90` | Prune down to this percent of the quota (only when `PUSH_QUOTA` is set) | `init --section quota` |
@@ -99,6 +105,9 @@ fails when it is out of date; regenerate it with `python -m fuelrod_backup.setti
 | `PULL_REMOTE` | — | rclone remote pull downloads from | `init pull` |
 | `PULL_INCLUDE` | — | Globs of files pull downloads, | separated (blank = everything) | `init --section pull` |
 | `PULL_EXCLUDE` | — | Globs of files pull never downloads, | separated | `init --section pull` |
+| `PULL_LATEST` | `0` | Newest backups of each database pull downloads (0 = all; its manifest and an incremental's base come along) | `init --section pull` |
+| `PULL_TRANSFERS` | `4` | Files downloaded in parallel inside each database folder | `init --section pull` |
+| `PULL_STREAMS` | `8` | Connections used to download one large file (rclone --multi-thread-streams); raise it on a fast link | `init --section pull` |
 | `PULL_DELETE_REMOTE` | `false` | Delete server files after they are verified locally | `init --section pull` |
 | `PULL_KEEP_REMOTE` | `0` | Newest backups per database left on the server (only when `PULL_DELETE_REMOTE` is set) | `init --section pull` |
 | `RCLONE_CMD` | `rclone` | rclone executable (name on PATH or full path) | `init --section rclone` |

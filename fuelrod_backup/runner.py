@@ -21,6 +21,7 @@ from psycopg import sql as pgsql
 
 from .config import Config
 from .fileutil import gunzip_to_temp
+from .pgdump_dir import unpacked
 from .procenv import minimal_env
 
 
@@ -190,39 +191,43 @@ class PgRunner:
             if dump_file.suffix == ".gz":
                 tmp_plain = gunzip_to_temp(dump_file)
                 work_file = tmp_plain
-
-            if self.cfg.use_docker:
-                ctr_path = f"/tmp/pg_toc_{uuid.uuid4().hex}.dump"  # noqa: S108 — inside the container, unique per call
-                subprocess.run(
-                    ["docker", "cp", str(work_file), f"{self.cfg.service}:{ctr_path}"],
-                    check=True,
-                    env=minimal_env(),
-                )
-                try:
-                    result = subprocess.run(
-                        ["docker", "exec", self.cfg.service, self.cfg.pg_restore_cmd, "--list", ctr_path],
-                        capture_output=True,
-                        check=True,
-                        env=minimal_env(),
-                    )
-                finally:
-                    subprocess.run(
-                        ["docker", "exec", self.cfg.service, "rm", "-f", ctr_path],
-                        check=False,
-                        env=minimal_env(),
-                    )
-                return result.stdout.decode(errors="replace")
-            else:
-                result = subprocess.run(
-                    [self.cfg.pg_restore_cmd, "--list", str(work_file)],
-                    capture_output=True,
-                    check=True,
-                    env=self._host_env(),
-                )
-                return result.stdout.decode(errors="replace")
+            with unpacked(work_file) as readable:
+                return self._read_toc_from(readable)
         finally:
             if tmp_plain and tmp_plain.exists():
                 tmp_plain.unlink()
+
+    def _read_toc_from(self, work_file: Path) -> str:
+        """``pg_restore --list`` of a custom-format file or an unpacked directory-format folder."""
+        if not self.cfg.use_docker:
+            result = subprocess.run(
+                [self.cfg.pg_restore_cmd, "--list", str(work_file)],
+                capture_output=True,
+                check=True,
+                env=self._host_env(),
+            )
+            return result.stdout.decode(errors="replace")
+
+        ctr_path = f"/tmp/pg_toc_{uuid.uuid4().hex}.dump"  # noqa: S108 — inside the container, unique per call
+        subprocess.run(
+            ["docker", "cp", str(work_file), f"{self.cfg.service}:{ctr_path}"],
+            check=True,
+            env=minimal_env(),
+        )
+        try:
+            result = subprocess.run(
+                ["docker", "exec", self.cfg.service, self.cfg.pg_restore_cmd, "--list", ctr_path],
+                capture_output=True,
+                check=True,
+                env=minimal_env(),
+            )
+        finally:
+            subprocess.run(
+                ["docker", "exec", self.cfg.service, "rm", "-rf", ctr_path],
+                check=False,
+                env=minimal_env(),
+            )
+        return result.stdout.decode(errors="replace")
 
     # ──────────────────────────────────────────────────────────────
     #  Pre-flight + connection check

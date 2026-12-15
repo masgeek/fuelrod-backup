@@ -576,10 +576,13 @@ def _backup_one(
         manifest_file.unlink(missing_ok=True)
         raise
 
-    if cfg.compress and dump_file.suffix != ".bak":
+    if cfg.compress and dump_file.suffix != ".bak" and adapter.dump_is_compressed() is True:
+        # pg_dump already compressed the data: gzip on top saves a few percent for a lot of CPU time.
+        _phase(f"[dim]{db}[/]  [dim]already compressed by the engine; skipping gzip[/]")
+    elif cfg.compress and dump_file.suffix != ".bak":
         _phase(f"[cyan]{db}[/]  compressing…")
         gz_file = Path(str(dump_file) + ".gz")
-        with dump_file.open("rb") as f_in, gzip.open(gz_file, "wb", compresslevel=9) as f_out:
+        with dump_file.open("rb") as f_in, gzip.open(gz_file, "wb", compresslevel=6) as f_out:
             shutil.copyfileobj(f_in, f_out)
         dump_file.unlink()
         dump_file = gz_file

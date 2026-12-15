@@ -21,6 +21,27 @@ COMPRESS_FILE=true
 KEEP_DAYS=7
 CONNECTION_TIMEOUT=30
 
+# PostgreSQL dump speed. PG_DUMP_JOBS>1 dumps tables in parallel (host mode only; needs temporary space
+# about the size of the dump) and packs them into one file. PG_DUMP_LEVEL is pg_dump's -Z level, 0-9:
+# lower is faster (blank = default 6); with 0 COMPRESS_FILE can compress the data instead.
+# PG_DUMP_JOBS=4
+# PG_DUMP_LEVEL=1
+
+# Push speed: PUSH_BWLIMIT caps the upload (the 2M default is the usual reason a push is slow; 0 = unlimited),
+# PUSH_TPSLIMIT limits API calls per second (keep low for Google Drive), PUSH_TRANSFERS files go up at once,
+# and PUSH_STREAMS connections carry each large file (S3 multipart).
+# PUSH_BWLIMIT=0
+# PUSH_TPSLIMIT=10
+# PUSH_TRANSFERS=4
+# PUSH_STREAMS=8
+
+# Pull speed: PULL_LATEST limits a pull to the newest N backups of each database (0 = all),
+# PULL_TRANSFERS files are downloaded at once per database folder, and PULL_STREAMS connections
+# fetch each large file (rclone multi-thread download).
+# PULL_LATEST=1
+# PULL_TRANSFERS=4
+# PULL_STREAMS=8
+
 # ══════════════════════════════════════════════════════════════════════════════
 # SINGLE-ENGINE MODE  (comment out to use multi-engine mode below)
 # ══════════════════════════════════════════════════════════════════════════════

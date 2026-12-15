@@ -22,6 +22,7 @@ from .crypto import CryptoError, decrypt_if_needed, is_encrypted
 from .fileutil import gunzip_to_temp, human_size
 from .notify import EXIT_ABORTED, EXIT_FAILURE, EXIT_OK, notify, report_delivery_errors
 from .output import emit, error, json_enabled, register
+from .pgdump_dir import unpacked
 from .procenv import minimal_env
 
 console = register(Console())
@@ -622,36 +623,38 @@ def _execute_pg_restore_v2(
             tmp_plain = gunzip_to_temp(backup_file)
             work_file = tmp_plain
 
-        if cfg.use_docker:
-            ctr_path = f"/tmp/pg_restore_{uuid.uuid4().hex}.dump"  # noqa: S108 — inside the container, unique per call
-            subprocess.run(
-                ["docker", "cp", str(work_file), f"{cfg.service}:{ctr_path}"],
-                check=True,
-                env=minimal_env(),
-            )
-            subprocess.run(
-                [
-                    "docker", "exec", "-i",
-                    "-e", "PGPASSWORD",
-                    "-e", "PGUSER",
-                    cfg.service,
-                    cfg.pg_restore_cmd,
-                    *base_args,
-                    ctr_path,
-                ],
-                env=env,
-                check=True,
-            )
-        else:
-            subprocess.run(
-                [cfg.pg_restore_cmd, *base_args, str(work_file)],
-                env=env,
-                check=True,
-            )
+        # A parallel dump is a packed folder: pg_restore takes the unpacked folder as its input path.
+        with unpacked(work_file) as source:
+            if cfg.use_docker:
+                ctr_path = f"/tmp/pg_restore_{uuid.uuid4().hex}.dump"  # noqa: S108 — in the container, unique per call
+                subprocess.run(
+                    ["docker", "cp", str(source), f"{cfg.service}:{ctr_path}"],
+                    check=True,
+                    env=minimal_env(),
+                )
+                subprocess.run(
+                    [
+                        "docker", "exec", "-i",
+                        "-e", "PGPASSWORD",
+                        "-e", "PGUSER",
+                        cfg.service,
+                        cfg.pg_restore_cmd,
+                        *base_args,
+                        ctr_path,
+                    ],
+                    env=env,
+                    check=True,
+                )
+            else:
+                subprocess.run(
+                    [cfg.pg_restore_cmd, *base_args, str(source)],
+                    env=env,
+                    check=True,
+                )
     finally:
         if ctr_path:
             subprocess.run(
-                ["docker", "exec", cfg.service, "rm", "-f", ctr_path],
+                ["docker", "exec", cfg.service, "rm", "-rf", ctr_path],
                 check=False,
                 env=minimal_env(),
             )

@@ -81,7 +81,7 @@ def test_pg_restore_docker_copies_temp_file_and_cleans_up(tmp_path, monkeypatch)
     assert copied_path.endswith(".dump")
     assert not copied_path.endswith(".gz")
     assert calls[1]["cmd"][-1] == container_path
-    assert calls[2]["cmd"] == ["docker", "exec", "postgres", "rm", "-f", container_path]
+    assert calls[2]["cmd"] == ["docker", "exec", "postgres", "rm", "-rf", container_path]
     assert calls[2]["kwargs"]["check"] is False
 
 

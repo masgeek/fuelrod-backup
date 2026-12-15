@@ -68,11 +68,18 @@ class Config:
     push_include: list[str] = field(default_factory=list)  # PUSH_INCLUDE — globs push uploads (empty = all)
     pull_include: list[str] = field(default_factory=list)  # PULL_INCLUDE — globs pull downloads (empty = all)
     push_latest: int = 1           # PUSH_LATEST — newest backups per database to upload (0 = all)
+    push_bwlimit: str = "2M"       # PUSH_BWLIMIT — upload bandwidth cap (rclone syntax); "0" / "off" = unlimited
+    push_tpslimit: int = 10        # PUSH_TPSLIMIT — API transactions per second (0 = unlimited)
+    push_transfers: int = 4        # PUSH_TRANSFERS — files uploaded in parallel
+    push_streams: int = 4          # PUSH_STREAMS — connections used to upload one large file
     push_remote: str = ""          # PUSH_REMOTE — configured rclone remote (e.g. akilimo-bkp:/in); beats REMOTE
     pull_delete_remote: bool = False  # PULL_DELETE_REMOTE — delete server files after they are safely pulled
     pull_keep_remote: int = 0      # PULL_KEEP_REMOTE — newest backups per database to leave on the server
     pull_exclude: str = ""         # PULL_EXCLUDE — globs of files pull never downloads, separated by |
     pull_remote: str = ""          # PULL_REMOTE — configured rclone remote to pull from (e.g. akilimo-bkp:)
+    pull_latest: int = 0           # PULL_LATEST — newest backups per database to pull (0 = all)
+    pull_transfers: int = 4        # PULL_TRANSFERS — files downloaded in parallel inside each folder job
+    pull_streams: int = 8          # PULL_STREAMS — connections used to download one large file
     cronitor_api_key: str = ""     # CRONITOR_API_KEY — telemetry key used by `exec` / scheduled jobs
     cronitor_url: str = "https://cronitor.link"  # CRONITOR_URL — telemetry base URL
     manifest: bool = True          # MANIFEST — keep manifest.json (an index of all backups) up to date
@@ -100,6 +107,8 @@ class Config:
     s3_secret_access_key: str = ""      # S3_SECRET_ACCESS_KEY
 
     connection_timeout: int = 30  # seconds; applies to driver connect + docker subprocess checks
+    pg_dump_jobs: int = 1  # >1 dumps tables in parallel (pg_dump -F d -j N), packed into one file
+    pg_dump_level: int | None = None  # pg_dump -Z level 0-9; None = pg_dump default
     # n8n volume backup
     n8n_services: list[str] = field(default_factory=lambda: ["n8n"])
     skip_services: list[str] = field(default_factory=lambda: [])
@@ -269,6 +278,16 @@ def _load_engine_lists(cfg: Config, get) -> None:
     cfg.incremental_databases = one("INCREMENTAL_DATABASES")
 
 
+def _load_pg_dump(cfg: Config, get) -> None:
+    """PG_DUMP_JOBS (parallel table dump) and PG_DUMP_LEVEL (pg_dump -Z compression level)."""
+    try:
+        cfg.pg_dump_jobs = min(64, max(1, int(get("PG_DUMP_JOBS", "1"))))
+    except ValueError:
+        cfg.pg_dump_jobs = 1
+    raw = get("PG_DUMP_LEVEL", "").strip()
+    cfg.pg_dump_level = int(raw) if raw.isdigit() and 0 <= int(raw) <= 9 else None
+
+
 def _load_incremental(cfg: Config, get) -> None:
     """Parse INCREMENTAL / INCREMENTAL_KEEP / INCREMENTAL_DATABASES from any lookup callable."""
     cfg.incremental = get("INCREMENTAL", "false").strip().lower() in ("true", "1", "yes")
@@ -304,6 +323,15 @@ def _load_pull(cfg: Config, get) -> None:
     """Parse RCLONE_CMD / PULL_REMOTE / PUSH_REMOTE from any lookup callable."""
     cfg.rclone_cmd = get("RCLONE_CMD", "rclone").strip() or "rclone"
     cfg.pull_remote = get("PULL_REMOTE", "").strip()
+    for attr, key, default, low, high in (
+        ("pull_latest", "PULL_LATEST", 0, 0, 1000),
+        ("pull_transfers", "PULL_TRANSFERS", 4, 1, 64),
+        ("pull_streams", "PULL_STREAMS", 8, 1, 64),
+    ):
+        try:
+            setattr(cfg, attr, min(high, max(low, int(get(key, str(default))))))
+        except ValueError:
+            setattr(cfg, attr, default)
     cfg.pull_exclude = get("PULL_EXCLUDE", "").strip()
     cfg.pull_delete_remote = get("PULL_DELETE_REMOTE", "false").strip().lower() in ("true", "1", "yes", "on")
     try:
@@ -324,6 +352,16 @@ def _load_pull(cfg: Config, get) -> None:
     cfg.restore_dirs = split_paths(get("RESTORE_DIRS", ""))
     cfg.push_include = split_globs(get("PUSH_INCLUDE", ""))
     cfg.pull_include = split_globs(get("PULL_INCLUDE", ""))
+    cfg.push_bwlimit = get("PUSH_BWLIMIT", "2M").strip() or "2M"
+    for attr, key, default, low, high in (
+        ("push_tpslimit", "PUSH_TPSLIMIT", 10, 0, 1000),
+        ("push_transfers", "PUSH_TRANSFERS", 4, 1, 64),
+        ("push_streams", "PUSH_STREAMS", 4, 1, 64),
+    ):
+        try:
+            setattr(cfg, attr, min(high, max(low, int(get(key, str(default))))))
+        except ValueError:
+            setattr(cfg, attr, default)
     try:
         cfg.push_latest = max(0, int(get("PUSH_LATEST", "1")))
     except ValueError:
@@ -500,6 +538,7 @@ def load_config(config_file: Path | None = None, db_type_override: str | None = 
         cfg.connection_timeout = int(_get("CONNECTION_TIMEOUT", "30"))
     except ValueError:
         cfg.connection_timeout = 30
+    _load_pg_dump(cfg, _get)
 
     cfg.psql_cmd = _get("PSQL_CMD", "psql")
     cfg.pg_dump_cmd = _get("PG_DUMP_CMD", "pg_dump")
@@ -588,6 +627,7 @@ def _load_prefixed_config(
         cfg.connection_timeout = int(_get("CONNECTION_TIMEOUT", "30"))
     except ValueError:
         cfg.connection_timeout = 30
+    _load_pg_dump(cfg, _get)
 
     # Per-engine connection defaults
     if db_type == DbType.MARIADB:

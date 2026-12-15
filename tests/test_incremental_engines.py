@@ -1578,3 +1578,151 @@ def test_check_reports_a_full_postgres_chain_as_needing_a_new_full(tmp_path):
     assert row.status == "needs-full" and "chain is full" in row.detail
     cfg.incremental_keep = 5
     assert check_database(cfg, A(), "app", True).status == "ready"
+
+
+class TestPgDumpSpeed:
+    def test_pack_and_unpack_round_trip(self, tmp_path):
+        from fuelrod_backup.pgdump_dir import is_packed_directory, pack, unpacked
+
+        folder = tmp_path / "dump"
+        folder.mkdir()
+        (folder / "toc.dat").write_bytes(b"toc")
+        (folder / "1.dat.gz").write_bytes(b"data")
+        out = tmp_path / "db_1.dump"
+        pack(folder, out)
+        assert is_packed_directory(out)
+        with unpacked(out) as readable:
+            assert readable.is_dir() and (readable / "toc.dat").read_bytes() == b"toc"
+            kept = readable
+        assert not kept.exists(), "the unpacked copy is removed afterwards"
+
+    def test_custom_format_and_plain_files_are_passed_through(self, tmp_path):
+        from fuelrod_backup.pgdump_dir import is_packed_directory, unpacked
+
+        custom = tmp_path / "a.dump"
+        custom.write_bytes(b"PGDMP" + b"\0" * 600)
+        other = tmp_path / "b.dump"
+        other.write_bytes(b"not a tar")
+        assert not is_packed_directory(custom) and not is_packed_directory(other)
+        assert not is_packed_directory(tmp_path / "missing.dump")
+        with unpacked(custom) as readable:
+            assert readable == custom
+
+    def test_unpacking_refuses_paths_that_escape_the_folder(self, tmp_path):
+        import tarfile
+
+        from fuelrod_backup.pgdump_dir import unpacked
+
+        evil = tmp_path / "evil.dump"
+        with tarfile.open(evil, "w") as tar:
+            payload = tmp_path / "x"
+            payload.write_text("x")
+            tar.add(payload, arcname="../escaped.txt")
+        with pytest.raises(tarfile.TarError), unpacked(evil):
+            pass
+        assert not (tmp_path.parent / "escaped.txt").exists()
+
+    def test_config_parsing(self, tmp_path, clean_env, no_config_console):
+        from fuelrod_backup.config import load_config
+
+        def load(text):
+            f = tmp_path / ".backup"
+            f.write_text("DB_PASSWORD=x\n" + text, encoding="utf-8")
+            return load_config(f)
+
+        cfg = load("")
+        assert (cfg.pg_dump_jobs, cfg.pg_dump_level) == (1, None)
+        cfg = load("PG_DUMP_JOBS=4\nPG_DUMP_LEVEL=1\n")
+        assert (cfg.pg_dump_jobs, cfg.pg_dump_level) == (4, 1)
+        cfg = load("PG_DUMP_JOBS=0\nPG_DUMP_LEVEL=12\n")
+        assert (cfg.pg_dump_jobs, cfg.pg_dump_level) == (1, None)
+        cfg = load("PG_DUMP_JOBS=abc\nPG_DUMP_LEVEL=0\n")
+        assert (cfg.pg_dump_jobs, cfg.pg_dump_level) == (1, 0)
+
+    def _adapter(self, **kw):
+        from unittest.mock import MagicMock
+
+        from fuelrod_backup.adapters.postgres import PostgresAdapter
+        from fuelrod_backup.config import Config
+
+        cfg = Config()
+        cfg.use_docker = False
+        for k, v in kw.items():
+            setattr(cfg, k, v)
+        adapter = PostgresAdapter(cfg)
+        adapter._runner = MagicMock()
+        return adapter
+
+    def test_single_process_dump_uses_custom_format_and_level(self, tmp_path):
+        adapter = self._adapter(pg_dump_level=1)
+        adapter.backup_db("app", tmp_path / "app.dump", include_schemas=[], exclude_schemas=[])
+        args = adapter._runner.pg_dump.call_args.args
+        assert "-Fc" not in args and args[args.index("-F") + 1] == "c" and args[args.index("-Z") + 1] == "1"
+        assert "-j" not in args
+
+    def test_parallel_dump_uses_directory_format_and_packs_it(self, tmp_path, monkeypatch):
+        adapter = self._adapter(pg_dump_jobs=4)
+        packed = []
+        monkeypatch.setattr("fuelrod_backup.pgdump_dir.pack", lambda folder, out: packed.append((folder.name, out)))
+        out = tmp_path / "app.dump"
+        adapter.backup_db("app", out, include_schemas=[], exclude_schemas=[])
+        args = adapter._runner.pg_dump.call_args.args
+        assert args[args.index("-F") + 1] == "d" and args[args.index("-j") + 1] == "4" and "-f" in args
+        assert packed == [("dump", out)]
+        assert not list(tmp_path.glob("*.dumpdir")), "the temporary folder is removed"
+
+    def test_parallel_falls_back_in_docker_mode(self, tmp_path):
+        adapter = self._adapter(pg_dump_jobs=4, use_docker=True)
+        adapter.backup_db("app", tmp_path / "app.dump", include_schemas=[], exclude_schemas=[])
+        args = adapter._runner.pg_dump.call_args.args
+        assert "-j" not in args and args[args.index("-F") + 1] == "c"
+
+    def test_compression_flag(self):
+        assert self._adapter().dump_is_compressed() is True
+        assert self._adapter(pg_dump_level=1).dump_is_compressed() is True
+        assert self._adapter(pg_dump_level=0).dump_is_compressed() is False
+
+    def test_backup_skips_gzip_for_an_already_compressed_dump(self, tmp_path):
+        from unittest.mock import MagicMock
+
+        from fuelrod_backup.backup import _backup_one
+        from fuelrod_backup.config import Config, DbType
+
+        def run(precompressed):
+            cfg = Config()
+            cfg.db_type = DbType.POSTGRES
+            cfg.base_dir = str(tmp_path / str(precompressed))
+            cfg.compress = True
+            a = MagicMock()
+            a.supports_incremental = False
+            a.dump_extension = ".dump"
+            a.dump_is_compressed.return_value = precompressed
+            a.backup_db.side_effect = lambda db, out, **kw: out.write_text("x" * 50)
+            return _backup_one("app", cfg, a)
+
+        assert run(True).name.endswith(".dump")
+        assert run(False).name.endswith(".dump.gz")
+
+
+class TestPgDumpInitDetection:
+    def test_only_asked_for_postgres_in_host_mode(self):
+        from fuelrod_backup import settings as st
+
+        jobs, level = st.BY_KEY["PG_DUMP_JOBS"], st.BY_KEY["PG_DUMP_LEVEL"]
+        assert st.applies(jobs, {"DB_TYPE": "postgres", "USE_DOCKER": "false"})
+        assert not st.applies(jobs, {"DB_TYPE": "postgres", "USE_DOCKER": "true"})
+        assert not st.applies(jobs, {"DB_TYPE": "mariadb", "USE_DOCKER": "false"})
+        assert st.applies(level, {"DB_TYPE": "postgres", "USE_DOCKER": "true"})
+        assert not st.applies(level, {"DB_TYPE": "mssql"})
+
+    def test_suggestions_follow_the_machine(self, monkeypatch):
+        from fuelrod_backup import settings as st
+
+        monkeypatch.setattr("os.cpu_count", lambda: 16)
+        assert st.suggestion(st.BY_KEY["PG_DUMP_JOBS"])[0] == "8"
+        monkeypatch.setattr("os.cpu_count", lambda: 4)
+        assert st.suggestion(st.BY_KEY["PG_DUMP_JOBS"])[0] == "2"
+        monkeypatch.setattr("os.cpu_count", lambda: 1)
+        assert st.suggestion(st.BY_KEY["PG_DUMP_JOBS"]) is None
+        assert st.suggestion(st.BY_KEY["PG_DUMP_LEVEL"])[0] == "1"
+        assert st.suggestion(st.BY_KEY["KEEP_DAYS"]) is None
