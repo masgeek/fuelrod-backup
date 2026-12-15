@@ -35,6 +35,19 @@ def no_config_console(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _isolated_user_config(monkeypatch, tmp_path_factory):
+    """
+    Point every per-user config location at an empty temp dir.
+
+    A test that forgets to fake ``load_config`` (or patches the wrong module) would otherwise read the
+    developer's real ``%APPDATA%\\fuelrod-backup\\.backup`` and pass or fail depending on that machine.
+    """
+    home = tmp_path_factory.mktemp("home")
+    for var in ("APPDATA", "USERPROFILE", "HOME", "XDG_CONFIG_HOME"):
+        monkeypatch.setenv(var, str(home))
+
+
+@pytest.fixture(autouse=True)
 def _no_real_rclone(monkeypatch):
     """
     Tests must never run a real rclone: CI has none, and a developer machine that does would hide tests
