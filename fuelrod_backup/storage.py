@@ -550,6 +550,7 @@ def _sync_one(
         quota: str | None = None,
         collect: list | None = None,
         out: dict | None = None,
+        force: bool = False,
 ) -> int:
     """Sync backups to one destination (rclone remote or local folder), then prune old files there."""
 
@@ -708,14 +709,27 @@ def _sync_one(
             console.print(f"  [yellow]{message}[/]")
         return EXIT_OK
 
+    # Files the ledger already shows at this destination are not sent again (unless --force).
+    to_upload = list(files)
+    if cfg.push_skip_uploaded and not force:
+        to_upload = [f for f in files if not _confirmed_pushed(base_dir, f, [remote_path])]
+    already = len(files) - len(to_upload)
+    use_list = bool(keep_latest) or already > 0  # an explicit file list replaces the include patterns
+
     if not json_enabled():
         table = Table(show_header=True, header_style="bold")
         table.add_column("File", min_width=48)
         table.add_column("Size", justify="right")
+        table.add_column("Upload")
+        new = {id(f) for f in to_upload}
         for f in files:
-            table.add_row(str(f.relative_to(base_dir)), _human_size(f))
+            table.add_row(
+                str(f.relative_to(base_dir)), _human_size(f),
+                "[green]new[/]" if id(f) in new else "[dim]already uploaded[/]",
+            )
         console.print(table)
-        console.print(f"  Total: [bold]{len(files)}[/] file(s)")
+        console.print(f"  Total: [bold]{len(files)}[/] file(s), [bold]{len(to_upload)}[/] to upload"
+                      + (f", {already} already at this destination" if already else ""))
 
     transfer_args = list(TRANSFER_ARGS) + provider_args(target.provider, cfg)
     transfers = cfg.push_transfers if transfers is None else transfers
@@ -734,7 +748,10 @@ def _sync_one(
             if arg == "--checkers":
                 transfer_args[i+1] = str(checkers)
 
-    if not keep_latest:  # with --latest the exact file list is passed via --files-from instead
+    if cfg.push_skip_existing and not force:
+        transfer_args.append("--ignore-existing")  # dump names are unique: a name that exists is the same backup
+
+    if not use_list:  # with --latest or skipped files the exact file list is passed via --files-from instead
         for pat in patterns:
             transfer_args += ["--include", pat]
 
@@ -746,26 +763,30 @@ def _sync_one(
 
     removed = 0
     if dry_run:
-        console.print(f"  [dim][DRY RUN] Would copy {base_dir}/ → {remote_path}[/]")
-        for f in files:
+        console.print(f"  [dim][DRY RUN] Would copy {len(to_upload)} file(s) {base_dir}/ → {remote_path}[/]")
+        for f in to_upload:
             console.print(f"  [dim]  {f.relative_to(base_dir)}[/]")
+        if already:
+            console.print(f"  [dim]  ({already} file(s) already uploaded are skipped; --force sends them again)[/]")
+    elif not to_upload:
+        console.print(f"  [green]Nothing new to upload:[/] all {len(files)} file(s) are already at {remote_path}.")
     else:
         files_from: Path | None = None
-        if keep_latest:
+        if use_list:
             import tempfile
 
             with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as fh:
-                fh.write("\n".join(f.relative_to(base_dir).as_posix() for f in files) + "\n")
+                fh.write("\n".join(f.relative_to(base_dir).as_posix() for f in to_upload) + "\n")
                 files_from = Path(fh.name)
             transfer_args += ["--files-from", str(files_from)]
         try:
-            _upload(base_dir, remote_path, transfer_args, len(files))
+            _upload(base_dir, remote_path, transfer_args, len(to_upload))
         except StorageError as exc:
             _die(f"Upload failed — no local files were deleted: {exc}")
         finally:
             if files_from is not None:
                 files_from.unlink(missing_ok=True)
-        _record_push(base_dir, remote_path, files, provider_args(target.provider, cfg))
+        _record_push(base_dir, remote_path, to_upload, provider_args(target.provider, cfg))
 
     if delete_local:
         _section("Local cleanup")
@@ -845,7 +866,8 @@ def _sync_one(
             "files": len(files),
             "latest": keep_latest,
             "quota": quota_report.to_dict() if quota_report else None,
-            "uploaded": 0 if dry_run else len(files),
+            "uploaded": 0 if dry_run else len(to_upload),
+            "skipped_already_uploaded": already,
             "removed_locally": removed,
             "pruned_patterns": pruned,
             "prune_errors": prune_errors,

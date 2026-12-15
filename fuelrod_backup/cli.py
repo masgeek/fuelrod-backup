@@ -3614,6 +3614,14 @@ def sync_cmd(
             bool,
             typer.Option("--dry-run", "-d", help="Show what would happen — no files moved or deleted."),
         ] = False,
+        force: Annotated[
+            bool,
+            typer.Option(
+                "--force",
+                help="Upload every selected file again, ignoring the push ledger and files already at the "
+                     "destination (PUSH_SKIP_UPLOADED / PUSH_SKIP_EXISTING).",
+            ),
+        ] = False,
         days: Annotated[
             int | None,
             typer.Option("--days", "-n", help="Prune remote files older than N days (overrides BACKUP_AGE)."),
@@ -3706,6 +3714,7 @@ def sync_cmd(
     code = run_sync(
         cfg,
         remote=list(remote) or None,
+        force=force,
         dry_run=dry_run,
         age_days=days,
         include_patterns=list(include) or None,

@@ -67,6 +67,8 @@ class Config:
     push_quota: str = ""           # PUSH_QUOTA — size limit for the remote backup path, e.g. 50G ("" = off)
     push_quota_target: int = 90    # PUSH_QUOTA_TARGET — prune down to this percent of the quota
     push_quota_keep: int = 1       # PUSH_QUOTA_KEEP — newest backups per database that are never pruned
+    push_skip_uploaded: bool = True  # PUSH_SKIP_UPLOADED — never re-send files the push ledger says already arrived
+    push_skip_existing: bool = True  # PUSH_SKIP_EXISTING — rclone --ignore-existing: skip names the destination holds
     push_delete_local: bool = True # PUSH_DELETE_LOCAL — delete local files after a successful push (false = keep them)
     restore_dirs: list[str] = field(default_factory=list)  # RESTORE_DIRS — extra roots restore can read
     restore_dir: str = ""          # runtime: root chosen for this restore (empty = BASE_DIR), not a setting
@@ -403,6 +405,8 @@ def _load_pull(cfg: Config, get) -> None:
         cfg.pull_keep_remote = 0
     cfg.push_remote = get("PUSH_REMOTE", "").strip()
     cfg.push_delete_local = get("PUSH_DELETE_LOCAL", "true").strip().lower() not in ("false", "0", "no", "off")
+    cfg.push_skip_uploaded = get("PUSH_SKIP_UPLOADED", "true").strip().lower() not in ("false", "0", "no", "off")
+    cfg.push_skip_existing = get("PUSH_SKIP_EXISTING", "true").strip().lower() not in ("false", "0", "no", "off")
     cfg.push_quota = get("PUSH_QUOTA", "").strip()
     try:
         cfg.push_quota_target = min(100, max(1, int(get("PUSH_QUOTA_TARGET", "90"))))
