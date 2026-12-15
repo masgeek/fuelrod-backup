@@ -13,7 +13,7 @@ from rich.panel import Panel
 
 from .config import Config, DbType, load_all_configs, load_config
 from .engine_select import load_config_choosing_engine as _choose_cfg
-from .notify import EXIT_ABORTED, EXIT_FAILURE, EXIT_USAGE
+from .notify import EXIT_ABORTED, EXIT_FAILURE, EXIT_USAGE, EXIT_VERIFY_FAILED
 from .output import emit, enable_json, error, json_enabled, register, warn
 
 _VERSION = _pkg_version("fuelrod-backup")
@@ -1009,6 +1009,90 @@ def doctor(
             emit({"command": "doctor", "status": "fail" if code else "ok", "engines": payloads})
     if code:
         raise typer.Exit(code=code)
+
+
+@app.command("incremental-check")
+def incremental_check_cmd(
+        databases: Annotated[
+            list[str],
+            typer.Option("--db", "-d", help="Database(s) to check (repeatable). Default: BACKUP_DATABASES, else all."),
+        ] = [],
+        strict: Annotated[
+            bool,
+            typer.Option("--strict", help="Also exit non-zero when a database needs a full backup first."),
+        ] = False,
+        db_type: Annotated[str | None, _DB_TYPE_OPT] = None,
+        as_json: Annotated[bool, _JSON_OPT] = False,
+        config_file: Annotated[Path | None, _CONFIG_OPT] = None,
+) -> None:
+    """Check whether databases are ready for incremental backups.
+
+    Per engine it verifies the server prerequisites (PostgreSQL track_counts, MariaDB binary logging and
+    mysqlbinlog, SQL Server differential support), then per database the state of the backup chain: whether a base
+    exists, the chain is full, the base is still valid on the server, and what the next `backup` run will do
+    (increment, skip, or a new full). Runs for every configured engine unless --db-type is given.
+
+    Exit 3 when a database selected for incremental backups is blocked (every run would be a full dump);
+    with --strict also when it only needs a full backup first.
+    """
+    from .adapters import get_adapter
+    from .backup import _resolve_databases
+    from .incremental_check import BLOCKED, NEEDS_FULL, check_engine
+
+    _enable_json(as_json)
+    _validate_db_type(db_type)
+    results: list[dict] = []
+    for cfg in _engine_cfgs(config_file, db_type):
+        adapter = get_adapter(cfg)
+        if not cfg.password:
+            _fail(f"{cfg.db_type.value}: password is not set; cannot reach the server.", EXIT_FAILURE)
+        try:
+            adapter.check_connection()
+            names, problem = _resolve_databases(list(databases) or None, cfg, adapter)
+        except Exception as exc:  # noqa: BLE001 — surface it as an operational failure, not a traceback
+            _fail(f"{cfg.db_type.value}: cannot reach the server: {exc}", EXIT_FAILURE)
+        if problem:
+            _fail(f"{cfg.db_type.value}: {problem}", EXIT_FAILURE)
+        results.append(check_engine(cfg, adapter, names))
+
+    bad = {BLOCKED, NEEDS_FULL} if strict else {BLOCKED}
+    failing = [(r["engine"], d["database"]) for r in results for d in r["databases"] if d["status"] in bad]
+    if json_enabled():
+        emit({"command": "incremental-check", "status": "fail" if failing else "ok", "engines": results})
+    else:
+        _print_incremental_check(results)
+    if failing:
+        raise typer.Exit(code=EXIT_VERIFY_FAILED)
+
+
+def _print_incremental_check(results: list[dict]) -> None:
+    from rich.table import Table
+
+    from .incremental_check import BLOCKED, DISABLED, EXCLUDED, NEEDS_FULL, READY
+
+    style = {READY: "green", NEEDS_FULL: "yellow", BLOCKED: "red", EXCLUDED: "dim", DISABLED: "dim"}
+    for result in results:
+        console.print()
+        console.rule(f"[bold cyan]{result['engine']}[/]")
+        if not result["supported"]:
+            console.print("  This engine does not support incremental backups.")
+            continue
+        if not result["enabled"]:
+            console.print("  Incremental backups are off (INCREMENTAL=false); every run is a full dump.")
+        for row in result["prerequisites"]:
+            mark = "[green]✓[/]" if row["status"] == "ok" else "[red]✗[/]"
+            console.print(f"  {mark} {row['message']}")
+            if row["hint"]:
+                console.print(f"      [dim]{row['hint']}[/]")
+        if not result["databases"]:
+            continue
+        table = Table(show_header=True, header_style="bold")
+        for col in ("Database", "Status", "Next run", "Detail"):
+            table.add_column(col)
+        for d in result["databases"]:
+            color = style.get(d["status"], "white")
+            table.add_row(d["database"], f"[{color}]{d['status']}[/]", d["next_run"], d["detail"])
+        console.print(table)
 
 
 @app.command("verify")

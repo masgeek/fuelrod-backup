@@ -354,6 +354,33 @@ class MariaDbAdapter(DbAdapter):
             return {}
         return {"binlog_file": coords[0], "binlog_pos": coords[1]}
 
+    def incremental_prerequisites(self) -> list[tuple[str, str, str]]:
+        """Increments are captured with mysqlbinlog from the binary log, so both must be available."""
+        cfg = self._cfg
+        rows: list[tuple[str, str, str]] = []
+        if cfg.use_docker:
+            rows.append(("ok", "mysqlbinlog runs inside the container", ""))
+        elif shutil.which(cfg.mysql_binlog_cmd):
+            rows.append(("ok", f"{cfg.mysql_binlog_cmd} found", ""))
+        else:
+            rows.append((
+                "fail", f"{cfg.mysql_binlog_cmd} is not on PATH",
+                "Install mysqlbinlog / mariadb-binlog or set MYSQL_BINLOG_CMD.",
+            ))
+        try:
+            found = self._query_rows("SHOW VARIABLES LIKE 'log_bin'")
+        except Exception as exc:  # noqa: BLE001 — a driver error is a diagnosis, not a crash
+            rows.append(("fail", f"could not read log_bin: {exc}", ""))
+            return rows
+        if found and str(found[0].get("Value", "")).upper() in ("ON", "1"):
+            rows.append(("ok", "binary logging (log_bin) is ON", ""))
+        else:
+            rows.append((
+                "fail", "binary logging (log_bin) is OFF",
+                "Enable log_bin on the server; until then every run takes a full dump.",
+            ))
+        return rows
+
     def can_incremental(self, dbname: str, state: dict) -> bool:
         """A binlog increment is possible while the base's log file still exists."""
         start_file = state.get("binlog_file")

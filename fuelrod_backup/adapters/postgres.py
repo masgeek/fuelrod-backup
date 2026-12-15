@@ -59,6 +59,16 @@ class PostgresAdapter(DbAdapter):
         with out_file.open("wb") as f_out:
             self._runner.pg_dump(*base_args, stdout=f_out.fileno())
 
+    def incremental_prerequisites(self) -> list[tuple[str, str, str]]:
+        """Changed-table detection reads pg_stat_user_tables, which only moves while track_counts is on."""
+        value = self._runner._query_one("SHOW track_counts").strip().lower()  # noqa: SLF001
+        if value == "on":
+            return [("ok", "track_counts is on (table change counters are collected)", "")]
+        return [(
+            "fail", f"track_counts is {value or 'unknown'}: table change counters are not collected",
+            "Set track_counts = on in postgresql.conf and reload the server.",
+        )]
+
     def table_change_signature(self, dbname: str) -> dict[str, int]:
         """
         Per-table change counter from pg_stat_user_tables.

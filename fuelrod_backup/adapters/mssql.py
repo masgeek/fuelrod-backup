@@ -215,6 +215,11 @@ class MssqlAdapter(DbAdapter):
             return {}
         return {"base_lsn": latest[0], "base_set_id": latest[1]}
 
+    def incremental_blocker(self, dbname: str) -> str | None:
+        if dbname.lower() == "master":
+            return "SQL Server cannot take differential backups of the master database"
+        return None
+
     def can_incremental(self, dbname: str, state: dict) -> bool:
         """The differential base is the newest full backup, identified by LSN and set id."""
         base_lsn = state.get("base_lsn")

@@ -1283,3 +1283,158 @@ class TestInitRestorePicker:
         res = CliRunner().invoke(cli_mod.app, ["init", "restore", "-o", str(cfg)])
         assert res.exit_code == 0, res.output
         assert _parse_env_file(cfg)["RESTORE_DIRS"] == "s3-backup:db-backup"
+
+
+class TestIncrementalCheck:
+    class Adapter:
+        supports_incremental = True
+        incremental_kind = "differential"
+
+        def __init__(self, can=True, pending=True, blocker=None, prereqs=(), signature=None):
+            self.can, self.pending, self.blocker, self.prereqs = can, pending, blocker, list(prereqs)
+            self.signature = signature or {}
+
+        def incremental_blocker(self, db):
+            return self.blocker
+
+        def incremental_prerequisites(self):
+            return self.prereqs
+
+        def can_incremental(self, db, state):
+            return self.can
+
+        def incremental_pending(self, db, state):
+            return self.pending
+
+        def table_change_signature(self, db):
+            return self.signature
+
+    def _cfg(self, tmp_path, **kw):
+        from fuelrod_backup.config import Config
+
+        cfg = Config()
+        cfg.base_dir = str(tmp_path)
+        cfg.incremental = True
+        cfg.incremental_keep = 3
+        for k, v in kw.items():
+            setattr(cfg, k, v)
+        return cfg
+
+    def _chain(self, cfg, db="app", **state):
+        import json
+
+        d = Path(cfg.backup_dir) / db
+        d.mkdir(parents=True)
+        (d / f"{db}_1.bak").write_text("x")
+        (d / ".incremental_state.json").write_text(
+            json.dumps({"kind": "differential", "base": f"{db}_1.bak", **state}), encoding="utf-8",
+        )
+        return d
+
+    def _row(self, cfg, adapter, prereq_ok=True, db="app"):
+        from fuelrod_backup.incremental_check import check_database
+
+        return check_database(cfg, adapter, db, prereq_ok)
+
+    def test_no_chain_means_a_full_backup_comes_first(self, tmp_path):
+        row = self._row(self._cfg(tmp_path), self.Adapter())
+        assert (row.status, row.next_run) == ("needs-full", "full") and "no full backup" in row.detail
+
+    def test_ready_increment_or_skip(self, tmp_path):
+        cfg = self._cfg(tmp_path)
+        self._chain(cfg, chain_depth=1)
+        assert self._row(cfg, self.Adapter(pending=True)).next_run == "increment"
+        row = self._row(cfg, self.Adapter(pending=False))
+        assert row.status == "ready" and row.next_run.startswith("skip") and row.chain_depth == 1
+
+    def test_full_chain_and_invalid_base_need_a_new_full(self, tmp_path):
+        cfg = self._cfg(tmp_path)
+        self._chain(cfg, chain_depth=3)
+        assert "chain is full" in self._row(cfg, self.Adapter()).detail
+        cfg2 = self._cfg(tmp_path / "b")
+        self._chain(cfg2, chain_depth=0)
+        row = self._row(cfg2, self.Adapter(can=False))
+        assert row.status == "needs-full" and "no longer be extended" in row.detail
+
+    def test_missing_base_or_broken_state_file(self, tmp_path):
+        cfg = self._cfg(tmp_path)
+        d = self._chain(cfg)
+        (d / "app_1.bak").unlink()
+        assert "no longer exists" in self._row(cfg, self.Adapter()).detail
+        (d / ".incremental_state.json").write_text("{not json")
+        assert "unreadable" in self._row(cfg, self.Adapter()).detail
+
+    def test_blocked_by_prerequisites_or_by_the_database_itself(self, tmp_path):
+        cfg = self._cfg(tmp_path)
+        assert self._row(cfg, self.Adapter(), prereq_ok=False).status == "blocked"
+        row = self._row(cfg, self.Adapter(blocker="no differentials for master"), db="master")
+        assert row.status == "blocked" and "master" in row.detail
+
+    def test_excluded_and_disabled(self, tmp_path):
+        cfg = self._cfg(tmp_path, incremental_databases=["crm"])
+        assert self._row(cfg, self.Adapter()).status == "excluded"
+        assert self._row(self._cfg(tmp_path, incremental=False), self.Adapter()).status == "disabled"
+
+    def test_table_kind_counts_changed_tables(self, tmp_path):
+        import json
+
+        cfg = self._cfg(tmp_path)
+        d = Path(cfg.backup_dir) / "app"
+        d.mkdir(parents=True)
+        (d / "app_1.dump").write_text("x")
+        (d / ".incremental_state.json").write_text(
+            json.dumps({"kind": "tables", "base": "app_1.dump", "signature": {"a": 1, "b": 1}}), encoding="utf-8",
+        )
+        same = self._row(cfg, self.Adapter(signature={"a": 1, "b": 1}))
+        assert same.next_run.startswith("skip")
+        changed = self._row(cfg, self.Adapter(signature={"a": 2, "b": 1, "c": 1}))
+        assert changed.next_run == "increment of 2 table(s)"
+
+    def test_engine_report_collects_prerequisites(self, tmp_path):
+        from fuelrod_backup.config import DbType
+        from fuelrod_backup.incremental_check import check_engine
+
+        cfg = self._cfg(tmp_path, db_type=DbType.MARIADB)
+        adapter = self.Adapter(prereqs=[("ok", "mysqlbinlog found", ""), ("fail", "log_bin is OFF", "enable it")])
+        report = check_engine(cfg, adapter, ["app"])
+        assert [p["status"] for p in report["prerequisites"]] == ["ok", "fail"]
+        assert report["databases"][0]["status"] == "blocked"
+
+    def test_adapter_hooks_report_real_prerequisites(self):
+        from fuelrod_backup.adapters.mariadb import MariaDbAdapter
+        from fuelrod_backup.adapters.mssql import MssqlAdapter
+        from fuelrod_backup.config import Config, DbType
+
+        cfg = Config()
+        cfg.db_type = DbType.MARIADB
+        cfg.mysql_binlog_cmd = "definitely-not-a-binary"
+        cfg.use_docker = False
+        maria = MariaDbAdapter(cfg)
+        maria._query_rows = lambda sql, *a, **k: [{"Variable_name": "log_bin", "Value": "OFF"}]  # noqa: SLF001
+        rows = maria.incremental_prerequisites()
+        assert [r[0] for r in rows] == ["fail", "fail"]
+        assert MssqlAdapter(cfg).incremental_blocker("master") and MssqlAdapter(cfg).incremental_blocker("app") is None
+
+    def test_command_exit_codes(self, tmp_path, monkeypatch):
+        from typer.testing import CliRunner
+
+        import fuelrod_backup.cli as cli_mod
+
+        cfg = self._cfg(tmp_path, password="x")
+        adapter = self.Adapter(prereqs=[("fail", "log_bin is OFF", "")])
+        adapter.check_connection = lambda: None
+        adapter.list_databases = lambda: ["app"]
+        monkeypatch.setattr(cli_mod, "_engine_cfgs", lambda *a, **k: [cfg])
+        monkeypatch.setattr("fuelrod_backup.adapters.get_adapter", lambda c: adapter)
+        res = CliRunner().invoke(cli_mod.app, ["incremental-check"])
+        assert res.exit_code == 3 and "blocked" in res.output
+        adapter.prereqs = [("ok", "fine", "")]
+        res = CliRunner().invoke(cli_mod.app, ["incremental-check"])
+        assert res.exit_code == 0 and "needs-full" in res.output
+        assert CliRunner().invoke(cli_mod.app, ["incremental-check", "--strict"]).exit_code == 3
+        from fuelrod_backup.incremental_check import check_engine
+
+        payload = check_engine(cfg, adapter, ["app"])  # what --json emits per engine
+        assert set(payload) == {"engine", "supported", "enabled", "prerequisites", "databases"}
+        row_keys = {"database", "status", "next_run", "detail", "base", "chain_depth", "hints"}
+        assert set(payload["databases"][0]) == row_keys
