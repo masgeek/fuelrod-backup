@@ -11,7 +11,7 @@ import typer
 
 import fuelrod_backup.cli as cli_mod
 from fuelrod_backup import settings as st
-from fuelrod_backup.commands import init_prompts
+from fuelrod_backup.commands import init_config, init_prompts
 from fuelrod_backup.config import Config, _load_ops, _load_pull, _parse_env_file
 
 SECRETISH = "placeholder-" + "value"
@@ -232,7 +232,7 @@ class TestInitCommand:
     def test_list_json_contains_every_setting(self, tmp_path, capsys):
         cfg = tmp_path / ".backup"
         cfg.write_text(f"RETENTION=daily=7\nDB_PASSWORD={SECRETISH}\n")
-        cli_mod._print_settings(cfg, as_json=True)
+        init_config._print_settings(cfg, as_json=True)
         data = json.loads(capsys.readouterr().out)
         assert {r["key"] for r in data["settings"]} == set(st.BY_KEY)
         by_key = {r["key"]: r for r in data["settings"]}
@@ -244,7 +244,7 @@ class TestInitCommand:
 
     def test_unknown_section_is_a_usage_error(self, tmp_path):
         with pytest.raises((SystemExit, typer.Exit)):
-            cli_mod.init_config(output=tmp_path / ".backup", section=["nope"], advanced=False,
+            init_config.init_config(output=tmp_path / ".backup", section=["nope"], advanced=False,
                                 list_settings=False, as_json=False)
 
 

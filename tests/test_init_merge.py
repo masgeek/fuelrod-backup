@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-import fuelrod_backup.cli as cli_mod
-from fuelrod_backup.commands import config_files
+from fuelrod_backup.commands import config_files, init_config
 from fuelrod_backup.config import _parse_env_file
 
 OLD, NEW = "old-" + "value", "new-" + "value"  # placeholders, not credentials
@@ -126,7 +125,7 @@ def test_deselected_engine_credentials_are_removed_by_the_multi_engine_wizard(tm
     )
     captured = {}
     monkeypatch.setattr(
-        cli_mod, "_write_config",
+        init_config, "_write_config",
         lambda output, lines, updating, remove=None: captured.update(remove=remove),
     )
 
@@ -158,5 +157,5 @@ def test_deselected_engine_credentials_are_removed_by_the_multi_engine_wizard(tm
 
     from fuelrod_backup.config import _parse_env_file as parse
 
-    cli_mod._init_multi_engine(Q(), cfg, True, parse(cfg))
+    init_config._init_multi_engine(Q(), cfg, True, parse(cfg))
     assert captured["remove"] == {"MY_USERNAME", "MY_PASSWORD", "MY_HOST", "MY_PORT"}
