@@ -5,7 +5,20 @@
 | Module | Responsibility |
 |--------|---------------|
 | `cli.py` | Typer app, callback and command registration (the entry point) |
-| `commands/` | One module per command group (command bodies, wizards, helpers); `commands/common.py` holds the shared option definitions, console and `_fail` / `_enable_json` / `_stdin_is_tty` helpers |
+| `commands/` | One module per command group; `cli.py` only registers them. Tests patch names in the module that *uses* them (e.g. `commands.backup_restore.load_config`) |
+| `commands/common.py` | Shared option definitions, `console`, `_fail` / `_enable_json` / `_stdin_is_tty` / `_engine_cfgs` |
+| `commands/backup_restore.py` | `backup` and `restore` commands, `--replace` / `--incremental-db` flag helpers, dry-run plan |
+| `commands/status.py` | `list`, `remotes`, `doctor`, `verify`, `test` |
+| `commands/maintenance.py` | `purge`, `drop`, `create`, `exec`, `n8n-backup`, `n8n-restore`, `quota`, `wal-prune` |
+| `commands/schedule.py` | `schedule` command and its wizard |
+| `commands/incremental.py` | `incremental check` / `incremental scan` (and the hyphenated aliases) |
+| `commands/transfer.py` | `pull` and `sync` / `push` |
+| `commands/move_schema.py` | `move-schema` command |
+| `commands/migrate_db.py` | `migrate` command (MariaDB to PostgreSQL) |
+| `commands/config_files.py` | Merge-not-rewrite config writers (`_write_config`, `_update_config_keys`) shared by the wizards |
+| `commands/init_config.py` | Bare `init` wizard (single- and multi-engine) |
+| `commands/init_prompts.py` | Prompts shared by the init wizards (settings, database picker, rclone destinations) |
+| `commands/init_focused.py` | `init databases/incremental/restore/sync/pull/push` and the settings-driven `init <feature>` commands |
 | `config.py` | Config parsing, three-layer merge, auto-discovery |
 | `adapters/` | Engine implementations (postgres, mariadb, mssql) |
 | `backup.py` | Backup wizard, execution, retention cleanup |

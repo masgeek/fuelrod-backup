@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from fuelrod_backup import pull, storage
-from fuelrod_backup.commands import init_prompts
+from fuelrod_backup.commands import init_focused, init_prompts
 from fuelrod_backup.config import Config, _load_pull
 from fuelrod_backup.storage import run_sync
 from tests.conftest import patch_rclone
@@ -196,7 +196,6 @@ class TestInitPushAsksSpeedSettings:
     def test_init_push_prompts_for_them_and_writes_the_answers(self, tmp_path, monkeypatch):
         from types import SimpleNamespace
 
-        from fuelrod_backup import cli as cli_mod
 
         class Ask:
             def __init__(self, v):
@@ -216,7 +215,7 @@ class TestInitPushAsksSpeedSettings:
             password=lambda *a, **k: Ask(None), checkbox=lambda *a, **k: Ask([]), Choice=lambda *a, **k: None,
         )
         out = tmp_path / ".backup"
-        cli_mod._run_extras(q, out, "push", "Push behaviour")
+        init_focused._run_extras(q, out, "push", "Push behaviour")
         text_out = out.read_text(encoding="utf-8")
         assert "PUSH_BWLIMIT=0" in text_out and "PUSH_STREAMS=8" in text_out
         assert any("PUSH_TRANSFERS" in a for a in asked) and any("PUSH_TPSLIMIT" in a for a in asked)

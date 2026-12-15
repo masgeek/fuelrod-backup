@@ -18,6 +18,7 @@ from fuelrod_backup.backup import (
     _load_incremental_state,
     incremental_chain,
 )
+from fuelrod_backup.commands import init_focused
 from fuelrod_backup.config import Config, DbType
 from fuelrod_backup.restore import _guard_binlog_target, _increment_base
 
@@ -606,7 +607,9 @@ class TestIncrementalInit:
 
         for name in ("Choice", "confirm", "text", "checkbox"):
             monkeypatch.setattr(prompt_mod, name, getattr(_Q, name), raising=False)
-        monkeypatch.setattr(cli_mod, "load_config", lambda *a, **k: _cfg(tmp_path, DbType.POSTGRES))
+        monkeypatch.setattr(
+            "fuelrod_backup.commands.init_focused.load_config", lambda *a, **k: _cfg(tmp_path, DbType.POSTGRES),
+        )
         monkeypatch.setattr(
             "fuelrod_backup.adapters.get_adapter",
             lambda _c: type("A", (), {
@@ -658,7 +661,9 @@ class TestBackupDatabaseSelection:
         )
         monkeypatch.setattr(prompt_mod, "confirm", lambda *a, **k: _Ask(True), raising=False)
         monkeypatch.setattr(prompt_mod, "checkbox", lambda *a, **k: _Ask(["crm"]), raising=False)
-        monkeypatch.setattr(cli_mod, "load_config", lambda *a, **k: _cfg(tmp_path, DbType.POSTGRES))
+        monkeypatch.setattr(
+            "fuelrod_backup.commands.init_focused.load_config", lambda *a, **k: _cfg(tmp_path, DbType.POSTGRES),
+        )
         monkeypatch.setattr(
             "fuelrod_backup.adapters.get_adapter",
             lambda _c: type("A", (), {
@@ -1313,7 +1318,7 @@ class TestInitRestorePicker:
         return f
 
     def test_suggests_push_and_pull_places_and_skips_taken_ones(self, tmp_path, monkeypatch):
-        from fuelrod_backup.cli import _ask_restore_root
+        from fuelrod_backup.commands.init_focused import _ask_restore_root
 
         monkeypatch.setattr("fuelrod_backup.storage.rclone_available", lambda: False)
         q = self.Q(["use:s3-backup:db-backup"])
@@ -1326,7 +1331,7 @@ class TestInitRestorePicker:
         assert any("none configured" in t for t in titles)  # rclone missing: remote option is disabled
 
     def test_rclone_remote_flow_builds_name_path(self, tmp_path, monkeypatch):
-        from fuelrod_backup.cli import _ask_restore_root
+        from fuelrod_backup.commands.init_focused import _ask_restore_root
 
         monkeypatch.setattr("fuelrod_backup.storage.rclone_available", lambda: True)
         monkeypatch.setattr("fuelrod_backup.storage.list_remotes", lambda: ["s3-backup", "akilimo-bkp"])
@@ -1335,7 +1340,7 @@ class TestInitRestorePicker:
         assert set(q.menus[1][1]) == {"akilimo-bkp:", "s3-backup:"}
 
     def test_local_manual_and_cancel(self, tmp_path, monkeypatch):
-        from fuelrod_backup.cli import _ask_restore_root
+        from fuelrod_backup.commands.init_focused import _ask_restore_root
 
         monkeypatch.setattr("fuelrod_backup.storage.rclone_available", lambda: False)
         cfg = self._cfg(tmp_path)
@@ -1892,7 +1897,6 @@ class TestPerDatabaseSchemas:
     def test_init_asks_for_every_database(self, tmp_path, monkeypatch):
         from types import SimpleNamespace
 
-        from fuelrod_backup import cli as cli_mod
 
         class Ask:
             def __init__(self, v):
@@ -1923,7 +1927,7 @@ class TestPerDatabaseSchemas:
             ),
         )
         q = SimpleNamespace(checkbox=checkbox, Choice=lambda title, checked=False, value=None: title, text=None)
-        cli_mod._configure_incremental_schemas(q, out, "postgres")
+        init_focused._configure_incremental_schemas(q, out, "postgres")
         text = out.read_text(encoding="utf-8")
         assert asked == ["app", "crm"]
         assert 'INCREMENTAL_DB_SCHEMAS={"app":["public"],"crm":["sales","hr"]}' in text
