@@ -94,6 +94,7 @@ fuelrod-backup verify    [OPTIONS]
 fuelrod-backup doctor     [OPTIONS]
 fuelrod-backup incremental check [OPTIONS]   # alias: inc check
 fuelrod-backup incremental scan  [OPTIONS]   # alias: inc scan
+fuelrod-backup move-schema SCHEMA [OPTIONS]   # move a PostgreSQL schema to another database
 fuelrod-backup wal-prune        [OPTIONS]   # prune the PostgreSQL WAL archive (WAL_ARCHIVE_DIR)
 fuelrod-backup migrate    [OPTIONS]
 fuelrod-backup n8n-backup  [OPTIONS]
@@ -481,6 +482,29 @@ are deleted, as long as the base reached a destination:
   times. Older readers ignore the extra field.
 
 Restoring still needs the base and increments on disk: `pull` them first.
+
+### Moving a schema to another database (`move-schema`)
+
+`fuelrod-backup move-schema workflow --from-db fuelrod --to-db n8n --create-db` moves one PostgreSQL schema to another
+database on the same server (omit `--from-db` / `--to-db` on a terminal to pick them). The source is not touched until
+the copy is verified:
+
+1. **Checks:** the schema exists, the target has no schema of that name, and nothing the schema needs lives elsewhere:
+   a foreign key to a table in another schema, or an extension owned by the schema, stops the move (listed). Foreign
+   keys *from* other schemas only block the final drop.
+2. **Safety dump:** `BASE_DIR/postgres/<source>/schema-moves/<db>_<schema>_<stamp>.dump` (just that schema).
+3. **Restore** into the target (created with `--create-db`; owners and privileges are dropped unless `--keep-owner`).
+   A failed restore removes its partial copy and leaves the source alone.
+4. **Verify:** every table exists in both places with the same exact row count.
+5. **Drop (optional):** with `--drop-source`, or by typing the schema name when asked on a terminal. A rolled-back
+   `DROP SCHEMA ... CASCADE` first lists what would go with it; if any of that is outside the schema (a view or foreign
+   key elsewhere) the source is kept. Without the flag the source is kept, and the command prints how to finish later:
+   `move-schema ... --resume --drop-source` verifies the existing copy again and then drops.
+
+`--dry-run` runs the checks and prints the tables and row counts. Exit code 1 on a problem, 4 when declined. It
+takes the per-engine run lock, so a backup cannot run at the same time. Afterwards point the application at the new
+database (for n8n: `DB_POSTGRESDB_DATABASE` and `DB_POSTGRESDB_SCHEMA`); sequences, views, functions and indexes of
+the schema move with it, but roles and extensions the target does not have must be created there first.
 
 ### Pruning the PostgreSQL WAL archive
 
