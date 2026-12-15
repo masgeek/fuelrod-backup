@@ -292,6 +292,20 @@ free disk space, retention settings, required external binaries (`pg_dump`, `pg_
 `mariadb-dump`, `mysql`), Docker and service state, the database connection, and the `rclone`
 remote plus n8n service list. Each failure prints a hint with the fix. Exits non-zero on failure.
 
+_Backup state and configuration_ (the server-dependent ones are skipped with `--skip-connection` or when the server is
+unreachable):
+
+| Check | Looks at |
+|---|---|
+| Incremental prerequisites and chains | PostgreSQL `track_counts`, and per database whether the next run is an increment, a skip or a new full (same logic as `incremental-check`); databases not selected for increments collapse into one row |
+| Empty backup files | zero-byte dumps or increments left by a failed run, which break `restore --incremental-chain` |
+| Backup freshness | databases whose newest backup is over 3 days old, and `BACKUP_DATABASES` entries with no backup at all |
+| Disk headroom | free space against the largest recent full backup: a warning below twice its size, a failure below its size |
+| Configured names | names in `BACKUP_DATABASES`, `INCREMENTAL_DATABASES` and `INCREMENTAL_SCHEMAS` that do not exist on the server, or that are never backed up |
+| `pg_dump` / `pg_restore` version | a client older than the server, which refuses to work (host mode only) |
+| Restore roots | every `RESTORE_DIRS` folder or remote exists and holds `<engine>` folders |
+| Google Drive OAuth | a Drive remote still on rclone's shared OAuth client, which is rate limited and easier to get flagged |
+
 ### `verify`
 
 Prove that backup files on disk are actually restorable. Exits non-zero if any artifact fails,
@@ -344,9 +358,9 @@ engine reports no changes. Restore with `--incremental-chain`:
 fuelrod-backup restore -n -p fuelrod -d app --file app_20260101_000000.dump     --incremental-chain --target-db app --yes
 ```
 
-- The base of a chain is never pruned by `KEEP_DAYS`; only `_inc` files rotate, keeping the newest
-  `INCREMENTAL_KEEP`. Differential and binlog chains cannot skip a middle artifact, so reaching the
-  limit starts a new full base instead.
+- The base of a chain is never pruned by `KEEP_DAYS`. A chain holds at most `INCREMENTAL_KEEP` increments: no
+  engine can drop a middle one (each holds only what changed since the run before it, or must be applied in
+  sequence), so reaching the limit starts a new full base, and the old chain is removed once the new base exists.
 - If a chain cannot be extended — MSSQL reports a newer full backup than the recorded base LSN, or
   MariaDB binary logs were purged — the run automatically falls back to a fresh full dump.
 - Pointing restore at an `_inc` artifact resolves the chain's base from the sidecar and applies the
