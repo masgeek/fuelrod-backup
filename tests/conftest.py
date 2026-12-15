@@ -62,6 +62,6 @@ def _no_real_rclone(monkeypatch):
 
 
 def patch_rclone(monkeypatch, fake) -> None:
-    """Install *fake* as ``_run_rclone`` everywhere it is imported (storage, manifest and quota each bind it)."""
-    for module in ("storage", "manifest", "quota"):
+    """Install *fake* as ``_run_rclone`` wherever it is imported (storage, manifest, quota, chains bind it)."""
+    for module in ("storage", "manifest", "quota", "chains"):
         monkeypatch.setattr(f"fuelrod_backup.{module}._run_rclone", fake)

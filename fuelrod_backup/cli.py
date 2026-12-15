@@ -11,10 +11,10 @@ import typer
 from rich.console import Console
 from rich.panel import Panel
 
-from .config import DbType, load_all_configs, load_config
+from .config import Config, DbType, load_all_configs, load_config
 from .engine_select import load_config_choosing_engine as _choose_cfg
-from .notify import EXIT_ABORTED, EXIT_FAILURE, EXIT_USAGE
-from .output import emit, enable_json, error, json_enabled, register
+from .notify import EXIT_ABORTED, EXIT_FAILURE, EXIT_USAGE, EXIT_VERIFY_FAILED
+from .output import emit, enable_json, error, json_enabled, register, warn
 
 _VERSION = _pkg_version("fuelrod-backup")
 
@@ -27,8 +27,11 @@ def _version_callback(value: bool) -> None:
 
 app = typer.Typer(
     name="fuelrod-backup",
-    help="Interactive database backup and restore tool (PostgreSQL, MariaDB, MSSQL).",
+    help="Interactive database backup and restore tool (PostgreSQL, MariaDB, MSSQL).\n\n"
+         "Aliases: fr-bkp, fbkp (commands) \u2022 bk = backup, rs = restore, ls = list.\n\n"
+         "With no command (just `fr-bkp`) it runs `backup`; use --help to list the commands.",
     add_completion=False,
+    invoke_without_command=True,
 )
 
 # `init` is a group: bare `init` runs the full wizard, `init incremental` a focused one.
@@ -56,6 +59,7 @@ def _force_utf8_output() -> None:
 
 @app.callback()
 def _main(
+    ctx: typer.Context,
     version: Annotated[
         bool,
         typer.Option("--version", "-V", callback=_version_callback, is_eager=True, help="Show version and exit."),
@@ -64,6 +68,8 @@ def _main(
 ) -> None:
     _force_utf8_output()
     _enable_json(as_json)
+    if ctx.invoked_subcommand is None:
+        ctx.invoke(backup, as_json=as_json)  # bare `fuelrod-backup` / `fr-bkp` is the same as `backup`
 console = register(Console())
 
 # Reusable option definitions
@@ -153,6 +159,30 @@ def backup(
             list[str],
             typer.Option("--schema", "-s", help="Schemas to back up (repeatable). Only applies to supported engines."),
         ] = [],
+        replace_within: Annotated[
+            str | None,
+            typer.Option(
+                "--replace-within",
+                help="Interval such as 15m, 90s or 2h: replace this database's earlier full backups made less "
+                     "than this long ago (default: BACKUP_REPLACE_WINDOW; 0 = off). Never touches incremental chains.",
+            ),
+        ] = None,
+        replace: Annotated[
+            bool | None,
+            typer.Option(
+                "--replace/--no-replace",
+                help="Replace earlier full backups made within BACKUP_REPLACE_WINDOW (default 15m); overrides "
+                     "BACKUP_REPLACE.",
+            ),
+        ] = None,
+        exclude_db: Annotated[
+            list[str],
+            typer.Option(
+                "--exclude-db", "-X",
+                help="Database(s) to skip entirely (repeatable); added to BACKUP_EXCLUDE_DATABASES and also "
+                     "removes the name from --db.",
+            ),
+        ] = [],
         incremental_db: Annotated[
             list[str],
             typer.Option(
@@ -161,25 +191,50 @@ def backup(
                      "INCREMENTAL_DATABASES; every other database gets a full dump.",
             ),
         ] = [],
+        incremental_schema: Annotated[
+            list[str],
+            typer.Option(
+                "--incremental-schema",
+                help="PostgreSQL: track only these schemas for increments (repeatable). Overrides "
+                     "INCREMENTAL_SCHEMAS; tables in other schemas are captured by full backups only.",
+            ),
+        ] = [],
+        dry_run: Annotated[
+            bool,
+            typer.Option(
+                "--dry-run",
+                help="Show what would happen to every database (full dump, increment, skipped, excluded, or an "
+                     "earlier backup replaced by the replace window) and change nothing.",
+            ),
+        ] = False,
         use_docker: Annotated[bool | None, _DOCKER_OPT] = None,
         db_type: Annotated[str | None, _DB_TYPE_OPT] = None,
         as_json: Annotated[bool, _JSON_OPT] = False,
         config_file: Annotated[Path | None, _CONFIG_OPT] = None,
 ) -> None:
-    """Back up one or more databases (postgres | mariadb | mssql).
+    """Back up one or more databases (postgres | mariadb | mssql). Alias: bk.
 
     Use --all-engines to back up every engine whose PG_/MY_/MS_ credentials
-    are configured, running all engines in parallel.
+    are configured, running all engines in parallel. --dry-run previews every
+    configured engine (or only --db-type) without --all-engines.
     """
     from .backup import run_backup, run_parallel_backup
 
     _validate_db_type(db_type)
     _enable_json(as_json)
+    if dry_run:
+        _backup_dry_run(
+            config_file, db_type, list(databases), exclude_db, incremental_db, incremental_schema,
+            replace_within, replace, use_docker,
+        )
+        return
     if all_engines:
         configs = load_all_configs(config_file)
         for cfg in configs:
             _apply_docker_override(cfg, use_docker)
-            _apply_incremental_dbs(cfg, incremental_db)
+            _apply_incremental_dbs(cfg, incremental_db, incremental_schema)
+            cfg.exclude_databases_cli = list(dict.fromkeys(exclude_db))
+            _apply_replace_window(cfg, replace_within, replace)
         if encrypt is not None:
             for c in configs:
                 c.encrypt = encrypt
@@ -195,7 +250,9 @@ def backup(
 
     cfg = _choose_cfg(config_file, db_type, interactive=not no_interactive and not as_json, loader=load_config)
     _apply_docker_override(cfg, use_docker)
-    _apply_incremental_dbs(cfg, incremental_db)
+    _apply_incremental_dbs(cfg, incremental_db, incremental_schema)
+    cfg.exclude_databases_cli = list(dict.fromkeys(exclude_db))
+    _apply_replace_window(cfg, replace_within, replace)
     if encrypt is not None:
         cfg.encrypt = encrypt
     run_backup(
@@ -224,6 +281,25 @@ def restore(
                 help="Project/group folder under BASE_DIR (omit when BASE_DIR/<engine> exists).",
             ),
         ] = None,
+        from_dir: Annotated[
+            str | None,
+            typer.Option(
+                "--from-dir",
+                help="Backup root to restore from: a folder or an rclone remote such as s3:bucket/db-backup. "
+                     "Default: BASE_DIR, or a prompt when RESTORE_DIRS adds more roots.",
+            ),
+        ] = None,
+        fetch_latest: Annotated[
+            int,
+            typer.Option(
+                "--fetch-latest", min=0,
+                help="From a remote root, download only the newest N backups of each database (0 = all).",
+            ),
+        ] = 3,
+        keep_download: Annotated[
+            bool,
+            typer.Option("--keep-download", help="Keep backups downloaded from a remote root (default: delete)."),
+        ] = False,
         databases: Annotated[
             list[str],
             typer.Option("--db", "-d", help="Database(s) to restore (repeatable)."),
@@ -287,7 +363,7 @@ def restore(
         as_json: Annotated[bool, _JSON_OPT] = False,
         config_file: Annotated[Path | None, _CONFIG_OPT] = None,
 ) -> None:
-    """Restore a database from a dump file (postgres | mariadb | mssql).
+    """Restore a database from a dump file (postgres | mariadb | mssql). Alias: rs.
 
     Interactive by default. With --no-interactive every prompt is replaced by
     an explicit option: --db is required (--project only for a project-folder layout),
@@ -295,14 +371,32 @@ def restore(
     latest backup, and --yes is required to actually execute (otherwise the
     plan is printed and nothing is changed).
     """
-    from .restore import run_restore
+    from .restore import choose_restore_root, run_restore
 
     _validate_db_type(db_type)
     _enable_json(as_json)
+    prompt_root = not no_interactive and not as_json
+    source = from_dir or None
+
+    def stage_remote(cfg_: Config) -> None:
+        """A remote root is downloaded (newest backups only) into a temporary folder the wizard then reads."""
+        from .config import looks_remote
+        from .restore_source import stage_remote_root
+
+        if cfg_.restore_dir and looks_remote(cfg_.restore_dir):
+            cfg_.restore_dir = str(stage_remote_root(cfg_, fetch_latest, keep_download))
+
     if all_engines:
         configs = load_all_configs(config_file)
+        if configs:
+            source = choose_restore_root(configs[0], source, prompt_root) if (source or prompt_root) else None
+            if source == configs[0].base_dir:
+                source = None  # BASE_DIR picked: leave restore_dir empty for every engine
         for cfg in configs:
             _apply_docker_override(cfg, use_docker)
+            if source:
+                cfg.restore_dir = source
+            stage_remote(cfg)
         if len(configs) > 1:
             console.print(
                 f"[bold cyan]Restoring {len(configs)} engine(s):[/] "
@@ -320,8 +414,20 @@ def restore(
     elif len(databases) > 1 and not no_interactive:
         _fail("Interactive restore handles one database at a time.", EXIT_USAGE)
 
-    cfg = _choose_cfg(config_file, db_type, interactive=not no_interactive and not as_json, loader=load_config)
+    picked: dict[str, str] = {}
+
+    def load_with_root(path, db_type_override=None):
+        """Load the config, then pick the restore root once (the engine prompt may reload the config)."""
+        loaded = load_config(path, db_type_override=db_type_override)
+        if "root" not in picked:
+            picked["root"] = choose_restore_root(loaded, source, prompt_root)
+        elif picked["root"] != loaded.base_dir:
+            loaded.restore_dir = picked["root"]
+        return loaded
+
+    cfg = _choose_cfg(config_file, db_type, interactive=prompt_root, loader=load_with_root)
     _apply_docker_override(cfg, use_docker)
+    stage_remote(cfg)
 
     if len(databases) > 1:
         # Multi-database automation: one target database per source.
@@ -364,11 +470,30 @@ def restore(
     )
 
 
-def _apply_incremental_dbs(cfg, names: list[str]) -> None:
-    """--incremental-db NAME…: switch incremental on for exactly those databases."""
+def _apply_replace_window(cfg, within: str | None, replace: bool | None) -> None:
+    """--replace / --no-replace / --replace-within DURATION: how recent an earlier full backup must be to go."""
+    from .config import DEFAULT_REPLACE_WINDOW, parse_duration
+
+    try:
+        if replace is False:
+            cfg.replace_window = 0
+        elif within is not None:
+            cfg.replace_window = parse_duration(within)
+        elif replace and not cfg.replace_window:
+            cfg.replace_window = parse_duration(DEFAULT_REPLACE_WINDOW)
+    except ValueError as exc:
+        _fail(f"--replace-within: {exc}", EXIT_USAGE)
+
+
+def _apply_incremental_dbs(cfg, names: list[str], schemas: list[str] | None = None) -> None:
+    """--incremental-db NAME…: incremental for exactly those databases; --incremental-schema: only those schemas."""
     if names:
         cfg.incremental = True
         cfg.incremental_databases = list(dict.fromkeys(names))
+    if schemas:
+        cfg.incremental = True
+        cfg.incremental_schemas = list(dict.fromkeys(schemas))
+        cfg.incremental_schema_map = {}  # the flag applies to every database, whatever the config says per database
 
 
 def _engine_cfgs(config_file: Path | None, db_type: str | None, use_docker: bool | None = None) -> list:
@@ -380,6 +505,174 @@ def _engine_cfgs(config_file: Path | None, db_type: str | None, use_docker: bool
     for c in cfgs:
         _apply_docker_override(c, use_docker)
     return cfgs
+
+
+@app.command("purge")
+def purge_cmd(
+        engine: Annotated[
+            list[str],
+            typer.Option("--engine", "-e", help="Restrict to this engine (repeatable): postgres | mariadb | mssql."),
+        ] = [],
+        database: Annotated[
+            list[str],
+            typer.Option("--db", "-d", help="Restrict to this database folder (repeatable)."),
+        ] = [],
+        older_than: Annotated[
+            int | None,
+            typer.Option("--older-than", min=0, help="Delete backups older than N days."),
+        ] = None,
+        keep_last: Annotated[
+            int | None,
+            typer.Option("--keep-last", min=0, help="Keep the newest N backups of each database, delete the rest."),
+        ] = None,
+        everything: Annotated[
+            bool,
+            typer.Option("--all", help="Delete every backup in scope, including live incremental chains."),
+        ] = False,
+        include_incremental: Annotated[
+            bool,
+            typer.Option(
+                "--include-incremental",
+                help="Also purge databases that are backed up incrementally (they are skipped by default).",
+            ),
+        ] = False,
+        dry_run: Annotated[bool, typer.Option("--dry-run", help="Show what would be deleted and exit.")] = False,
+        yes: Annotated[bool, typer.Option("--yes", "-y", help="Do not ask for confirmation.")] = False,
+        as_json: Annotated[bool, _JSON_OPT] = False,
+        config_file: Annotated[Path | None, _CONFIG_OPT] = None,
+) -> None:
+    """Delete local backups: by age, by count, or everything in scope (never touches the remote).
+
+    Pick at least one of --older-than, --keep-last or --all. --older-than and --keep-last combine: a backup
+    goes only if it is old enough AND outside the newest N. Databases that are backed up incrementally
+    are skipped entirely (--include-incremental to purge them; then a live chain is kept unless --all).
+    Backups that were never synced off-site are deleted too, so check `list` first.
+    """
+    from .backup import _active_chain_files
+    from .fileutil import human_size, remove_empty_dirs
+    from .lock import LockError, run_lock
+    from .manifest import write_local
+    from .purge import build_plan, collect, delete_plan, incremental_databases
+
+    _enable_json(as_json)
+    for name in engine:
+        _validate_db_type(name)
+    if older_than is None and keep_last is None and not everything:
+        _fail("Say what to purge: --older-than DAYS, --keep-last N or --all.", EXIT_USAGE)
+    if everything and (older_than is not None or keep_last is not None):
+        _fail("--all cannot be combined with --older-than or --keep-last.", EXIT_USAGE)
+    cfg = load_config(config_file)
+    if not cfg.base_dir or not Path(cfg.base_dir).is_dir():
+        _fail(f"Backup directory not found: {cfg.base_dir}", EXIT_FAILURE)
+    base = Path(cfg.base_dir)
+
+    skip: set[tuple[str, str]] = set()
+    if not include_incremental:
+        try:
+            configs = load_all_configs(config_file)
+        except SystemExit:
+            configs = [cfg]
+        skip = incremental_databases(base, configs or [cfg])
+    entries = collect(cfg.base_dir, list(engine) or None, list(database) or None)
+    plan = build_plan(
+        entries, older_than_days=older_than, keep_last=keep_last, everything=everything,
+        chain_files=_active_chain_files(base), skip_databases=skip,
+    )
+    skipped_names = [f"{eng}/{db}" for eng, db in sorted(plan.skipped)]
+    summary = {
+        "command": "purge", "base_dir": cfg.base_dir, "dry_run": dry_run,
+        "files": len(plan.doomed), "bytes": plan.total_bytes, "protected": len(plan.protected),
+        "skipped_incremental": skipped_names,
+    }
+    if skipped_names and not json_enabled():
+        console.print(
+            f"[dim]Skipping {len(skipped_names)} database(s) backed up incrementally: {', '.join(skipped_names)} "
+            "(--include-incremental to purge them too).[/]"
+        )
+    if not plan.doomed:
+        if json_enabled():
+            emit({**summary, "status": "nothing-to-do"})
+        else:
+            console.print("[green]Nothing to purge.[/]")
+        return
+
+    if not json_enabled():
+        from rich.table import Table
+
+        table = Table(show_header=True, header_style="bold")
+        for col in ("Engine", "Database", "File", "Size"):
+            table.add_column(col, overflow="fold")
+        for e in plan.doomed:
+            table.add_row(e.engine, e.database, Path(e.file).name, human_size(e.size))
+        console.print(table)
+        kept = f"; {len(plan.protected)} kept as part of a live incremental chain." if plan.protected else "."
+        console.print(f"[bold]{len(plan.doomed)} file(s), {human_size(plan.total_bytes)}[/] would be deleted{kept}")
+        console.print("[yellow]Local files only; copies already pushed off-site are not touched.[/]")
+    if dry_run:
+        if json_enabled():
+            emit({**summary, "status": "dry-run", "plan": [e.file for e in plan.doomed]})
+        return
+    if not yes:
+        if json_enabled() or not sys.stdin.isatty():
+            _fail("Purging deletes files for good: add --yes (or use --dry-run to preview).", EXIT_USAGE)
+        from . import prompt as q
+
+        if not q.confirm(f"Delete these {len(plan.doomed)} file(s) permanently?", default=False).ask():
+            console.print("[yellow]Aborted — nothing was deleted.[/]")
+            raise typer.Exit(code=EXIT_ABORTED)
+
+    engines_involved = sorted({e.engine for e in plan.doomed})
+    try:
+        from contextlib import ExitStack
+
+        with ExitStack() as stack:
+            for name in engines_involved:
+                stack.enter_context(run_lock(cfg.base_dir, name, "purge"))
+            removed = delete_plan(plan, base, everything=everything)
+    except LockError as exc:
+        _fail(str(exc), EXIT_FAILURE)
+    remove_empty_dirs(base)
+    if cfg.manifest:
+        try:
+            write_local(base)
+        except OSError as exc:
+            warn(f"could not update manifest.json: {exc}")
+    if json_enabled():
+        emit({**summary, "status": "ok", "removed": len(removed)})
+    else:
+        console.print(f"[green]✓[/] Deleted {len(plan.doomed)} backup(s), {human_size(plan.total_bytes)} freed.")
+
+
+@app.command("remotes")
+def remotes_cmd(
+        as_json: Annotated[bool, _JSON_OPT] = False,
+        config_file: Annotated[Path | None, _CONFIG_OPT] = None,
+) -> None:
+    """List the rclone remotes on this host, their type, and which settings use them."""
+    from .remotes import collect
+    from .storage import rclone_available, rclone_bin
+
+    _enable_json(as_json)
+    cfg = load_config(config_file)
+    remotes, source = collect(cfg, rclone_bin() if rclone_available() else None)
+    if json_enabled():
+        emit({"command": "remotes", "source": source, "count": len(remotes),
+              "remotes": [r.to_dict() for r in remotes]})
+        return
+    if not remotes:
+        console.print("[yellow]No rclone remotes configured. Run `rclone config` or `fuelrod-backup init sync`.[/]")
+        return
+    from rich.table import Table
+
+    table = Table(show_header=True, header_style="bold", caption=f"source: {source}")
+    for col in ("Remote", "Type", "Used by"):
+        table.add_column(col, overflow="fold")
+    for r in remotes:
+        style = "red" if r.type == "missing" else None
+        table.add_row(f"{r.name}:", r.type, ", ".join(r.used_by) or "—", style=style)
+    console.print(table)
+    if any(r.type == "missing" for r in remotes):
+        console.print("[red]A setting points at a remote rclone does not know. Run `init sync` or `rclone config`.[/]")
 
 
 @app.command("list")
@@ -395,7 +688,7 @@ def list_cmd(
         as_json: Annotated[bool, _JSON_OPT] = False,
         config_file: Annotated[Path | None, _CONFIG_OPT] = None,
 ) -> None:
-    """List backups under BASE_DIR per engine and database (size, age, encrypted, incremental)."""
+    """List backups under BASE_DIR per engine and database (size, age, encrypted, incremental). Alias: ls."""
     from .catalog import list_backups
     from .fileutil import human_size
 
@@ -815,6 +1108,385 @@ def doctor(
         raise typer.Exit(code=code)
 
 
+def _scan_databases(cfg, adapter, given: list[str]) -> list[str]:
+    """
+    Databases for `incremental check` / `incremental scan`: every database on the server (BACKUP_EXCLUDE_DATABASES
+    still applies; BACKUP_DATABASES does not), or only those named with --db.
+    """
+    from .backup import _resolve_databases
+
+    if given:
+        names, problem = _resolve_databases(list(given), cfg, adapter)
+        if problem:
+            _fail(f"{cfg.db_type.value}: {problem}", EXIT_FAILURE)
+        return names
+    excluded = set(cfg.exclude_databases) | set(cfg.exclude_databases_cli)
+    names = [d for d in adapter.list_databases() if d not in excluded]
+    if not names:
+        _fail(f"{cfg.db_type.value}: no databases found to scan.", EXIT_FAILURE)
+    return names
+
+
+@app.command("incremental-check", hidden=True, help="Alias of `incremental check`.")
+def incremental_check_cmd(
+        databases: Annotated[
+            list[str],
+            typer.Option("--db", "-d", help="Only these database(s) (repeatable). Default: every database."),
+        ] = [],
+        strict: Annotated[
+            bool,
+            typer.Option("--strict", help="Also exit non-zero when a database needs a full backup first."),
+        ] = False,
+        db_type: Annotated[str | None, _DB_TYPE_OPT] = None,
+        as_json: Annotated[bool, _JSON_OPT] = False,
+        config_file: Annotated[Path | None, _CONFIG_OPT] = None,
+) -> None:
+    """Check whether databases are ready for incremental backups.
+
+    Per engine it verifies the server prerequisites (PostgreSQL track_counts, MariaDB binary logging and
+    mysqlbinlog, SQL Server differential support), then per database the state of the backup chain: whether a base
+    exists, the chain is full, the base is still valid on the server, and what the next `backup` run will do
+    (increment, skip, or a new full). Runs for every configured engine unless --db-type is given. Covers every
+    database on the server, not only BACKUP_DATABASES; --db NAME narrows it.
+
+    Exit 3 when a database selected for incremental backups is blocked (every run would be a full dump);
+    with --strict also when it only needs a full backup first.
+    """
+    from .adapters import get_adapter
+    from .incremental_check import BLOCKED, NEEDS_FULL, check_engine
+
+    _enable_json(as_json)
+    _validate_db_type(db_type)
+    results: list[dict] = []
+    for cfg in _engine_cfgs(config_file, db_type):
+        adapter = get_adapter(cfg)
+        if not cfg.password:
+            _fail(f"{cfg.db_type.value}: password is not set; cannot reach the server.", EXIT_FAILURE)
+        try:
+            adapter.check_connection()
+            names = _scan_databases(cfg, adapter, databases)
+        except (typer.Exit, SystemExit):
+            raise
+        except Exception as exc:  # noqa: BLE001 — surface it as an operational failure, not a traceback
+            _fail(f"{cfg.db_type.value}: cannot reach the server: {exc}", EXIT_FAILURE)
+        results.append(check_engine(cfg, adapter, names))
+
+    bad = {BLOCKED, NEEDS_FULL} if strict else {BLOCKED}
+    failing = [(r["engine"], d["database"]) for r in results for d in r["databases"] if d["status"] in bad]
+    if json_enabled():
+        emit({"command": "incremental-check", "status": "fail" if failing else "ok", "engines": results})
+    else:
+        _print_incremental_check(results)
+    if failing:
+        raise typer.Exit(code=EXIT_VERIFY_FAILED)
+
+
+def _confirm_schemas(candidates: list[dict]) -> None:
+    """
+    For every candidate PostgreSQL database with more than one schema, let the user tick the schemas to track.
+
+    The big ones are ticked to start with. Ticking nothing leaves that database out; cancelling aborts everything.
+    Edits the scan rows in place, so the planned config changes follow the choice.
+    """
+    from . import prompt as q
+    from .incremental_scan import SKIPPED
+
+    for entry in candidates:
+        if entry.get("unit", "schema") != "schema" or len(entry["schemas"]) < 2:
+            continue
+        picked = q.checkbox(
+            f"{entry['database']}: which schemas should increments track?",
+            choices=[
+                q.Choice(f"{s['schema']}  ({s['size']})", value=s["schema"], checked=s["candidate"])
+                for s in entry["schemas"]
+            ],
+        ).ask()
+        if picked is None:
+            console.print("[yellow]Aborted: nothing was written.[/]")
+            raise typer.Exit(code=EXIT_ABORTED)
+        entry["candidate_schemas"] = list(picked)
+        if not picked:
+            entry["status"] = SKIPPED
+            console.print(f"  [dim]{entry['database']}: no schema chosen, left out.[/]")
+
+
+def _stdin_is_tty() -> bool:
+    return sys.stdin.isatty()
+
+
+@app.command("incremental-scan", hidden=True, help="Alias of `incremental scan`.")
+def incremental_scan_cmd(
+        databases: Annotated[
+            list[str],
+            typer.Option("--db", "-d", help="Only these database(s) (repeatable). Default: every database."),
+        ] = [],
+        min_size: Annotated[
+            str | None,
+            typer.Option("--min-size", help="Schemas at least this big are candidates, e.g. 400M or 2G "
+                                           "(default: INCREMENTAL_MIN_SIZE, 400M)."),
+        ] = None,
+        apply: Annotated[
+            bool,
+            typer.Option("--apply", help="Switch incremental backups on for the verified candidates "
+                                         "(config file: INCREMENTAL, INCREMENTAL_DATABASES, INCREMENTAL_DB_SCHEMAS)."),
+        ] = False,
+        yes: Annotated[bool, typer.Option("--yes", "-y", help="With --apply: do not ask for confirmation.")] = False,
+        db_type: Annotated[str | None, _DB_TYPE_OPT] = None,
+        as_json: Annotated[bool, _JSON_OPT] = False,
+        config_file: Annotated[Path | None, _CONFIG_OPT] = None,
+) -> None:
+    """Find what is big enough to deserve incremental backups, verify it, and optionally switch it on.
+
+    PostgreSQL: sizes every user schema and marks those at or above --min-size (default 400M) as candidates.
+    MariaDB and SQL Server: increments cover a whole database, so each database is sized and judged as a whole.
+    Each candidate database is then verified: the server prerequisites hold (PostgreSQL track_counts, MariaDB
+    binary logging and its reader, SQL Server differentials), nothing blocks incremental backups and, for PostgreSQL,
+    the big schemas have tables with change counters. With --apply the verified candidates are written to the config
+    file: INCREMENTAL=true, the database added to the engine's INCREMENTAL_DATABASES and, for PostgreSQL, its big
+    schemas to INCREMENTAL_DB_SCHEMAS. Existing entries are kept. The first backup after that is a full dump.
+
+    Exit 3 with --apply when there are candidates but none could be verified (nothing is written); 4 when the
+    confirmation is declined. Without --yes, --apply needs a terminal.
+    """
+    from .adapters import get_adapter
+    from .config import _find_config_file, _parse_env_file, user_config_dir
+    from .incremental_scan import CANDIDATE, SKIPPED, UNVERIFIED, plan_changes, scan_engine
+    from .quota import parse_size
+
+    _enable_json(as_json)
+    _validate_db_type(db_type)
+    try:
+        override = parse_size(min_size) if min_size else None
+    except ValueError as exc:
+        _fail(f"--min-size: {exc}", EXIT_USAGE)
+    results: list[dict] = []
+    for cfg in _engine_cfgs(config_file, db_type):
+        adapter = get_adapter(cfg)
+        if not adapter.supports_schema_sizes:
+            continue
+        if not cfg.password:
+            _fail(f"{cfg.db_type.value}: password is not set; cannot reach the server.", EXIT_FAILURE)
+        try:
+            adapter.check_connection()
+            names = _scan_databases(cfg, adapter, databases)
+        except (typer.Exit, SystemExit):
+            raise
+        except Exception as exc:  # noqa: BLE001
+            _fail(f"{cfg.db_type.value}: cannot reach the server: {exc}", EXIT_FAILURE)
+        results.append(scan_engine(cfg, adapter, names, override or cfg.incremental_min_size))
+    if not results:
+        _fail("No configured engine can report schema sizes.", EXIT_USAGE)
+
+    rows = [d for r in results for d in r["databases"]]
+    for r in results:
+        for d in r["databases"]:
+            d["engine"] = r["engine"]  # the rows are edited in place by the schema questions
+    picked = [d for d in rows if d["status"] == CANDIDATE]
+    unverified = [d for d in rows if d["status"] == UNVERIFIED]
+    target = (config_file or _find_config_file() or (user_config_dir() / ".backup")) if apply else None
+    changes: dict[str, str] = {}
+    written = False
+    if not json_enabled():
+        _print_incremental_scan(results)
+    if apply and picked:
+        if not target.is_file():
+            _fail(f"No config file at {target}; run `fuelrod-backup init` first or pass --config.", EXIT_USAGE)
+        if not yes and not json_enabled() and _stdin_is_tty():
+            _confirm_schemas(picked)  # a database with several schemas: the user decides which are tracked
+        current = _parse_env_file(target)
+        changes = {
+            k: v for k, v in plan_changes(results, current, _list_key_for).items() if current.get(k, "") != v
+        }
+    if apply and not json_enabled():
+        for d in (r for r in rows if r["status"] in (UNVERIFIED, SKIPPED)):
+            what = ", ".join(d["candidate_schemas"]) if d.get("unit", "schema") == "schema" else "whole database"
+            why = "; ".join(d["problems"]) or "no schema chosen"
+            console.print(f"[yellow]Not applied:[/] {d['engine']}/{d['database']} ({what}) — {why}")
+    if not json_enabled():
+        if changes:
+            console.print(f"\n[bold]Changes for {target}:[/]")
+            for key, value in changes.items():
+                console.print(f"  {key}={value or '(removed)'}")
+    if changes:
+        if not yes:
+            if json_enabled() or not _stdin_is_tty():
+                _fail("--apply needs --yes when there is no terminal.", EXIT_USAGE)
+            if not typer.confirm("Write these settings?", default=False):
+                console.print("[yellow]Aborted: nothing was written.[/]")
+                raise typer.Exit(code=EXIT_ABORTED)
+        import shutil
+
+        shutil.copy2(target, target.with_name(target.name + ".bak"))  # an unattended edit keeps the previous file
+        _update_config_keys(
+            target, {k: v for k, v in changes.items() if v},
+            remove={k for k, v in changes.items() if not v},
+        )
+        written = True
+    failed = apply and bool(unverified) and not picked
+    if json_enabled():
+        emit({
+            "command": "incremental-scan", "status": "fail" if failed else "ok", "engines": results,
+            "applied": written, "config": str(target) if target else None, "changes": changes,
+        })
+    else:
+        if written:
+            console.print(f"\n[green]✓ Config updated: {target}[/]  The next backup of these databases is a full dump.")
+        elif apply and not picked and not unverified:
+            console.print("\n[dim]Nothing to apply: no schema reaches the threshold.[/]")
+        elif apply and picked:
+            console.print("\n[dim]Already configured: the config file needs no changes.[/]")
+        elif not apply and picked:
+            console.print("\n[dim]Run again with --apply to switch these on.[/]")
+    if failed:
+        raise typer.Exit(code=EXIT_VERIFY_FAILED)
+
+
+def _backup_dry_run(
+    config_file, db_type, databases, exclude_db, incremental_db, incremental_schema,
+    replace_within, replace, use_docker,
+) -> None:
+    """`backup --dry-run`: the plan for every configured engine (or just --db-type), nothing changed."""
+    from .adapters import get_adapter
+    from .backup_plan import plan_engine
+
+    if db_type is None:  # the preview covers every configured engine unless --db-type narrows it
+        configs = load_all_configs(config_file)
+    else:
+        configs = [_choose_cfg(config_file, db_type, interactive=False, loader=load_config)]
+    results = []
+    for cfg in configs:
+        _apply_docker_override(cfg, use_docker)
+        _apply_incremental_dbs(cfg, incremental_db, incremental_schema)
+        cfg.exclude_databases_cli = list(dict.fromkeys(exclude_db))
+        _apply_replace_window(cfg, replace_within, replace)
+        try:
+            results.append(plan_engine(cfg, get_adapter(cfg), databases or None))
+        except Exception as exc:  # noqa: BLE001 — one unreachable engine must not hide the others
+            first = str(exc).strip().splitlines()[0][:160] if str(exc).strip() else type(exc).__name__
+            results.append({
+                "engine": cfg.db_type.value, "replace_window": cfg.replace_window,
+                "problem": f"could not plan the backup: {first}", "databases": [],
+            })
+    if json_enabled():
+        emit({"command": "backup", "dry_run": True, "engines": results})
+    else:
+        _print_backup_plan(results)
+    if all(r["problem"] and not r["databases"] for r in results):
+        raise typer.Exit(code=EXIT_FAILURE)
+
+
+def _print_backup_plan(results: list[dict]) -> None:
+    from rich.table import Table
+
+    from .backup import _human_interval as _interval_text
+    from .backup_plan import EXCLUDED, FULL, INCREMENT, NOT_SELECTED, SKIP
+
+    style = {FULL: "green", INCREMENT: "cyan", SKIP: "yellow", EXCLUDED: "dim", NOT_SELECTED: "dim"}
+    for result in results:
+        window = result["replace_window"]
+        rule = f"replace window {_interval_text(window)}" if window else "replace window off"
+        console.print(f"\n[bold]{result['engine']}[/]  [dim]({rule})[/]")
+        if result.get("problem"):
+            console.print(f"  [red]{result['problem']}[/]")
+        if not result["databases"]:
+            continue
+        table = Table(show_header=True, header_style="bold")
+        for column in ("Database", "Plan", "Why", "Replaces"):
+            table.add_column(column)
+        for d in result["databases"]:
+            color = style.get(d["action"], "white")
+            gone = [n for n in d["replaces"] if not n.startswith("manifest_")]
+            table.add_row(d["database"], f"[{color}]{d['action']}[/]", d["detail"], "\n".join(gone) or "-")
+        console.print(table)
+        counts = {a: sum(1 for d in result["databases"] if d["action"] == a) for a in style}
+        console.print(
+            "  " + ", ".join(f"{n} {a}" for a, n in counts.items() if n) + "  [dim]— nothing was changed.[/]"
+        )
+
+
+def _print_incremental_scan(results: list[dict]) -> None:
+    from rich.table import Table
+
+    from .fileutil import human_size
+    from .incremental_scan import BELOW, CANDIDATE, UNVERIFIED
+
+    style = {CANDIDATE: "green", UNVERIFIED: "red", BELOW: "dim"}
+    for result in results:
+        console.print(
+            f"\n[bold]{result['engine']}[/]  schemas of at least {human_size(result['min_size'])} are candidates"
+        )
+        for p in result["prerequisites"]:
+            mark = "[green]✓[/]" if p["status"] == "ok" else "[red]✗[/]"
+            console.print(f"  {mark} {p['message']}" + (f"  [dim]{p['hint']}[/]" if p["hint"] else ""))
+        table = Table(show_header=True, header_style="bold")
+        for column in ("Database", "Schema", "Size", "Incremental", "Verdict"):
+            table.add_column(column)
+        for d in result["databases"]:
+            color = style.get(d["status"], "white")
+            on = "[green]● applied[/]" if d.get("applied") else "[dim]○ not applied[/]"
+            tracked = d.get("tracked_schemas") or []
+            if not d["schemas"]:
+                table.add_row(
+                    d["database"], "-", "-", on, f"[{color}]{d['status']}[/]  {'; '.join(d['problems'])}",
+                )
+            for i, s in enumerate(d["schemas"]):
+                verdict = ""
+                if s["candidate"]:
+                    verdict = f"[{color}]{d['status']}[/]" + (f"  {'; '.join(d['problems'])}" if d["problems"] else "")
+                label = d["database"] if i == 0 else ""
+                if d.get("unit") == "database":
+                    name, mark = "(whole database)", on
+                elif d.get("applied"):
+                    name = s["schema"]
+                    mark = "[green]● tracked[/]" if not tracked or s["schema"] in tracked else "[dim]○ not tracked[/]"
+                else:
+                    name, mark = s["schema"], on if i == 0 else ""
+                table.add_row(label, name, s["size"], mark, verdict or "[dim]below threshold[/]")
+        console.print(table)
+        applied = [d["database"] for d in result["databases"] if d.get("applied")]
+        console.print(
+            f"  Incremental is already applied to {len(applied)} of {len(result['databases'])} database(s)"
+            + (f": {', '.join(applied)}" if applied else "") + "."
+        )
+
+
+def _print_incremental_check(results: list[dict]) -> None:
+    from rich.table import Table
+
+    from .incremental_check import BLOCKED, DISABLED, EXCLUDED, NEEDS_FULL, READY
+
+    style = {READY: "green", NEEDS_FULL: "yellow", BLOCKED: "red", EXCLUDED: "dim", DISABLED: "dim"}
+    for result in results:
+        console.print()
+        console.rule(f"[bold cyan]{result['engine']}[/]")
+        if not result["supported"]:
+            console.print("  This engine does not support incremental backups.")
+            continue
+        if not result["enabled"]:
+            console.print("  Incremental backups are off (INCREMENTAL=false); every run is a full dump.")
+        for row in result["prerequisites"]:
+            mark = "[green]✓[/]" if row["status"] == "ok" else "[red]✗[/]"
+            console.print(f"  {mark} {row['message']}")
+            if row["hint"]:
+                console.print(f"      [dim]{row['hint']}[/]")
+        if not result["databases"]:
+            continue
+        table = Table(show_header=True, header_style="bold")
+        for col in ("Database", "Incremental", "Status", "Next run", "Detail"):
+            table.add_column(col)
+        for d in result["databases"]:
+            color = style.get(d["status"], "white")
+            mark = "[green]● applied[/]" if d["applied"] else "[dim]○ not applied[/]"
+            table.add_row(d["database"], mark, f"[{color}]{d['status']}[/]", d["next_run"], d["detail"])
+        console.print(table)
+        applied = [d["database"] for d in result["databases"] if d["applied"]]
+        scope = "from INCREMENTAL_DATABASES" if result["listed"] else "INCREMENTAL_DATABASES is empty: every database"
+        console.print(
+            f"  Incremental is applied to {len(applied)} of {len(result['databases'])} database(s)"
+            + (f" ({scope}): {', '.join(applied)}" if applied else "") + "."
+        )
+
+
 @app.command("verify")
 def verify(
         engine: Annotated[
@@ -1045,7 +1717,8 @@ def init_config(
     (retention, hooks, notifications, encryption, push/pull, quota, rclone, n8n). Re-running it only
     changes what you answer; every other line of the file is kept.
 
-    Subcommands configure one feature: `init incremental`.
+    Subcommands configure one feature: connection, storage, backup, incremental, databases, restore,
+    encryption, notifications, push, pull, sync, quota, monitoring, n8n, rclone.
     """
     if ctx is not None and ctx.invoked_subcommand is not None:
         return
@@ -1122,6 +1795,8 @@ def init_config(
     else:
         _init_single_engine(q, output, updating, existing_cfg, existing_raw)
 
+    if output.is_file():
+        _init_replace_window(q, output)
     if output.is_file() and q.confirm(
         "Configure an rclone remote to pull backups from?", default=False
     ).ask():
@@ -1140,6 +1815,32 @@ def init_config(
 #  init helpers
 # ──────────────────────────────────────────────────────────────────────────────
 
+def _init_replace_window(q, output: Path) -> None:
+    """Main wizard step: replace an earlier full backup made shortly before a new one (BACKUP_REPLACE[_WINDOW])."""
+    from .config import _parse_env_file
+    from .settings import BY_KEY
+
+    current = _parse_env_file(output) if output.is_file() else {}
+    on = current.get("BACKUP_REPLACE", "false").strip().lower() in ("true", "1", "yes", "on")
+    console.print()
+    console.rule("[bold cyan]Repeated backups[/]")
+    if not q.confirm(
+        "Replace a database's earlier full backup when a new one is made soon after it? (BACKUP_REPLACE)\n"
+        "Never touches incremental chains.",
+        default=on,
+    ).ask():
+        if "BACKUP_REPLACE" in current:
+            _update_config_keys(output, {"BACKUP_REPLACE": "false"})
+        return
+    window = _ask_setting(q, BY_KEY["BACKUP_REPLACE_WINDOW"], current.get("BACKUP_REPLACE_WINDOW"))
+    keys = {"BACKUP_REPLACE": "true"}
+    if window:
+        keys["BACKUP_REPLACE_WINDOW"] = window
+    _update_config_keys(output, keys)
+    shown = keys.get("BACKUP_REPLACE_WINDOW", "15m")
+    console.print(f"  [green]✓[/] Replacing backups made within {shown} of each other")
+
+
 def _init_generic_remote(q, output: Path, updating: bool, existing_raw: dict[str, str]) -> dict[str, str]:
     """Collect a generic rclone remote string."""
     console.print()
@@ -1153,7 +1854,7 @@ def _init_generic_remote(q, output: Path, updating: bool, existing_raw: dict[str
     return {"REMOTE": remote} if remote else {}
 
 
-def _pick_databases(q, setting, current: str | None, db_lookup) -> str | None:
+def _pick_databases(q, setting, current: str | None, db_lookup, title: str | None = None) -> str | None:
     """Choose databases from the live server when reachable, else type them; stored as a JSON list."""
     from .config import parse_db_list
     from .settings import format_db_list, normalise
@@ -1163,12 +1864,12 @@ def _pick_databases(q, setting, current: str | None, db_lookup) -> str | None:
     except ValueError:
         selected = []
     available = db_lookup() if db_lookup else None
-    label = f"{setting.help} ({setting.key})"
+    label = title or f"{setting.help} ({setting.key})"
     if available:
         # Keep names already in the config even if the server no longer lists them.
         names = available + [d for d in selected if d not in available]
         picked = q.checkbox(
-            f"{setting.help}\n(none ticked = every database)",
+            f"{title or setting.help}\n(none ticked = every database)",
             choices=[q.Choice(n, checked=n in selected) for n in names],
         ).ask()
         return None if picked is None else format_db_list(picked)
@@ -1188,11 +1889,30 @@ def _ask_setting(q, setting, current: str | None, db_lookup=None) -> str | None:
     """Prompt for one setting. Returns the normalised value, or None to leave it untouched."""
     from .settings import normalise
 
+    if setting.key == "DISABLED_ENGINES":
+        from .config import parse_disabled_engines
+        from .settings import format_db_list
+
+        try:
+            off = parse_disabled_engines(current or "")
+        except ValueError:
+            off = []
+        picked = q.checkbox(
+            "Which engines should be switched off?\n(settings stay in the file; none ticked = all enabled)",
+            choices=[q.Choice(e.value, checked=e.value in off) for e in DbType],
+        ).ask()
+        return None if picked is None else format_db_list(picked)
     if setting.kind == "jsonlist":
         return _pick_databases(q, setting, current, db_lookup)
 
+    from .settings import suggestion
+
     label = f"{setting.help} ({setting.key})"
     shown = current if current is not None else setting.default
+    hint = suggestion(setting) if current is None else None
+    if hint:  # nothing set yet: offer the value this machine suits as the default
+        shown = hint[0]
+        console.print(f"  [dim]Suggested for this machine: {hint[0]} — {hint[1]}.[/]")
     if setting.kind == "bool":
         is_on = shown.strip().lower() in ("true", "1", "yes", "on")
         return "true" if q.confirm(label, default=is_on).ask() else "false"
@@ -1220,9 +1940,12 @@ def _ask_setting(q, setting, current: str | None, db_lookup=None) -> str | None:
 
 def _run_advanced(
     q, output: Path, sections: list[str] | None,
-    only_keys: set[str] | None = None, db_type: str | None = None,
+    only_keys: set[str] | None = None, db_type: str | None = None, title: str | None = None,
 ) -> None:
-    """Walk the advanced setting groups and merge the answers into the config file."""
+    """Walk the advanced setting groups and merge the answers into the config file.
+
+    *title* prints one heading instead of one per group (used by the focused `init <feature>` commands).
+    """
     from . import settings as st
     from .config import _parse_env_file
 
@@ -1251,9 +1974,13 @@ def _run_advanced(
     values = dict(existing_raw)
     changes: dict[str, str] = {}
     removals: set[str] = set()
-    for name in sections:
+    if title:
         console.print()
-        console.rule(f"[bold cyan]{st.SECTIONS[name]}[/]")
+        console.rule(f"[bold cyan]{title}[/]")
+    for name in sections:
+        if not title:
+            console.print()
+            console.rule(f"[bold cyan]{st.SECTIONS[name]}[/]")
         for setting in st.in_section(name):
             if only_keys is not None and setting.key not in only_keys:
                 continue
@@ -1901,6 +2628,78 @@ def _init_single_engine(q, output: Path, updating: bool, existing_cfg, existing_
     _write_config(output, lines, updating)
 
 
+def _list_key_for(engine: str, base_key: str, raw: dict[str, str]) -> str:
+    """The config key that holds *engine*'s list: PG_/MY_/MS_ form when it has its own keys, else the plain one."""
+    from .config import _ENGINE_PREFIXES, DbType, engine_list_key
+
+    prefix = _ENGINE_PREFIXES[DbType(engine)]
+    file_engine = (raw.get("DB_TYPE") or "postgres").strip().lower()
+    has_own_keys = any(k.startswith(prefix) for k in raw)
+    return engine_list_key(base_key, engine) if (has_own_keys or engine != file_engine) else base_key
+
+
+def _configure_engine_lists(q, output: Path, base_key: str, db_type: str | None) -> None:
+    """Ask which engines to configure, then pick the databases of each and merge them into the config file."""
+    from . import settings as st
+    from .config import _parse_env_file, load_config
+    from .engine_select import candidate_engines
+
+    raw = _parse_env_file(output) if output.is_file() else {}
+    base_setting = st.BY_KEY[base_key]
+    if db_type:
+        engines = [db_type]
+    else:
+        found = candidate_engines(load_config(output), output)
+        engines = found if len(found) < 2 else (q.checkbox(
+            "Which engines do you want to configure?",
+            choices=[q.Choice(e, checked=True) for e in found],
+        ).ask() or [])
+    if not engines:
+        console.print("[yellow]No engine selected.[/]")
+        return
+
+    from .adapters import get_adapter
+
+    changes: dict[str, str] = {}
+    removals: set[str] = set()
+    for engine in engines:
+        key = _list_key_for(engine, base_key, raw)
+        current = raw.get(key) if key in raw else raw.get(base_key) if key == base_key else None
+
+        def lookup(engine=engine):
+            try:
+                cfg = load_config(output, db_type_override=engine)
+                adapter = get_adapter(cfg)
+                adapter.check_connection()
+                return adapter.list_databases()
+            except Exception:  # noqa: BLE001 — unreachable server just means "type the names instead"
+                return None
+
+        console.print()
+        console.rule(f"[bold cyan]{engine}[/]  [dim]({key})[/]")
+        answer = _pick_databases(
+            q, base_setting, current, lookup, title=f"{engine}: {base_setting.help.split(': ', 1)[-1]}",
+        )
+        if answer is None or answer == (current or ""):
+            continue
+        if answer == "":
+            removals.add(key)
+        else:
+            changes[key] = answer
+    if not changes and not removals:
+        console.print("\n[yellow]No changes.[/]")
+        return
+    console.print()
+    for key, value in changes.items():
+        console.print(f"  [green]+[/] {key}={value}")
+    for key in sorted(removals):
+        console.print(f"  [red]-[/] {key}")
+    if not q.confirm(f"Save these changes to {output}?", default=True).ask():
+        console.print("[yellow]Aborted.[/]")
+        raise typer.Exit(EXIT_ABORTED)
+    _write_config(output, [f"{k}={v}" for k, v in changes.items()], output.is_file(), remove=removals)
+
+
 @init_app.command("databases")
 def databases_init(
         output: Annotated[
@@ -1912,14 +2711,19 @@ def databases_init(
             typer.Option("--db-type", "-t", help="Engine whose databases are listed (default: DB_TYPE)."),
         ] = None,
 ) -> None:
-    """Choose which databases `backup` covers when --db is not given (BACKUP_DATABASES, a JSON list)."""
+    """Choose, per engine, which databases `backup` covers when --db is not given.
+
+    Stored as a JSON list in BACKUP_DATABASES (the DB_TYPE engine) or PG_ / MY_ / MS_BACKUP_DATABASES.
+    """
     from . import prompt as q
     from .config import user_config_dir
 
     _validate_db_type(db_type)
     if output is None:
         output = user_config_dir() / ".backup"
-    _run_advanced(q, output.resolve(), ["backup"], only_keys={"BACKUP_DATABASES"}, db_type=db_type)
+    _configure_engine_lists(q, output.resolve(), "BACKUP_DATABASES", db_type)
+    if q.confirm("Also choose databases that must never be backed up (BACKUP_EXCLUDE_DATABASES)?", default=False).ask():
+        _configure_engine_lists(q, output.resolve(), "BACKUP_EXCLUDE_DATABASES", db_type)
 
 
 @init_app.command("incremental")
@@ -1933,10 +2737,11 @@ def incremental_init(
             typer.Option("--db-type", "-t", help="Engine whose databases are listed (default: DB_TYPE)."),
         ] = None,
 ) -> None:
-    """Configure incremental backups: on/off, chain length and which databases use them.
+    """Configure incremental backups: on/off, chain length, the binary-log reader and which databases use them.
 
-    Merges INCREMENTAL, INCREMENTAL_KEEP and INCREMENTAL_DATABASES (a JSON list) into the
-    config file without running the full init wizard.
+    Merges INCREMENTAL, INCREMENTAL_KEEP and MYSQL_BINLOG_CMD (default mariadb-binlog), then asks per engine
+    which databases use increments (INCREMENTAL_DATABASES for the DB_TYPE engine, PG_ / MY_ / MS_INCREMENTAL_DATABASES
+    for the others). For PostgreSQL it also asks which schemas are tracked (INCREMENTAL_SCHEMAS).
     """
     from . import prompt as q
     from .config import user_config_dir
@@ -1944,14 +2749,268 @@ def incremental_init(
     _validate_db_type(db_type)
     if output is None:
         output = user_config_dir() / ".backup"
+    output = output.resolve()
     _run_advanced(
-        q, output.resolve(), ["backup"],
-        only_keys={"INCREMENTAL", "INCREMENTAL_KEEP", "INCREMENTAL_DATABASES"},
-        db_type=db_type,
+        q, output, ["backup"],
+        only_keys={"INCREMENTAL", "INCREMENTAL_KEEP", "INCREMENTAL_MIN_SIZE", "MYSQL_BINLOG_CMD"}, db_type=db_type,
     )
+    _configure_engine_lists(q, output, "INCREMENTAL_DATABASES", db_type)
+    _configure_incremental_schemas(q, output, db_type)
 
 
-@app.command("sync-init")
+def _configure_incremental_schemas(q, output: Path, db_type: str | None) -> None:
+    """PostgreSQL only: pick, for each incremental database, which schemas increments track (INCREMENTAL_DB_SCHEMAS)."""
+    import json
+
+    from .adapters import get_adapter
+    from .config import _parse_env_file, load_config, parse_db_list, parse_schema_map
+
+    if db_type and db_type != "postgres":
+        return
+    raw = _parse_env_file(output) if output.is_file() else {}
+    if raw.get("INCREMENTAL", "false").strip().lower() not in ("true", "1", "yes"):
+        return
+    try:
+        cfg = load_config(output, db_type_override="postgres")
+    except SystemExit:
+        return
+    if not cfg.password:
+        return
+
+    console.print()
+    console.rule("[bold cyan]postgres[/]  [dim](INCREMENTAL_DB_SCHEMAS)[/]")
+    try:
+        shared = parse_db_list(raw.get("INCREMENTAL_SCHEMAS", ""))
+    except ValueError:
+        shared = []
+    try:
+        current = parse_schema_map(raw.get("INCREMENTAL_DB_SCHEMAS", ""))
+    except ValueError:
+        current = {}
+
+    adapter = None
+    try:
+        adapter = get_adapter(cfg)
+        adapter.check_connection()
+        names = cfg.incremental_databases or adapter.list_databases()
+    except Exception:  # noqa: BLE001 — an unreachable server just means "type the names instead"
+        adapter = None
+        names = cfg.incremental_databases
+    if not names:
+        text = q.text("Databases to configure, comma-separated", default="").ask()
+        names = [t.strip() for t in (text or "").split(",") if t.strip()]
+    if not names:
+        return
+
+    console.print(
+        "  Increments then look at the tables of these schemas only; tables in the other schemas are "
+        "captured by each full backup, not by increments. Each database is asked on its own."
+    )
+    chosen: dict[str, list[str]] = {}
+    for name in names:
+        start = current.get(name) or shared
+        available: list[str] = []
+        if adapter is not None:
+            try:
+                available = adapter.get_user_schemas(name)
+            except Exception:  # noqa: BLE001 — fall back to typing the names
+                available = []
+        if available:
+            picked = q.checkbox(
+                f"{name}: schemas tracked for increments (none ticked = all schemas)",
+                choices=[q.Choice(s, checked=s in start) for s in available],
+            ).ask()
+        else:
+            text = q.text(f"{name}: schemas to track, comma-separated (blank = all)", default=", ".join(start)).ask()
+            picked = None if text is None else [t.strip() for t in text.split(",") if t.strip()]
+        if picked is None:
+            return  # cancelled: nothing is written
+        if picked:
+            chosen[name] = list(picked)
+
+    # Databases that were configured earlier but are not part of this run keep their entry.
+    merged = {**{k: v for k, v in current.items() if k not in names}, **chosen}
+    _update_config_keys(
+        output,
+        {"INCREMENTAL_DB_SCHEMAS": json.dumps(merged, separators=(",", ":"))} if merged else {},
+        remove=({"INCREMENTAL_DB_SCHEMAS"} if not merged else set()) | ({"INCREMENTAL_SCHEMAS"} if shared else set()),
+    )
+    for name in names:
+        console.print(f"  [green]✓[/] {name}: {', '.join(chosen[name]) if name in chosen else 'all schemas'}")
+    if shared:
+        console.print("  [dim]The shared INCREMENTAL_SCHEMAS list was replaced by these per-database entries.[/]")
+
+
+def _restore_suggestions(output: Path, taken) -> list[tuple[str, str]]:
+    """Places backups already go to or come from (push destinations, pull source), minus the roots already listed."""
+    from .storage import resolve_destinations
+
+    try:
+        cfg = load_config(output if output.is_file() else None)
+    except Exception:  # noqa: BLE001 — a broken config just means no suggestions
+        return []
+    found: list[tuple[str, str]] = []
+    for spec in resolve_destinations(cfg):
+        found.append((spec, "push destination"))
+    if cfg.pull_remote:
+        found.append((cfg.pull_remote, "pull source"))
+    seen: set[str] = set()
+    unique = []
+    for spec, label in found:
+        if spec and spec not in seen and not taken(spec):
+            seen.add(spec)
+            unique.append((spec, label))
+    return unique
+
+
+def _ask_restore_root(q, output: Path, taken) -> str:
+    """Ask what kind of place holds the backups (suggested push destination, rclone remote / S3, folder)."""
+    from .storage import list_remotes, rclone_available
+
+    names: list[str] = []
+    if rclone_available():
+        try:
+            names = list_remotes()
+        except SystemExit:  # rclone could not list its remotes
+            names = []
+    choices = [
+        q.Choice(f"{spec}  ({label})", value=f"use:{spec}") for spec, label in _restore_suggestions(output, taken)
+    ]
+    choices.append(q.Choice(
+        "An rclone remote / S3 (pick from the remotes configured on this machine)" if names
+        else "An rclone remote / S3 (none configured: run `rclone config` first)",
+        value="remote", disabled=None if names else "no rclone remotes found",
+    ))
+    choices += [
+        q.Choice("A local or network folder", value="local"),
+        q.Choice("Type a folder or remote (name:path) by hand", value="manual"),
+        q.Choice("Cancel", value="cancel"),
+    ]
+    kind = q.select("Where are the backups?", choices=choices).ask()
+    if kind in (None, "cancel"):
+        return ""
+    if kind.startswith("use:"):
+        return kind[4:]
+    if kind == "remote":
+        added = _init_rclone_target(
+            q, {}, "RESTORE", names, "Folder inside the remote that holds the postgres/mariadb/mssql folders "
+            "(blank = remote root)", must_exist=True,
+        )
+        return added.get("RESTORE_REMOTE", "")
+    prompt = "Folder path (e.g. D:/archive/db-backup)" if kind == "local" else "Folder or remote (name:path)"
+    return (q.text(prompt).ask() or "").strip()
+
+
+@init_app.command("restore")
+def restore_init(
+        output: Annotated[
+            Path,
+            typer.Option("--output", "-o", help="Path for the config file.", dir_okay=False),
+        ] = None,
+        add: Annotated[
+            list[str],
+            typer.Option("--add", "-a", help="Add a restore root without prompting (repeatable)."),
+        ] = [],
+        remove: Annotated[
+            list[str],
+            typer.Option("--remove", "-r", help="Remove a restore root without prompting (repeatable)."),
+        ] = [],
+        clear: Annotated[bool, typer.Option("--clear", help="Remove every extra restore root.")] = False,
+) -> None:
+    """Define the extra folders or rclone remotes (S3 …) `restore` can read backups from (RESTORE_DIRS).
+
+    BASE_DIR is always offered; `restore` asks which root to use when more than one exists.
+    Without options a small menu adds and removes roots; --add / --remove / --clear skip it.
+    """
+    import os
+
+    from . import prompt as q
+    from .config import _parse_env_file, looks_remote, split_paths, user_config_dir
+    from .storage import list_remotes as remote_names
+
+    if output is None:
+        output = user_config_dir() / ".backup"
+    output = output.resolve()
+    raw = _parse_env_file(output) if output.is_file() else {}
+    base = (raw.get("BASE_DIR") or "").strip()
+    roots = split_paths(raw.get("RESTORE_DIRS", ""))
+
+    def same(a: str, b: str) -> bool:
+        return os.path.normcase(os.path.abspath(os.path.expanduser(a))) == os.path.normcase(
+            os.path.abspath(os.path.expanduser(b)))
+
+    def add_root(path: str) -> None:
+        path = path.strip().strip('"')
+        if not path:
+            return
+        if looks_remote(path):
+            if any(r.strip().rstrip("/").lower() == path.rstrip("/").lower() for r in roots):
+                console.print(f"  [yellow]{path} is already listed.[/]")
+                return
+            roots.append(path)
+            try:
+                known = remote_names()
+            except SystemExit:
+                known = None  # rclone is not installed here; the entry is still saved
+            if known is not None and path.partition(":")[0] not in known:
+                console.print(
+                    f"  [yellow]Note:[/] rclone has no remote named '{path.partition(':')[0]}' on this machine "
+                    "(see `fuelrod-backup remotes`)."
+                )
+            return
+        if base and same(path, base):
+            console.print(f"  [yellow]{path} is BASE_DIR, which is always offered.[/]")
+        elif any(same(path, r) for r in roots):
+            console.print(f"  [yellow]{path} is already listed.[/]")
+        else:
+            roots.append(path)
+            if not Path(path).expanduser().is_dir():
+                console.print(f"  [yellow]Note:[/] {path} does not exist right now (restore skips it until it does).")
+
+    if clear:
+        roots.clear()
+    for path in remove:
+        roots[:] = [r for r in roots if not same(r, path)]
+    for path in add:
+        add_root(path)
+
+    if not (clear or add or remove):
+        console.print(f"\n  BASE_DIR     : {base or '(default)'}")
+        while True:
+            console.print("  Extra roots : " + (", ".join(roots) if roots else "[dim](none)[/]"))
+            actions = [q.Choice("Add a folder", value="add"), q.Choice("Done", value="done")]
+            if roots:
+                actions.insert(1, q.Choice("Remove a folder", value="remove"))
+                actions.insert(2, q.Choice("Remove all", value="clear"))
+            action = q.select("RESTORE_DIRS", choices=actions).ask()
+            if action in (None, "done"):
+                break
+            if action == "add":
+                add_root(_ask_restore_root(q, output, lambda spec: any(
+                    same(spec, r) if not looks_remote(spec) and not looks_remote(r)
+                    else spec.rstrip("/").lower() == r.rstrip("/").lower() for r in [*roots, *([base] if base else [])]
+                )))
+            elif action == "remove":
+                gone = q.select("Remove which folder?", choices=roots).ask()
+                roots[:] = [r for r in roots if r != gone]
+            elif action == "clear":
+                roots.clear()
+
+    new_value = " | ".join(roots)
+    if new_value == (raw.get("RESTORE_DIRS") or "").strip() or (not roots and "RESTORE_DIRS" not in raw):
+        console.print("\n[yellow]No changes.[/]")
+        return
+    console.print(f"\n  RESTORE_DIRS={new_value}" if roots else "\n  RESTORE_DIRS removed")
+    if not (add or remove or clear) and not q.confirm(f"Save these changes to {output}?", default=True).ask():
+        console.print("[yellow]Aborted.[/]")
+        raise typer.Exit(EXIT_ABORTED)
+    if output.is_file():
+        _update_config_keys(output, {"RESTORE_DIRS": new_value} if roots else {}, None if roots else {"RESTORE_DIRS"})
+    else:
+        _write_config(output, [f"RESTORE_DIRS={new_value}"] if roots else [], False)
+
+
+@init_app.command("sync")
 def sync_init(
         output: Annotated[
             Path,
@@ -2126,7 +3185,7 @@ def _save_pull_source(q, output: Path) -> None:
     _save_remote_target(q, output, "PULL")
 
 
-@app.command("pull-init")
+@init_app.command("pull")
 def pull_init(
         output: Annotated[
             Path,
@@ -2140,9 +3199,10 @@ def pull_init(
     if output is None:
         output = user_config_dir() / ".backup"
     _save_pull_source(q, output.resolve())
+    _run_extras(q, output.resolve(), "pull", "Pull behaviour")
 
 
-@app.command("push-init")
+@init_app.command("push")
 def push_init(
         output: Annotated[
             Path,
@@ -2156,6 +3216,56 @@ def push_init(
     if output is None:
         output = user_config_dir() / ".backup"
     _save_remote_target(q, output.resolve(), "PUSH")
+    _run_extras(q, output.resolve(), "push", "Push behaviour")
+
+
+def _run_extras(q, output: Path, name: str, title: str) -> None:
+    """After choosing a destination, offer that feature's tuning settings (include globs, latest, ...)."""
+    from . import settings as st
+
+    keys = st.INIT_EXTRAS[name]
+    console.print(f"\n  [dim]{name.capitalize()} tuning: {', '.join(keys)}[/]")
+    if not q.confirm(f"Review the {name} speed and selection settings now?", default=True).ask():
+        return
+    _run_advanced(q, output, [name], only_keys=set(st.INIT_EXTRAS[name]), title=title)
+
+
+def _register_init_feature(name: str, title: str, keys: tuple[str, ...]) -> None:
+    """Add `init <name>`: ask only that feature's settings and merge them into the config file."""
+
+    def command(
+            output: Annotated[
+                Path,
+                typer.Option("--output", "-o", help="Path for the config file.", dir_okay=False),
+            ] = None,
+            db_type: Annotated[
+                str | None,
+                typer.Option("--db-type", "-t", help="Engine to use when a setting needs the server."),
+            ] = None,
+    ) -> None:
+        from . import prompt as q
+        from . import settings as st
+        from .config import user_config_dir
+
+        _validate_db_type(db_type)
+        if output is None:
+            output = user_config_dir() / ".backup"
+        groups = list(dict.fromkeys(st.BY_KEY[k].group for k in keys))
+        _run_advanced(q, output.resolve(), groups, only_keys=set(keys), db_type=db_type, title=title)
+
+    command.__name__ = f"init_{name}"
+    command.__doc__ = f"{title}: {len(keys)} setting{'s' if len(keys) != 1 else ''}, without the full init wizard."
+    init_app.command(name)(command)
+
+
+def _register_init_features() -> None:
+    from . import settings as st
+
+    for _name, (_title, _keys) in st.INIT_COMMANDS.items():
+        _register_init_feature(_name, _title, _keys)
+
+
+_register_init_features()
 
 
 @app.command("n8n-backup")
@@ -2274,7 +3384,7 @@ def quota_cmd(
 
     specs = resolve_destinations(cfg, list(remote) or None)
     if not specs:
-        _fail("No destination configured. Pass --remote or set PUSH_REMOTE (see `push-init`).", EXIT_USAGE)
+        _fail("No destination configured. Pass --remote or set PUSH_REMOTE (see `init push`).", EXIT_USAGE)
     quota_text = (quota or cfg.push_quota).strip()
     if not quota_text:
         _fail("No quota set. Pass --quota 50G or set PUSH_QUOTA in your config.", EXIT_USAGE)
@@ -2352,7 +3462,10 @@ def pull_cmd(
         ] = [],
         include: Annotated[
             list[str],
-            typer.Option("--include", "-i", help="rclone glob to include (repeatable), e.g. *.dump.gz."),
+            typer.Option(
+                "--include", "-i",
+                help="rclone glob to include (repeatable; overrides PUSH_INCLUDE), e.g. *.dump.gz.",
+            ),
         ] = [],
         exclude: Annotated[
             list[str],
@@ -2371,9 +3484,18 @@ def pull_cmd(
             typer.Option("--parallel", "-j", help="Engine/database folders to download at the same time."),
         ] = 4,
         transfers: Annotated[
-            int,
-            typer.Option("--transfers", help="Parallel file transfers inside each folder job."),
-        ] = 4,
+            int | None,
+            typer.Option(
+                "--transfers", help="Parallel file transfers inside each folder job (default: PULL_TRANSFERS, 4).",
+            ),
+        ] = None,
+        streams: Annotated[
+            int | None,
+            typer.Option(
+                "--streams",
+                help="Connections used to download one large file (default: PULL_STREAMS, 8). Raise it on a fast link.",
+            ),
+        ] = None,
         checkers: Annotated[
             int,
             typer.Option("--checkers", help="Parallel checkers inside each folder job."),
@@ -2382,6 +3504,18 @@ def pull_cmd(
             str | None,
             typer.Option("--bwlimit", help="Bandwidth limit per job, e.g. 10M (rclone syntax)."),
         ] = None,
+        latest: Annotated[
+            int | None,
+            typer.Option(
+                "--latest",
+                help="Only the newest N backups of each database (manifest and an incremental's base come along). "
+                     "0 = all (default: PULL_LATEST).",
+            ),
+        ] = None,
+        pick: Annotated[
+            bool,
+            typer.Option("--pick", help="Choose interactively which databases and which backups to download."),
+        ] = False,
         overwrite: Annotated[
             bool,
             typer.Option("--overwrite", help="Download everything again, replacing local files (ignores history)."),
@@ -2473,7 +3607,7 @@ def pull_cmd(
         include_patterns=list(include) or None,
         since=since,
         workers=parallel,
-        transfers=transfers,
+        transfers=transfers if transfers is not None else cfg.pull_transfers,
         checkers=checkers,
         bwlimit=bwlimit,
         dry_run=dry_run,
@@ -2485,9 +3619,270 @@ def pull_cmd(
         yes=yes,
         use_manifest=not no_manifest,
         exclude_patterns=list(exclude) or None,
+        latest=latest,
+        streams=streams,
+        pick=pick,
     )
     if code:
         raise typer.Exit(code=code)
+
+
+@app.command("move-schema")
+def move_schema_cmd(
+        schema: Annotated[
+            str | None,
+            typer.Argument(help="Schema to move, e.g. workflow (picked from a list when omitted)."),
+        ] = None,
+        source: Annotated[
+            str | None,
+            typer.Option("--from-db", "--from", help="Database the schema is in (asked when omitted)."),
+        ] = None,
+        target: Annotated[
+            str | None,
+            typer.Option("--to-db", "--to", help="Database to move it to (asked when omitted)."),
+        ] = None,
+        create_db: Annotated[
+            bool,
+            typer.Option("--create-db", help="Create the target database when it does not exist."),
+        ] = False,
+        drop_source: Annotated[
+            bool,
+            typer.Option(
+                "--drop-source",
+                help="After the copy is verified, drop the schema from the source database (refused while objects "
+                     "outside the schema depend on it). Default: keep it.",
+            ),
+        ] = False,
+        new_name: Annotated[
+            str | None,
+            typer.Option(
+                "--rename-to", "--as",
+                help="Name the schema gets in the target database (e.g. workflow -> public). An empty schema of "
+                     "that name there (a fresh database's public) is replaced.",
+            ),
+        ] = None,
+        resume: Annotated[
+            bool,
+            typer.Option(
+                "--resume",
+                help="The copy is already in the target database: verify it against the source instead of copying "
+                     "again (use with --drop-source to finish a move).",
+            ),
+        ] = False,
+        keep_owner: Annotated[
+            bool,
+            typer.Option("--keep-owner", help="Keep owners and privileges (the roles must exist in the target)."),
+        ] = False,
+        yes: Annotated[bool, typer.Option("--yes", "-y", help="Do not ask for confirmation.")] = False,
+        dry_run: Annotated[
+            bool,
+            typer.Option("--dry-run", "-d", help="Run the checks and show the plan; change nothing."),
+        ] = False,
+        as_json: Annotated[bool, _JSON_OPT] = False,
+        config_file: Annotated[Path | None, _CONFIG_OPT] = None,
+) -> None:
+    """Move a PostgreSQL schema to another database on the same server (copy, verify, then optionally drop).
+
+    On a terminal, anything not given is asked for: source database, schema (listed with sizes), target database
+    (or a new one), whether to keep or drop the source afterwards, and a confirmation after the plan is shown.
+    A safety dump is written first; the source is only dropped after every table's row count matches the copy.
+    """
+    from .adapters import get_adapter
+    from .lock import LockError, run_lock
+    from .move_schema import MoveAborted, MoveError, Ops, move_schema
+
+    _enable_json(as_json)
+    cfg = load_config(config_file, db_type_override="postgres")
+    adapter = get_adapter(cfg)
+    interactive = not yes and not as_json and _stdin_is_tty()
+    try:
+        adapter.check_connection()
+        databases = adapter.list_databases()
+    except Exception as exc:  # noqa: BLE001
+        _fail(f"Cannot reach PostgreSQL: {exc}", EXIT_FAILURE)
+    if (schema is None or source is None or target is None) and not interactive:
+        _fail("Give the schema, --from-db and --to-db (they are only asked for on a terminal).", EXIT_USAGE)
+    if drop_source and not (yes or interactive):
+        _fail("--drop-source needs --yes when there is no terminal.", EXIT_USAGE)
+    ask_drop = interactive and not drop_source and not dry_run
+    if interactive:
+        from . import prompt as q
+        from .fileutil import human_size
+
+        if source is None:
+            source = q.select("Move a schema out of which database?", choices=databases).ask()
+        if source and schema is None:
+            sizes = adapter._runner.schema_sizes(source)
+            if not sizes:
+                _fail(f"{source} has no user schemas to move.", EXIT_FAILURE)
+            schema = q.select(
+                f"Which schema in {source}?",
+                choices=[q.Choice(f"{name}  ({human_size(size)})", value=name) for name, size in sorted(sizes.items())],
+            ).ask()
+        if target is None and source and schema:
+            others = [d for d in databases if d != source]
+            picked = q.select(
+                f"Move {source}.{schema} to which database?",
+                choices=[*others, q.Choice("(a new database…)", value="")],
+            ).ask()
+            if picked == "":
+                picked = q.text("Name of the new database:").ask()
+                create_db = bool(picked)
+            target = picked
+        if not (source and schema and target):
+            console.print("[yellow]Aborted: nothing was changed.[/]")
+            raise typer.Exit(code=EXIT_ABORTED)
+        if new_name is None:
+            answer = q.text(f"Schema name in {target}? (Enter keeps '{schema}', or type e.g. public)", default="").ask()
+            if answer is None:
+                console.print("[yellow]Aborted: nothing was changed.[/]")
+                raise typer.Exit(code=EXIT_ABORTED)
+            new_name = answer.strip() or None
+        if ask_drop:
+            choice = q.select(
+                "After the copy is verified, what happens to the original?",
+                choices=[
+                    q.Choice("Keep it (safe; remove it later)", value=False),
+                    q.Choice("Drop it from the source database", value=True),
+                ],
+            ).ask()
+            if choice is None:
+                console.print("[yellow]Aborted: nothing was changed.[/]")
+                raise typer.Exit(code=EXIT_ABORTED)
+            drop_source = choice
+
+    def say(message: str) -> None:
+        if not json_enabled():
+            console.print(f"  [dim]{message}[/]")
+
+    def confirm_copy(rep) -> bool:
+        if not json_enabled():
+            _print_move_plan(rep)
+        note = f" ({target} will be created)" if target not in databases else ""
+        return yes or not interactive or typer.confirm(f"Copy {source}.{schema} into {target}?{note}", default=False)
+
+    def confirm_drop(rep) -> bool:
+        if yes or not interactive:
+            return True
+        answer = typer.prompt(
+            f"Verified. Type the schema name to DROP {source}.{schema} now, or press Enter to keep it",
+            default="", show_default=False,
+        )
+        return answer.strip() == schema
+
+    try:
+        with run_lock(cfg.base_dir, "postgres", "move-schema"):
+            rep = move_schema(
+                cfg, adapter, Ops(adapter._runner), schema, source, target,
+                create_db=create_db, drop_source=drop_source, keep_owner=keep_owner, dry_run=dry_run,
+                resume=resume, new_name=new_name if new_name != schema else None,
+                confirm_copy=confirm_copy, confirm_drop=confirm_drop if (interactive or drop_source) else None, say=say,
+            )
+    except LockError as exc:
+        _fail(str(exc), EXIT_FAILURE)
+    except MoveAborted:
+        console.print("[yellow]Aborted: nothing was changed.[/]")
+        raise typer.Exit(code=EXIT_ABORTED) from None
+    except MoveError as exc:
+        _fail(str(exc), EXIT_FAILURE)
+    if json_enabled():
+        emit(rep.to_dict())
+        if rep.problems:
+            raise typer.Exit(code=EXIT_FAILURE)
+        return
+    if rep.problems:
+        _print_move_plan(rep)
+        raise typer.Exit(code=EXIT_FAILURE)
+    if dry_run:
+        _print_move_plan(rep)
+        console.print("  [dim]Dry run: nothing was changed.[/]")
+        return
+    console.print(
+        f"\n[green]✓[/] {schema}{' → ' + rep.target_schema if rep.target_schema not in ('', schema) else ''}: "
+        f"{len(rep.tables)} table(s), {sum(rep.tables.values())} row(s) copied from "
+        f"{source} to {target} and verified."
+    )
+    console.print(f"  Safety dump: {rep.safety_dump}")
+    console.print(
+        f"  [green]{source}.{schema} was dropped.[/]" if rep.dropped_source
+        else f"  [yellow]{source}.{schema} was kept.[/] Remove it later with: fuelrod-backup move-schema {schema} "
+        f"--from-db {source} --to-db {target} --resume --drop-source"
+        + (f" --rename-to {new_name}" if new_name and new_name != schema else "")
+    )
+    for w in rep.warnings:
+        console.print(f"  [yellow]![/] {w}")
+    console.print(
+        "  Point the application at the new database (for n8n: DB_POSTGRESDB_DATABASE and DB_POSTGRESDB_SCHEMA)."
+    )
+
+
+def _print_move_plan(rep) -> None:
+    from rich.table import Table
+
+    final = rep.target_schema or rep.schema
+    renamed = f" (as {final})" if final != rep.schema else ""
+    console.print(f"\n[bold]Move schema[/] {rep.schema}:  {rep.source} → {rep.target}{renamed}")
+    if rep.tables:
+        table = Table(show_header=True, header_style="bold")
+        table.add_column("Table")
+        table.add_column("Rows", justify="right")
+        for name, rows in rep.tables.items():
+            table.add_row(name, str(rows))
+        console.print(table)
+    for p in rep.problems:
+        console.print(f"  [red]✗[/] {p}")
+    for w in rep.warnings:
+        console.print(f"  [yellow]![/] {w}")
+
+
+@app.command("wal-prune")
+def wal_prune_cmd(
+        directory: Annotated[
+            Path | None,
+            typer.Option("--dir", help="WAL archive folder (default: WAL_ARCHIVE_DIR)."),
+        ] = None,
+        keep_days: Annotated[
+            int | None,
+            typer.Option("--keep-days", "-k", min=0, help="Keep segments newer than N days (default: WAL_KEEP_DAYS)."),
+        ] = None,
+        dry_run: Annotated[
+            bool,
+            typer.Option("--dry-run", "-d", help="List what would be removed; delete nothing."),
+        ] = False,
+        as_json: Annotated[bool, _JSON_OPT] = False,
+        config_file: Annotated[Path | None, _CONFIG_OPT] = None,
+) -> None:
+    """Prune a PostgreSQL WAL archive folder (it also runs after every PostgreSQL backup).
+
+    Removes WAL segments older than WAL_KEEP_DAYS from the folder archive_command writes to, keeping the newest
+    segment of every timeline. Only WAL file names are touched, never the server's pg_wal.
+    """
+    from .fileutil import human_size
+    from .wal import WalError, check_directory, prune
+
+    _enable_json(as_json)
+    cfg = load_config(config_file, db_type_override="postgres")
+    days = cfg.wal_keep_days if keep_days is None else keep_days
+    try:
+        folder = check_directory(directory or cfg.wal_archive_dir, cfg.base_dir)
+    except WalError as exc:
+        _fail(str(exc), EXIT_USAGE)
+    if days <= 0:
+        _fail("WAL_KEEP_DAYS is 0 (keep everything); pass --keep-days N to prune.", EXIT_USAGE)
+    plan = prune(folder, days, dry_run=dry_run)
+    if json_enabled():
+        emit({"command": "wal-prune", "dry_run": dry_run, **plan.to_dict()})
+        return
+    verb = "Would remove" if dry_run else "Removed"
+    console.print(
+        f"{verb} [bold]{len(plan.remove)}[/] WAL file(s) ({human_size(plan.freed)}) from {folder}; "
+        f"kept {plan.kept} segment(s) from the last {days} day(s)."
+    )
+    if dry_run:
+        for p in plan.remove[:20]:
+            console.print(f"  [dim]{p.name}[/]")
+        if len(plan.remove) > 20:
+            console.print(f"  [dim]… and {len(plan.remove) - 20} more[/]")
 
 
 @app.command("sync")
@@ -2504,13 +3899,21 @@ def sync_cmd(
             bool,
             typer.Option("--dry-run", "-d", help="Show what would happen — no files moved or deleted."),
         ] = False,
+        force: Annotated[
+            bool,
+            typer.Option(
+                "--force",
+                help="Upload every selected file again, ignoring the push ledger and files already at the "
+                     "destination (PUSH_SKIP_UPLOADED / PUSH_SKIP_EXISTING).",
+            ),
+        ] = False,
         days: Annotated[
             int | None,
             typer.Option("--days", "-n", help="Prune remote files older than N days (overrides BACKUP_AGE)."),
         ] = None,
         include: Annotated[
             list[str],
-            typer.Option("--include", "-i", help="Glob pattern to include (repeatable, overrides INCLUDE_FILES)."),
+            typer.Option("--include", "-i", help="Glob pattern to include (repeatable, overrides PULL_INCLUDE)."),
         ] = [],
         keep_local: Annotated[
             bool | None,
@@ -2522,7 +3925,10 @@ def sync_cmd(
         ] = None,
         list_remotes: Annotated[
             bool,
-            typer.Option("--list-remotes", help="List the rclone remotes configured on this host and exit."),
+            typer.Option(
+                "--list-remotes",
+                help="List the rclone remotes configured on this host and exit (see also `remotes`).",
+            ),
         ] = False,
         no_interactive: Annotated[
             bool,
@@ -2535,6 +3941,12 @@ def sync_cmd(
         checkers: Annotated[
             int | None,
             typer.Option("--checkers", help="Number of parallel checkers. Default: 8."),
+        ] = None,
+        bwlimit: Annotated[
+            str | None,
+            typer.Option(
+                "--bwlimit", help="Upload bandwidth cap, e.g. 10M, or 0 for unlimited (default: PUSH_BWLIMIT).",
+            ),
         ] = None,
         since: Annotated[
             int | None,
@@ -2552,7 +3964,7 @@ def sync_cmd(
             int | None,
             typer.Option(
                 "--latest", "-L",
-                help="Upload only the newest N backups of each database (default: PUSH_LATEST, 3). 0 = all files.",
+                help="Upload only the newest N backups of each database (default: PUSH_LATEST, 1). 0 = all files.",
             ),
         ] = None,
         quota: Annotated[
@@ -2587,6 +3999,7 @@ def sync_cmd(
     code = run_sync(
         cfg,
         remote=list(remote) or None,
+        force=force,
         dry_run=dry_run,
         age_days=days,
         include_patterns=list(include) or None,
@@ -2594,6 +4007,7 @@ def sync_cmd(
         show_remotes=list_remotes,
         transfers=transfers,
         checkers=checkers,
+        bwlimit=bwlimit,
         since=since,
         until=until,
         schemas=list(schema),
@@ -2606,6 +4020,19 @@ def sync_cmd(
 
 
 app.command("push", help="Upload backups to an rclone remote (alias of sync).")(sync_cmd)
+
+# `incremental check` / `incremental scan`, with `inc` as the short form. The old hyphenated names keep working.
+incremental_app = typer.Typer(help="Find, verify and check databases for incremental backups.", no_args_is_help=True)
+incremental_app.command("check")(incremental_check_cmd)
+incremental_app.command("scan")(incremental_scan_cmd)
+app.add_typer(incremental_app, name="incremental")
+app.add_typer(incremental_app, name="inc", hidden=True)
+
+# Short command aliases (hidden from --help; same function, same options).
+COMMAND_ALIASES: dict[str, str] = {"bk": "backup", "rs": "restore", "ls": "list"}
+_ALIAS_TARGETS = {"backup": backup, "restore": restore, "list": list_cmd}
+for _alias, _target in COMMAND_ALIASES.items():
+    app.command(_alias, hidden=True, help=f"Alias of `{_target}`.")(_ALIAS_TARGETS[_target])
 
 
 @app.command("migrate")

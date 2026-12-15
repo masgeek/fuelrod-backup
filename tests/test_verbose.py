@@ -104,6 +104,7 @@ class TestPullAndPushLogging:
         local.mkdir(parents=True)
         (local / "a.dump").write_bytes(b"12345")
         cfg = Config()
+        cfg.pull_latest = 0  # these tests cover every file; the default is the newest backup only
         cfg.base_dir = str(tmp_path / "local")
         set_verbose(2)
         pull.run_pull(cfg, remote="r:b")

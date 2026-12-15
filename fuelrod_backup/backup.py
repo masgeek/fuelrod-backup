@@ -78,8 +78,13 @@ _STATE_FILE = ".incremental_state.json"
 _INCREMENT_SUFFIX = "_inc"
 
 
-def _load_incremental_state(db_dir: Path) -> dict | None:
-    """Read the incremental state sidecar, or None when absent/unreadable."""
+def _load_incremental_state(db_dir: Path, allow_pushed: bool = False) -> dict | None:
+    """
+    Read the incremental state sidecar, or None when absent/unreadable.
+
+    The recorded base must still exist locally. With *allow_pushed* it may instead be a file the push ledger says
+    reached a destination (the local copy was deleted after the push): taking the next increment needs only the state.
+    """
     path = db_dir / _STATE_FILE
     if not path.is_file():
         return None
@@ -94,15 +99,49 @@ def _load_incremental_state(db_dir: Path) -> dict | None:
         return None
     if kind != "tables" and "kind" not in state:
         return None
+    if kind == "tables" and any("." not in table for table in state["signature"]):
+        return None  # written before table names were schema-qualified: start a new chain
     # The recorded base must still exist, otherwise fall back to a full dump.
     base = state.get("base")
-    if not base or not (db_dir / base).is_file():
+    if not base:
         return None
+    if not (db_dir / base).is_file():
+        if not allow_pushed:
+            return None
+        from . import pushed
+
+        if not pushed.is_pushed(db_dir.parent.parent, f"{db_dir.parent.name}/{db_dir.name}/{base}"):
+            return None
     return state
 
 
 def _save_incremental_state(db_dir: Path, state: dict) -> None:
+    """Write the sidecar, stamping who wrote it and when, with a generation that grows on every write."""
+    import socket
+    import time
+
+    try:
+        previous = json.loads((db_dir / _STATE_FILE).read_text(encoding="utf-8"))
+        generation = int(previous.get("generation", 0) or 0) + 1
+    except (OSError, ValueError, AttributeError, TypeError):
+        generation = max(1, int(state.get("generation", 0) or 0) + 1)
+    state = {**state, "generation": generation, "host": socket.gethostname(), "updated": int(time.time())}
     (db_dir / _STATE_FILE).write_text(json.dumps(state, indent=2), encoding="utf-8")
+
+
+def tracked_signature(adapter, db: str, cfg: Config) -> dict[str, int]:
+    """
+    The per-table change counters of *db*, limited to INCREMENTAL_SCHEMAS when that is set.
+
+    Keys are ``schema.table``. A table outside the selected schemas is never reported as changed, so
+    increments leave it alone and only a full backup captures it.
+    """
+    signature = adapter.table_change_signature(db)
+    schemas = cfg.schemas_for(db)
+    if not schemas:
+        return signature
+    wanted = set(schemas)
+    return {name: count for name, count in signature.items() if name.split(".", 1)[0] in wanted}
 
 
 def changed_tables(previous: dict[str, int], current: dict[str, int]) -> list[str]:
@@ -185,7 +224,7 @@ def _protected_bases(backup_dir: Path) -> set[str]:
     if not backup_dir.is_dir():
         return protected
     for state_path in backup_dir.rglob(_STATE_FILE):
-        state = _load_incremental_state(state_path.parent)
+        state = _load_incremental_state(state_path.parent, allow_pushed=True)
         base = state.get("base") if state else None
         if base:
             protected.add(base)
@@ -198,16 +237,17 @@ def _active_chain_files(backup_dir: Path) -> set[str]:
     if not backup_dir.is_dir():
         return protected
     for state_path in backup_dir.rglob(_STATE_FILE):
-        state = _load_incremental_state(state_path.parent)
+        state = _load_incremental_state(state_path.parent, allow_pushed=True)
         if not state:
             continue
         base = state.get("base")
         if not base:
             continue
         protected.add(base)
+        protected.update(n for n in state.get("increments", []) if isinstance(n, str))
         base_path = state_path.parent / base
         if not base_path.is_file():
-            continue
+            continue  # the base is only on a destination: the state's own list names the increments
         base_mtime = base_path.stat().st_mtime
         for path in _increment_files(state_path.parent):
             if path.stat().st_mtime > base_mtime:
@@ -244,6 +284,54 @@ def incremental_chain(db_dir: Path, base_file: Path, kind: str = "tables") -> li
     if kind == "differential":
         return candidates[-1:]
     return candidates
+
+
+def _human_interval(seconds: int) -> str:
+    for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
+        if seconds % size == 0:
+            return f"{seconds // size}{unit}"
+    return f"{seconds}s"
+
+
+def _replaceable(
+    db_dir: Path, reference_mtime: float, window_seconds: int, protect: set[str], keep: Path | None = None,
+) -> list[Path]:
+    """
+    The earlier *full* backups of a database (and their manifests) made less than *window_seconds* before
+    *reference_mtime*. Increments and files of a live chain (*protect*) are never included.
+    """
+    if window_seconds <= 0 or not db_dir.is_dir():
+        return []
+    from .purge import _stamp
+
+    cutoff = reference_mtime - window_seconds
+    found: list[Path] = []
+    for old in db_dir.iterdir():
+        if (
+            old == keep or not old.is_file() or old.name in protect or "_inc." in old.name
+            or not old.name.endswith(_DUMP_PATTERNS_SUFFIXES) or old.name.startswith("manifest_")
+        ):
+            continue
+        if old.stat().st_mtime < cutoff:
+            continue
+        stamp = _stamp(old)
+        for f in (old, *(db_dir.glob(f"manifest_{stamp}.txt") if stamp else [])):
+            if f != keep and f.exists() and f not in found:
+                found.append(f)
+    return found
+
+
+def _replace_recent(db_dir: Path, new_file: Path, window_seconds: int, protect: set[str]) -> list[Path]:
+    """
+    Delete the earlier *full* backups of this database made less than *window_seconds* before *new_file*,
+    with their manifests. Increments and files of a live chain (*protect*) are never touched.
+    """
+    if window_seconds <= 0 or not new_file.exists():
+        return []
+    removed = _replaceable(db_dir, new_file.stat().st_mtime, window_seconds, protect, keep=new_file)
+    for f in removed:
+        f.unlink()
+    return removed
 
 
 def _unique_dump_path(db_dir: Path, stem: str, ext: str) -> Path:
@@ -317,27 +405,37 @@ def _resolve_databases(
     skipped with a warning; if none remain that is an error rather than a silent full backup.
     """
     if databases:
-        return list(databases), None
+        # Naming a database on the command line overrides the configured exclusions, but not --exclude-db.
+        kept = [d for d in databases if d not in cfg.exclude_databases_cli]
+        return kept, (None if kept else "every database given with --db is also given with --exclude-db")
     available = adapter.list_databases()
     if not available:
         return [], "no databases found"
+    excluded = set(cfg.exclude_databases) | set(cfg.exclude_databases_cli)
     if not cfg.backup_databases:
-        return available, None
-    present = [d for d in cfg.backup_databases if d in available]
-    for missing in (d for d in cfg.backup_databases if d not in available):
-        warn(f"BACKUP_DATABASES lists '{missing}' but it is not on the server; skipping.")
-    if not present:
-        return [], "none of the databases in BACKUP_DATABASES exist on the server"
-    return present, None
+        chosen = available
+    else:
+        chosen = [d for d in cfg.backup_databases if d in available]
+        for missing in (d for d in cfg.backup_databases if d not in available):
+            warn(f"BACKUP_DATABASES lists '{missing}' but it is not on the server; skipping.")
+        if not chosen:
+            return [], "none of the databases in BACKUP_DATABASES exist on the server"
+    skipped = [d for d in chosen if d in excluded]
+    chosen = [d for d in chosen if d not in excluded]
+    if skipped and not json_enabled():
+        console.print(f"  [dim]Skipping excluded database(s): {', '.join(skipped)}[/]")
+    if not chosen:
+        return [], "every database is excluded (BACKUP_EXCLUDE_DATABASES / --exclude-db)"
+    return chosen, None
 
 
 def _wizard_databases(cfg: Config, adapter: DbAdapter) -> list[str]:
     """Let user pick which databases to back up."""
     _section("Select Databases")
 
-    all_dbs = adapter.list_databases()
+    all_dbs = [d for d in adapter.list_databases() if d not in cfg.exclude_databases]
     if not all_dbs:
-        _die("No databases found on server.")
+        _die("No databases to back up: none on the server, or all are excluded.")
 
     table = Table(show_header=True, header_style="bold")
     table.add_column("#", style="dim", width=4)
@@ -453,14 +551,24 @@ def _backup_one(
         # This database was taken out of the incremental list: forget its chain so the
         # old base and increments age out normally instead of being protected forever.
         (db_dir / _STATE_FILE).unlink(missing_ok=True)
-    state = _load_incremental_state(db_dir) if incremental and not _force_full else None
+    state = _load_incremental_state(db_dir, allow_pushed=True) if incremental and not _force_full else None
+    if state is None and incremental and not _force_full:
+        from .chains import adopt_remote_state
+
+        try:
+            state = adopt_remote_state(cfg, db_dir)
+        except Exception as exc:  # noqa: BLE001 — a destination that cannot be reached must not stop the backup
+            _phase(f"[dim]{db}[/]  [dim]no remote chain state: {exc}[/]")
+            state = None
+        if state is not None:
+            _phase(f"[dim]{db}[/]  [dim]continuing the incremental chain recorded on the push destination[/]")
     tables: list[str] | None = None
     base_name: str | None = None
 
     if state is not None:
         base_name = state.get("base")
         if kind == "tables":
-            current = adapter.table_change_signature(db)
+            current = tracked_signature(adapter, db, cfg)
             tables = changed_tables(state.get("signature", {}), current)
             if not tables:
                 _phase(f"[dim]{db}[/]  [dim]no changes[/]")
@@ -469,6 +577,12 @@ def _backup_one(
                         f"  [dim]-[/] {db} [dim]— no table changes since the last backup[/]"
                     )
                 return None
+            if _chain_depth(db_dir, base_name or "", state) >= cfg.incremental_keep:
+                # Each increment only holds what changed since the run before it, so none of them can be
+                # dropped without losing changes: the chain is capped and the next full backup replaces it.
+                state = None
+                base_name = None
+                tables = None
         elif (
             not base_name
             or _chain_depth(db_dir, base_name, state) >= cfg.incremental_keep
@@ -505,6 +619,8 @@ def _backup_one(
         if base_name:
             mf.write(f"Base      : {base_name}\n")
         if kind == "tables" and is_increment:
+            if cfg.schemas_for(db):
+                mf.write(f"Schemas   : {', '.join(cfg.schemas_for(db))}\n")
             mf.write(f"Tables    : {len(tables)} changed\n")
             for t in tables:
                 mf.write(f"  - {t}\n")
@@ -512,43 +628,53 @@ def _backup_one(
             mf.write(f"Incremental: {kind}\n")
 
     state_extra: dict = {}
-    if is_increment:
-        _phase(f"[cyan]{db}[/]  taking a {kind} increment…")
-        if kind == "tables":
-            adapter.backup_tables(db, dump_file, tables or [])
+    try:
+        if is_increment:
+            _phase(f"[cyan]{db}[/]  taking a {kind} increment…")
+            if kind == "tables":
+                adapter.backup_tables(db, dump_file, tables or [])
+            else:
+                try:
+                    state_extra = adapter.backup_incremental(
+                        db,
+                        dump_file,
+                        base_file=db_dir / (base_name or ""),
+                        state=state or {},
+                    )
+                except IncrementalUnavailable:
+                    # The chain became unusable mid-run (e.g. logs purged). Start over
+                    # with a full dump rather than shipping a broken increment.
+                    dump_file.unlink(missing_ok=True)
+                    manifest_file.unlink(missing_ok=True)
+                    return _backup_one(
+                        db, cfg, adapter,
+                        schemas=schemas, progress=progress, task_id=task_id,
+                        _force_full=True,
+                    )
         else:
-            try:
-                state_extra = adapter.backup_incremental(
-                    db,
-                    dump_file,
-                    base_file=db_dir / (base_name or ""),
-                    state=state or {},
-                )
-            except IncrementalUnavailable:
-                # The chain became unusable mid-run (e.g. logs purged). Start over
-                # with a full dump rather than shipping a broken increment.
-                dump_file.unlink(missing_ok=True)
-                manifest_file.unlink(missing_ok=True)
-                return _backup_one(
-                    db, cfg, adapter,
-                    schemas=schemas, progress=progress, task_id=task_id,
-                    _force_full=True,
-                )
-    else:
-        _phase(f"[cyan]{db}[/]  dumping…")
-        adapter.backup_db(
-            db,
-            dump_file,
-            include_schemas=schemas or [],
-            exclude_schemas=[],
-        )
-        if incremental:
-            state_extra = adapter.incremental_state_after_full(db, dump_file)
+            _phase(f"[cyan]{db}[/]  dumping…")
+            adapter.backup_db(
+                db,
+                dump_file,
+                include_schemas=schemas or [],
+                exclude_schemas=[],
+            )
+            if incremental:
+                state_extra = adapter.incremental_state_after_full(db, dump_file)
+    except BaseException:
+        # A failed dump must not leave a zero-byte artifact (or its manifest) behind: increments are
+        # picked up by name, so one would silently corrupt the restore chain.
+        dump_file.unlink(missing_ok=True)
+        manifest_file.unlink(missing_ok=True)
+        raise
 
-    if cfg.compress and dump_file.suffix != ".bak":
+    if cfg.compress and dump_file.suffix != ".bak" and adapter.dump_is_compressed() is True:
+        # pg_dump already compressed the data: gzip on top saves a few percent for a lot of CPU time.
+        _phase(f"[dim]{db}[/]  [dim]already compressed by the engine; skipping gzip[/]")
+    elif cfg.compress and dump_file.suffix != ".bak":
         _phase(f"[cyan]{db}[/]  compressing…")
         gz_file = Path(str(dump_file) + ".gz")
-        with dump_file.open("rb") as f_in, gzip.open(gz_file, "wb", compresslevel=9) as f_out:
+        with dump_file.open("rb") as f_in, gzip.open(gz_file, "wb", compresslevel=6) as f_out:
             shutil.copyfileobj(f_in, f_out)
         dump_file.unlink()
         dump_file = gz_file
@@ -565,16 +691,24 @@ def _backup_one(
     # actually survives on disk.
     if incremental:
         if kind == "tables":
-            signature = adapter.table_change_signature(db)
+            signature = tracked_signature(adapter, db, cfg)
             if signature:
+                prior = (state or {}).get("chain_depth")
+                if not is_increment:
+                    depth = 0
+                elif isinstance(prior, int):
+                    depth = prior + 1
+                else:  # a chain recorded before depth was stored: count the increments on disk (this one included)
+                    depth = _chain_depth(db_dir, base_name or "")
                 _save_incremental_state(db_dir, {
                     "kind": "tables",
                     "base": base_name if is_increment else dump_file.name,
                     "timestamp": timestamp,
                     "tables": tables or [],
                     "signature": signature,
+                    "chain_depth": depth,
+                    "increments": [*(state or {}).get("increments", []), dump_file.name] if is_increment else [],
                 })
-                prune_incremental(db_dir, cfg.incremental_keep)
         elif is_increment:
             new_state = dict(state or {})
             new_state.update(state_extra)
@@ -582,6 +716,10 @@ def _backup_one(
             new_state["base"] = base_name
             new_state["timestamp"] = timestamp
             new_state["chain_depth"] = _chain_depth(db_dir, base_name or "", state) + 1
+            new_state["increments"] = (
+                [dump_file.name] if kind == "differential"
+                else [*(state or {}).get("increments", []), dump_file.name]
+            )
             _save_incremental_state(db_dir, new_state)
             if kind == "differential":
                 # Differential backups are cumulative: only the newest is useful.
@@ -592,6 +730,7 @@ def _backup_one(
                 "base": dump_file.name,
                 "timestamp": timestamp,
                 "chain_depth": 0,
+                "increments": [],
             }
             new_state.update(state_extra)
             _save_incremental_state(db_dir, new_state)
@@ -602,6 +741,13 @@ def _backup_one(
             # starts a clean chain with a full dump.
             (db_dir / _STATE_FILE).unlink(missing_ok=True)
             prune_obsolete_increments(db_dir, dump_file)
+
+    if cfg.replace_window > 0 and not is_increment:
+        gone = _replace_recent(db_dir, dump_file, cfg.replace_window, _active_chain_files(db_dir))
+        replaced = [p for p in gone if not p.name.startswith("manifest_")]
+        if replaced and task_id is None and not json_enabled():
+            window = _human_interval(cfg.replace_window)
+            console.print(f"  [dim]{db}: replaced {len(replaced)} earlier backup(s) made within {window}[/]")
 
     size = dump_file.stat().st_size
     human = human_size(size)
@@ -688,6 +834,7 @@ def _cleanup_cfg(cfg: Config) -> None:
     _cleanup_old(base, cfg.days_to_keep, protect=protect)
 
 
+_DUMP_PATTERNS_SUFFIXES = (".dump", ".dump.gz", ".sql", ".sql.gz", ".bak", ".age", ".gpg", ".zip")
 _DUMP_PATTERNS = ("*.dump", "*.dump.gz", "*.sql", "*.sql.gz", "*.bak", "*.age", "*.gpg", "*.zip")
 
 
@@ -724,6 +871,24 @@ def _cleanup_old(base_dir: str, days: int, protect: set[str] | None = None) -> N
 # ──────────────────────────────────────────────────────────────────────────────
 #  Public entry point
 # ──────────────────────────────────────────────────────────────────────────────
+
+def _prune_wal(cfg: Config) -> None:
+    """PostgreSQL: trim the WAL archive after a backup. A problem here is a warning, never a failed backup."""
+    from .wal import WalError, prune_after_backup
+
+    try:
+        plan = prune_after_backup(cfg)
+    except (WalError, OSError) as exc:
+        warn(f"WAL pruning skipped: {exc}")
+        return
+    if plan and plan.remove and not json_enabled():
+        from .fileutil import human_size
+
+        console.print(
+            f"  [dim]WAL archive: removed {len(plan.remove)} segment file(s) "
+            f"({human_size(plan.freed)}), kept {plan.kept} from the last {plan.keep_days} day(s)[/]"
+        )
+
 
 def run_backup(cfg: Config, **kwargs) -> None:
     """Main backup workflow, serialised per engine by a run lock."""
@@ -863,6 +1028,7 @@ def _run_backup(
 
     _cleanup_cfg(cfg)
     _write_manifest(cfg)
+    _prune_wal(cfg)
 
     try:
         run_hook(cfg.hook_post_backup, "post_backup", hook_ctx)

@@ -27,7 +27,7 @@ from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn, TimeEl
 
 from .config import Config, DbType
 from .fileutil import human_size
-from .manifest import MANIFEST_NAME, read_remote, refresh_remote
+from .manifest import MANIFEST_NAME, read_remote_full, refresh_remote
 from .notify import EXIT_FAILURE, EXIT_OK
 from .output import emit, error, json_enabled, register, warn
 from .pullhistory import PullHistory, history_key
@@ -93,6 +93,9 @@ class PullContext:
     keep_remote: int = 0
     verify: bool = False
     dry_run: bool = False
+    latest: int = 0  # newest backups per database to download (0 = all)
+    chains: dict[str, dict] = field(default_factory=dict)  # engine/database -> chain recorded in the manifest
+    only: set[str] | None = None  # exact ``engine/database/file`` paths picked by hand
 
 
 def _lsf_dirs(remote_path: str, extra: list[str]) -> list[str]:
@@ -182,6 +185,8 @@ def _wanted(files: list[RemoteFile], ctx: PullContext, prefix: str = "") -> tupl
             continue
         if cutoff is not None and f.mtime < cutoff:
             continue
+        if ctx.only is not None and f"{prefix}/{f.path}".lstrip("/") not in ctx.only:
+            continue
         if ctx.include_patterns and not _matches(ctx.include_patterns, f, prefix):
             continue
         if ctx.exclude_patterns and _matches(ctx.exclude_patterns, f, prefix):
@@ -190,6 +195,9 @@ def _wanted(files: list[RemoteFile], ctx: PullContext, prefix: str = "") -> tupl
                 log_line(f"[{prefix or '(all)'}] ignore {f.path}: matches an exclude pattern")
             continue
         chosen.append(f)
+    if ctx.latest > 0 and ctx.only is None:
+        # Newest N per database; its manifest and an incremental's full base come along (storage.select_latest).
+        chosen = select_latest(chosen, ctx.latest, ctx.chains.get(prefix))
     return chosen, excluded
 
 
@@ -372,12 +380,17 @@ def build_args(
     checkers: int,
     bwlimit: str | None,
     dry_run: bool,
+    streams: int = 1,
 ) -> list[str]:
     """rclone flags shared by every job (which files to fetch is decided per job, from the listing)."""
     args = [
         *provider_args(provider, cfg),
         "--transfers", str(transfers),
         "--checkers", str(checkers),
+        # One large dump over several connections is what saturates a fast link; below 64 MB it is not worth it.
+        "--multi-thread-streams", str(max(1, streams)),
+        "--multi-thread-cutoff", "64M",
+        "--buffer-size", "32M",
         "--retries", "3",
         "--low-level-retries", "10",
         "--contimeout", "60s",
@@ -400,6 +413,26 @@ def _exclude_list(cfg: Config, patterns: list[str] | None) -> list[str]:
     return merged
 
 
+def _refresh_local_manifest(cfg: Config, destination: Path, *, only_if_missing: bool = False) -> None:
+    """
+    Rewrite ``<destination>/manifest.json`` from what is on disk after a pull.
+
+    It is built from the whole local tree, so files that were already there (or pulled earlier) stay listed
+    and nothing is lost; the server's manifest is never copied over it (jobs only fetch files inside
+    ``<engine>/<database>`` folders).
+    """
+    from .manifest import read_local, write_local
+
+    if not cfg.manifest or not destination.is_dir():
+        return
+    if only_if_missing and read_local(destination) is not None:
+        return
+    try:
+        write_local(destination)
+    except OSError as exc:
+        warn(f"could not update manifest.json in {destination}: {exc}")
+
+
 def _nothing_new(remote_path: str, destination: Path, fp: str, count: int) -> int:
     """The server's manifest is unchanged since the last complete pull: finish without touching its folders."""
     if json_enabled():
@@ -415,6 +448,44 @@ def _nothing_new(remote_path: str, destination: Path, fp: str, count: int) -> in
             expand=False,
         ))
     return EXIT_OK
+
+
+def _pick(
+    remote_path: str,
+    extra: list[str],
+    manifest: tuple[list[RemoteFile], str] | None,
+    engines: list[str] | None,
+    databases: list[str] | None,
+    latest: int,
+) -> tuple[list[str] | None, list[str] | None, int, set[str] | None]:
+    """Ask which databases and backups to pull (``--pick``); returns the narrowed filters."""
+    import sys
+
+    from . import prompt as q
+    from .pull_select import choose
+
+    if json_enabled() or not sys.stdin.isatty():
+        _die("--pick is interactive: run it in a terminal, or use --engine/--db/--latest.")
+    if manifest is not None:
+        files = manifest[0]
+    else:
+        try:
+            files = list_remote(remote_path, extra)
+        except StorageError as exc:
+            _die(f"Could not list {remote_path}: {exc}")
+    if not files:
+        _die(f"Nothing on {remote_path}.")
+    selection = choose(files, q)
+    if selection is None:
+        from .notify import EXIT_ABORTED
+
+        console.print("[yellow]Aborted.[/]")
+        raise SystemExit(EXIT_ABORTED)
+    if selection.folders is not None:
+        wanted = {f.split("/")[1] for f in selection.folders}
+        engines = sorted({f.split("/")[0] for f in selection.folders})
+        databases = sorted(wanted)
+    return engines, databases, selection.latest if selection.latest is not None else latest, selection.only
 
 
 def run_pull(
@@ -439,6 +510,9 @@ def run_pull(
     yes: bool = False,
     use_manifest: bool = True,
     exclude_patterns: list[str] | None = None,
+    latest: int | None = None,
+    streams: int | None = None,
+    pick: bool = False,
 ) -> int:
     """Download backups from *remote* into *dest* (default BASE_DIR). Returns a process exit code."""
     if not rclone_available():
@@ -447,7 +521,7 @@ def run_pull(
         remote = cfg.pull_remote  # PULL_REMOTE: a configured rclone remote
     spec = remote or default_remote(cfg)
     if not spec:
-        _die("No remote configured. Pass --remote or set PULL_REMOTE (see `fuelrod-backup pull-init`).")
+        _die("No remote configured. Pass --remote or set PULL_REMOTE (see `fuelrod-backup init pull`).")
     try:
         target = parse_remote(spec)
     except ValueError as exc:
@@ -457,6 +531,8 @@ def run_pull(
     destination = Path(dest or cfg.base_dir)
     if workers < 1 or transfers < 1 or checkers < 1:
         _die("--parallel, --transfers and --checkers must be at least 1.")
+    latest = cfg.pull_latest if latest is None else max(0, latest)
+    streams = cfg.pull_streams if streams is None else max(1, streams)
 
     remote_path = target.location
     extra = provider_args(target.provider, cfg)
@@ -468,15 +544,24 @@ def run_pull(
     key = history_key(remote_path, destination)
     history = PullHistory()
     exclusions = _exclude_list(cfg, exclude_patterns)
-    unfiltered = not (engines or databases or include_patterns or exclusions or since is not None)
+    include_patterns = include_patterns or cfg.pull_include or None
+    only: set[str] | None = None
 
     jobs: list[PullJob] | None = None
     manifest_fp: str | None = None
+    full = read_remote_full(remote_path, extra) if use_manifest and not overwrite else None
+    found = (full[0], full[1]) if full is not None else None
+    chains = full[2] if full is not None else {}
+    if pick:
+        engines, databases, latest, only = _pick(remote_path, extra, found, engines, databases, latest)
+    # "Unfiltered" still allows --latest: the saved fingerprint is then kept per selection (see fp_key below).
+    unfiltered = not (engines or databases or include_patterns or exclusions or since is not None or only)
+    fp_key = f"{key}#latest={latest}" if latest else key
     if use_manifest and not overwrite:
-        found = read_remote(remote_path, extra)
         if found is not None:
             manifest_files, manifest_fp = found
-            if unfiltered and not ignore_history and not delete_remote and history.fingerprint(key) == manifest_fp:
+            if unfiltered and not ignore_history and not delete_remote and history.fingerprint(fp_key) == manifest_fp:
+                _refresh_local_manifest(cfg, destination, only_if_missing=True)
                 return _nothing_new(remote_path, destination, manifest_fp, len(manifest_files))
             jobs = jobs_from_manifest(
                 manifest_files, remote_path, destination, engines=engines, databases=databases,
@@ -499,6 +584,7 @@ def run_pull(
         extra=extra,
         args=build_args(
             cfg, target.provider, transfers=transfers, checkers=checkers, bwlimit=bwlimit, dry_run=dry_run,
+            streams=streams,
         ),
         include_patterns=list(include_patterns or []),
         exclude_patterns=exclusions,
@@ -511,13 +597,18 @@ def run_pull(
         keep_remote=keep_remote,
         verify=verify,
         dry_run=dry_run,
+        latest=latest,
+        only=only,
+        chains=chains,
     )
 
     workers = min(workers, len(jobs))
     if not json_enabled():
         console.print(Panel(
             f"[bold cyan]PULL[/] {remote_path} → {destination}\n"
-            f"[dim]{len(jobs)} job(s), {workers} in parallel, {transfers} transfer(s) each"
+            f"[dim]{len(jobs)} job(s), {workers} in parallel, {transfers} transfer(s) each, "
+            f"{streams} stream(s) per large file"
+            f"{f', newest {latest} per database' if latest else ''}"
             f"{' — DRY RUN' if dry_run else ''}[/]\n"
             + (f"[yellow]Server files are deleted after a verified pull"
                f"{f' (newest {keep_remote} per database kept)' if keep_remote else ''}.[/]" if delete_remote else
@@ -553,6 +644,9 @@ def run_pull(
     total_deleted = sum(r.deleted for r in results)
     total_excluded = sum(r.excluded for r in results)
 
+    if not dry_run:
+        _refresh_local_manifest(cfg, destination)
+
     if not dry_run and use_manifest and manifest_fp is not None:
         if total_deleted:  # the server changed: publish a fresh manifest and remember that state instead
             try:
@@ -561,7 +655,7 @@ def run_pull(
                 warn(f"could not update the manifest on the server: {exc}")
                 manifest_fp = None
         # Only a complete, unfiltered run proves everything in the manifest has been handled.
-        history.set_fingerprint(key, manifest_fp if unfiltered and not failed else None)
+        history.set_fingerprint(fp_key, manifest_fp if unfiltered and not failed else None)
 
     if json_enabled():
         emit({

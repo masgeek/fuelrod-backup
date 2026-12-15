@@ -93,7 +93,7 @@ class TestPushToSeveral:
 
     def test_local_files_are_deleted_only_after_all_destinations_succeed(self, tmp_path, uploads):
         cfg = self._cfg(tmp_path)
-        run_sync(cfg, remote=["s3:a", "s3:b"], delete_local=True)
+        run_sync(cfg, remote=["s3:a", "s3:b"], delete_local=True, latest=0)
         assert list((tmp_path / "backups" / "postgres" / "app").glob("*.dump")) == []
 
     def test_a_failing_destination_keeps_local_files_but_the_others_still_run(self, tmp_path, uploads):

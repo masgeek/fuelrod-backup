@@ -53,6 +53,18 @@ TRANSFER_ARGS = [
 ]
 
 
+def _speed_args(cfg: Config, provider: str, bwlimit: str | None) -> list[str]:
+    """Upload speed flags from PUSH_BWLIMIT / PUSH_TPSLIMIT / PUSH_STREAMS; later flags win over TRANSFER_ARGS."""
+    limit = (bwlimit if bwlimit is not None else cfg.push_bwlimit).strip()
+    args = ["--bwlimit", "off" if limit.lower() in ("0", "off", "none", "unlimited") else limit]
+    args += ["--tpslimit", str(cfg.push_tpslimit)]  # 0 = unlimited in rclone
+    streams = max(1, cfg.push_streams)
+    args += ["--multi-thread-streams", str(streams), "--buffer-size", "32M"]
+    if provider in ("s3", "s3compliant"):
+        args += ["--s3-upload-concurrency", str(streams), "--s3-chunk-size", "16M"]
+    return args
+
+
 @dataclass(frozen=True)
 class Remote:
     """A parsed rclone remote: ``provider:path``."""
@@ -325,6 +337,8 @@ def _collect_files(base_dir: Path, patterns: list[str]) -> list[Path]:
         for f in base_dir.rglob(pattern):
             if f.name == "manifest.json" and f.parent == base_dir:
                 continue  # the index is regenerated at the destination, not copied as a backup
+            if f.name == ".pushed.json" and f.parent == base_dir:
+                continue  # the local push ledger never leaves this machine
             if f.is_file() and f not in seen:
                 seen.add(f)
                 result.append(f)
@@ -342,13 +356,19 @@ def _mtime(f) -> float:
     return f.mtime if hasattr(f, "mtime") else f.stat().st_mtime
 
 
-def select_latest(files: list, latest: int) -> list:
+def select_latest(files: list, latest: int, chain: dict | None = None) -> list:
     """
     Keep only the newest *latest* backups of each database folder.
 
-    Each backup's manifest travels with it, and when an incremental dump is selected its full
-    base is kept too (an increment is useless without it). Other files (state sidecars, notes)
-    are not kept. Works on local ``Path`` objects and on remote listings (``.mtime`` attribute).
+    Each backup's manifest travels with it. When the newest backup is an incremental dump, the whole
+    chain it needs comes along: its full base and every increment between that base and it (an
+    increment is useless without them), so a database backed up incrementally is the exception to
+    "newest N". Other files (state sidecars, notes) are not kept. Works on local ``Path`` objects and on
+    remote listings (``.mtime`` attribute).
+
+    *chain* is the destination manifest's record of this folder's live chain (``{"files": [base, increments…]}``).
+    When a chosen backup belongs to it, exactly those files are used instead of inferring the chain from
+    modification times, which some remotes do not preserve.
     """
     if latest <= 0:
         return list(files)
@@ -369,7 +389,15 @@ def select_latest(files: list, latest: int) -> list:
             oldest = min(_mtime(p) for p in increments)
             fulls = [f for f in artifacts if "_inc." not in f.name and _mtime(f) <= oldest]
             base = (fulls or [f for f in artifacts if "_inc." not in f.name])[-1:]
-            chosen = sorted({*chosen, *base}, key=order)
+            newest = max(_mtime(p) for p in increments)
+            floor = _mtime(base[0]) if base else oldest
+            between = [f for f in artifacts if "_inc." in f.name and floor < _mtime(f) <= newest]
+            chosen = sorted({*chosen, *base, *between}, key=order)
+        names = set(chain.get("files", [])) if chain else set()
+        if names and any(f.name in names for f in chosen):
+            chosen = sorted(
+                {*(f for f in chosen if "_inc." not in f.name), *(f for f in artifacts if f.name in names)}, key=order,
+            )
         kept.extend(chosen)
         for manifest in (f for f in group if f.name.startswith("manifest_") and f.name.endswith(".txt")):
             stamp = manifest.name[len("manifest_"):-len(".txt")]
@@ -396,14 +424,55 @@ def _refresh_local_manifest(base_dir: Path) -> None:
         warn(f"could not update manifest.json: {exc}")
 
 
-def _refresh_destination_manifest(remote_path: str, extra: list[str]) -> None:
+def _refresh_destination_manifest(remote_path: str, extra: list[str], chains: dict | None = None) -> None:
     """List the destination once and publish manifest.json there so `pull` never has to traverse it."""
     from .manifest import refresh_remote
 
     try:
-        refresh_remote(remote_path, extra)
+        refresh_remote(remote_path, extra, chains)
     except StorageError as exc:
         warn(f"could not update the manifest on {remote_path}: {exc}")
+
+
+def _rel(base_dir: Path, f: Path) -> str:
+    return f.relative_to(base_dir).as_posix()
+
+
+def _confirmed_pushed(base_dir: Path, f: Path, destinations: list[str]) -> bool:
+    """The push ledger says *f* (at its current size) reached every one of *destinations*."""
+    from . import pushed
+
+    try:
+        size = f.stat().st_size
+    except OSError:
+        return False
+    rel = _rel(Path(base_dir), f)
+    return all(pushed.is_pushed(Path(base_dir), rel, size, d) for d in destinations)
+
+
+def _record_push(base_dir: Path, remote_path: str, files: list[Path], extra: list[str]) -> None:
+    """After a successful upload: note the files in the ledger and put each database's chain state next to them."""
+    from . import pushed
+    from .chains import upload_states
+
+    pairs = []
+    for f in files:
+        try:
+            pairs.append((_rel(base_dir, f), f.stat().st_size))
+        except OSError:
+            continue
+    if not pairs:
+        return
+    try:
+        pushed.record(base_dir, remote_path, pairs)
+    except OSError as exc:
+        warn(f"could not update the push ledger: {exc}")
+        return
+    keys = {"/".join(rel.split("/")[:2]) for rel, _size in pairs if rel.count("/") >= 2}
+    try:
+        upload_states(base_dir, remote_path, extra, keys)
+    except (OSError, StorageError) as exc:
+        warn(f"could not upload the incremental state files: {exc}")
 
 
 def _upload(base_dir: Path, remote_path: str, transfer_args: list[str], count: int) -> None:
@@ -472,6 +541,7 @@ def _sync_one(
         show_remotes: bool = False,
         transfers: int | None = None,
         checkers: int | None = None,
+        bwlimit: str | None = None,
         since: int | None = None,
         until: int | None = None,
         schemas: list[str] = [],
@@ -480,6 +550,7 @@ def _sync_one(
         quota: str | None = None,
         collect: list | None = None,
         out: dict | None = None,
+        force: bool = False,
 ) -> int:
     """Sync backups to one destination (rclone remote or local folder), then prune old files there."""
 
@@ -508,7 +579,7 @@ def _sync_one(
         remote = cfg.push_remote  # PUSH_REMOTE: a configured rclone remote
     spec = remote or default_remote(cfg)
     if not spec:
-        _die("No remote configured. Pass --remote, or set PUSH_REMOTE / REMOTE / S3_* (see `push-init`).")
+        _die("No remote configured. Pass --remote, or set PUSH_REMOTE / REMOTE / S3_* (see `init push`).")
     try:
         target = parse_remote(spec)
     except ValueError as exc:
@@ -528,7 +599,7 @@ def _sync_one(
     days = age_days if age_days is not None else 0
     prune_by_age = age_days is not None
     prune_text = f"files older than {days} days on remote" if prune_by_age else "off (set --days N or a quota)"
-    patterns = include_patterns or ["*"]
+    patterns = include_patterns or cfg.push_include or ["*"]
     remote_path = target.location
     keep_latest = cfg.push_latest if latest is None else max(0, latest)
 
@@ -638,19 +709,34 @@ def _sync_one(
             console.print(f"  [yellow]{message}[/]")
         return EXIT_OK
 
+    # Files the ledger already shows at this destination are not sent again (unless --force).
+    to_upload = list(files)
+    if cfg.push_skip_uploaded and not force:
+        to_upload = [f for f in files if not _confirmed_pushed(base_dir, f, [remote_path])]
+    already = len(files) - len(to_upload)
+    use_list = bool(keep_latest) or already > 0  # an explicit file list replaces the include patterns
+
     if not json_enabled():
         table = Table(show_header=True, header_style="bold")
         table.add_column("File", min_width=48)
         table.add_column("Size", justify="right")
+        table.add_column("Upload")
+        new = {id(f) for f in to_upload}
         for f in files:
-            table.add_row(str(f.relative_to(base_dir)), _human_size(f))
+            table.add_row(
+                str(f.relative_to(base_dir)), _human_size(f),
+                "[green]new[/]" if id(f) in new else "[dim]already uploaded[/]",
+            )
         console.print(table)
-        console.print(f"  Total: [bold]{len(files)}[/] file(s)")
+        console.print(f"  Total: [bold]{len(files)}[/] file(s), [bold]{len(to_upload)}[/] to upload"
+                      + (f", {already} already at this destination" if already else ""))
 
     transfer_args = list(TRANSFER_ARGS) + provider_args(target.provider, cfg)
+    transfers = cfg.push_transfers if transfers is None else transfers
+    transfer_args += _speed_args(cfg, target.provider, bwlimit)
     if target.provider == "local":  # the bandwidth/rate limits are for network uploads
         for flag in ("--bwlimit", "--tpslimit"):
-            if flag in transfer_args:
+            while flag in transfer_args:
                 i = transfer_args.index(flag)
                 del transfer_args[i:i + 2]
     if transfers is not None:
@@ -662,7 +748,10 @@ def _sync_one(
             if arg == "--checkers":
                 transfer_args[i+1] = str(checkers)
 
-    if not keep_latest:  # with --latest the exact file list is passed via --files-from instead
+    if cfg.push_skip_existing and not force:
+        transfer_args.append("--ignore-existing")  # dump names are unique: a name that exists is the same backup
+
+    if not use_list:  # with --latest or skipped files the exact file list is passed via --files-from instead
         for pat in patterns:
             transfer_args += ["--include", pat]
 
@@ -674,25 +763,30 @@ def _sync_one(
 
     removed = 0
     if dry_run:
-        console.print(f"  [dim][DRY RUN] Would copy {base_dir}/ → {remote_path}[/]")
-        for f in files:
+        console.print(f"  [dim][DRY RUN] Would copy {len(to_upload)} file(s) {base_dir}/ → {remote_path}[/]")
+        for f in to_upload:
             console.print(f"  [dim]  {f.relative_to(base_dir)}[/]")
+        if already:
+            console.print(f"  [dim]  ({already} file(s) already uploaded are skipped; --force sends them again)[/]")
+    elif not to_upload:
+        console.print(f"  [green]Nothing new to upload:[/] all {len(files)} file(s) are already at {remote_path}.")
     else:
         files_from: Path | None = None
-        if keep_latest:
+        if use_list:
             import tempfile
 
             with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as fh:
-                fh.write("\n".join(f.relative_to(base_dir).as_posix() for f in files) + "\n")
+                fh.write("\n".join(f.relative_to(base_dir).as_posix() for f in to_upload) + "\n")
                 files_from = Path(fh.name)
             transfer_args += ["--files-from", str(files_from)]
         try:
-            _upload(base_dir, remote_path, transfer_args, len(files))
+            _upload(base_dir, remote_path, transfer_args, len(to_upload))
         except StorageError as exc:
             _die(f"Upload failed — no local files were deleted: {exc}")
         finally:
             if files_from is not None:
                 files_from.unlink(missing_ok=True)
+        _record_push(base_dir, remote_path, to_upload, provider_args(target.provider, cfg))
 
     if delete_local:
         _section("Local cleanup")
@@ -700,6 +794,9 @@ def _sync_one(
             if dry_run:
                 console.print(f"  [dim][DRY RUN] Would remove: {f}[/]")
             elif f.exists():
+                if not _confirmed_pushed(base_dir, f, [remote_path]):
+                    console.print(f"  [yellow]Kept (not recorded as uploaded): {f}[/]")
+                    continue
                 f.unlink()
                 removed += 1
                 console.print(f"  [dim]Removed: {f}[/]")
@@ -753,7 +850,11 @@ def _sync_one(
             console.print(f"  [yellow]Warning: quota check failed: {exc}[/]")
 
     if cfg.manifest and not dry_run:
-        _refresh_destination_manifest(remote_path, provider_args(target.provider, cfg))
+        from .chains import chains_from_states
+
+        _refresh_destination_manifest(
+            remote_path, provider_args(target.provider, cfg), chains_from_states(base_dir),
+        )
 
     status = "warn" if prune_errors else "ok"
     if json_enabled():
@@ -765,7 +866,8 @@ def _sync_one(
             "files": len(files),
             "latest": keep_latest,
             "quota": quota_report.to_dict() if quota_report else None,
-            "uploaded": 0 if dry_run else len(files),
+            "uploaded": 0 if dry_run else len(to_upload),
+            "skipped_already_uploaded": already,
             "removed_locally": removed,
             "pruned_patterns": pruned,
             "prune_errors": prune_errors,
@@ -864,7 +966,7 @@ def run_sync(
                 console.print(f"\n  [yellow]Local files kept: {len(failed)} destination(s) failed.[/]")
         else:
             for f in files:
-                if f.exists():
+                if f.exists() and _confirmed_pushed(selection["base_dir"], f, dests):
                     f.unlink()
                     removed += 1
             if removed and selection.get("base_dir"):

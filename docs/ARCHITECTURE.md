@@ -17,12 +17,14 @@
 | `runner.py` | PostgreSQL native + subprocess operations (psycopg3) |
 | `drop.py` | Interactive database/schema drop |
 | `create.py` | Interactive database/schema creation |
-| `rclone_config.py` | Reads/writes `rclone.conf` remotes for the guided S3 setup in `sync-init` |
+| `rclone_config.py` | Reads/writes `rclone.conf` remotes for the guided S3 setup in `init sync` |
 | `n8n_backup.py` | Hot Docker volume snapshots for n8n |
 | `n8n_restore.py` | Volume archive restore for n8n |
 | `storage.py` | Push (`sync`): upload to one or several rclone remotes / local folders, `--latest`, prune, the rclone runner (`run_rclone_process`, verbose logging) |
 | `pull.py` | Parallel download from an rclone remote, history, exclude, delete-after-pull |
 | `pullhistory.py` | What was already pulled (path + size) and the last manifest fingerprint, kept in the user config folder |
+| `chains.py` | Incremental chain state beside the backups: pushes each database's `.incremental_state.json` to the destination, restores it when the local copy is gone, and builds the `chains` section of `manifest.json` |
+| `pushed.py` | `BASE_DIR/.pushed.json`, the local ledger of which files reached which destination; local cleanup after a push deletes only files it lists |
 | `manifest.py` | `BASE_DIR/manifest.json`, a global index of every backup, read by `pull` instead of listing folders |
 | `quota.py` | Remote size monitoring and pruning of the oldest backups |
 | `cronitor.py` | Cronitor telemetry pings (`exec`, `schedule --cronitor`) |
@@ -32,10 +34,20 @@
 | `lock.py` | Per-engine run lock shared by backup and restore |
 | `retention.py` | GFS retention profiles (`RETENTION=daily=7,weekly=4,…`) |
 | `hooks.py` | `PRE_BACKUP_HOOK` / `POST_BACKUP_HOOK` |
+| `purge.py` | Local backup deletion plan for `purge` (age / keep-last / all, chain-aware) |
+| `remotes.py` | rclone remote listing (`remotes`): name, type and the settings that use each |
 | `catalog.py` | Backup listing (`list`) and the size-drop check |
 | `restoretest.py` | `verify --restore-test`: restore the newest backups into a throwaway database |
 | `fileutil.py` | gunzip helper, human-readable sizes, empty-folder removal |
 | `procenv.py` | Minimal subprocess environments |
+| `move_schema.py` | `move-schema`: copies a PostgreSQL schema to another database, verifies table row counts, then optionally drops the source |
+| `wal.py` | Prunes the PostgreSQL WAL archive folder (`WAL_ARCHIVE_DIR`) by age after backups and via `wal-prune` |
+| `backup_plan.py` | `backup --dry-run`: per database, whether the next backup is a full dump, an increment or skipped, and which earlier full backups the replace window would delete |
+| `incremental_scan.py` | Finds big schemas (`INCREMENTAL_MIN_SIZE`), verifies they can be backed up incrementally and plans the config changes `incremental scan --apply` writes |
+| `incremental_check.py` | Readiness of databases for incremental backups: engine prerequisites (adapter hooks) plus the state of each backup chain |
+| `pull_select.py` | Interactive choice for `pull --pick`: which databases and which of their backups to download |
+| `pgdump_dir.py` | Packs a parallel (`pg_dump -F d -j N`) dump folder into one tar file and unpacks it again for `pg_restore` / TOC reads |
+| `restore_source.py` | Restore from a remote (rclone / S3) backup root: lists it, downloads the newest backups per database into a temporary folder, cleans up on exit |
 | `migrate/` | MariaDB → PostgreSQL migration subsystem (`report.to_dict()` feeds both `--report` and `--json`) |
 | `prompt.py` | questionary wrapper with safe Ctrl+C handling |
 
@@ -234,7 +246,7 @@ unverifiable artifact never blocks a pipeline.
 1. Resolve the destinations: `--remote` (repeatable) or `PUSH_REMOTE` (`|` separated) or `REMOTE` / `S3_*`. A
    destination is an rclone remote or a local folder; Windows `D:/…` paths are folders, not remotes.
 2. Select the files under `BASE_DIR` (`--include`, `--schema`, `--since/--until`) and keep only the newest
-   `--latest N` (`PUSH_LATEST`, default 3) per database, with their manifests and the full base of a selected
+   `--latest N` (`PUSH_LATEST`, default 1) per database, with their manifests and the full base of a selected
    incremental (`storage.select_latest`). The selection is passed to rclone with `--files-from`.
 3. Upload to each destination (`_sync_one`). Local destinations are not throttled and must be outside the backup folder.
 4. Only after **every** destination succeeded are the uploaded local files deleted (`PUSH_DELETE_LOCAL`), then

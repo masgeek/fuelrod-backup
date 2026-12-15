@@ -212,6 +212,7 @@ class TestPushPublishesTheManifest:
     def _setup(self, tmp_path, monkeypatch):
         base = _tree(tmp_path)
         cfg = Config()
+        cfg.pull_latest = 0  # these tests cover every file; the default is the newest backup only
         cfg.base_dir = str(base)
         uploads = []
         monkeypatch.setattr(storage, "rclone_available", lambda: True)
@@ -261,6 +262,7 @@ class TestBackupWritesTheManifest:
 
         base = _tree(tmp_path)
         cfg = Config()
+        cfg.pull_latest = 0  # these tests cover every file; the default is the newest backup only
         cfg.base_dir = str(base)
         _write_manifest(cfg)
         assert (base / MANIFEST_NAME).exists()
@@ -273,6 +275,8 @@ class TestBackupWritesTheManifest:
         from fuelrod_backup.config import _load_ops
 
         cfg = Config()
+
+        cfg.pull_latest = 0  # these tests cover every file; the default is the newest backup only
         _load_ops(cfg, lambda key, default="": {"MANIFEST": "false"}.get(key, default))
         assert cfg.manifest is False
         _load_ops(cfg, lambda key, default="": default)
@@ -285,6 +289,8 @@ class TestBackupWritesTheManifest:
         from fuelrod_backup.backup import _cleanup_old, _write_manifest
 
         cfg = Config()
+
+        cfg.pull_latest = 0  # these tests cover every file; the default is the newest backup only
         cfg.base_dir = str(base)
         _cleanup_old(str(base), 1)
         _write_manifest(cfg)

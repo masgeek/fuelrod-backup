@@ -44,7 +44,7 @@ class TestEveryKeyHasAWizard:
     def test_every_non_core_setting_names_the_command_that_sets_it(self):
         for s in st.SETTINGS:
             if s.group == "remote":
-                assert s.wizard in ("push-init", "pull-init", "sync-init"), s.key
+                assert s.wizard in ("init push", "init pull", "init sync"), s.key
             elif s.advanced:
                 assert s.wizard == "init"
 
@@ -239,7 +239,7 @@ class TestInitCommand:
         assert by_key["DB_PASSWORD"]["value"] == "***"  # never printed
         assert by_key["PUSH_QUOTA"]["value"] is None
         assert by_key["PUSH_QUOTA"]["configure_with"] == "init --section quota"
-        assert by_key["PULL_REMOTE"]["configure_with"] == "pull-init"
+        assert by_key["PULL_REMOTE"]["configure_with"] == "init pull"
 
     def test_unknown_section_is_a_usage_error(self, tmp_path):
         with pytest.raises((SystemExit, typer.Exit)):
@@ -255,12 +255,63 @@ class TestDocsStayInSync:
 
     def test_every_command_is_in_the_readme_command_list(self):
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
-        names = {c.name or c.callback.__name__.replace("_", "-") for c in cli_mod.app.registered_commands}
+        names = {
+            c.name or c.callback.__name__.replace("_", "-")
+            for c in cli_mod.app.registered_commands if not c.hidden  # hidden = short aliases (bk, rs, ls)
+        }
         missing = sorted(n for n in names if f"fuelrod-backup {n}" not in readme)
         assert not missing, f"add {missing} to the CLI Commands list in README.md"
+        groups = {g.name for g in cli_mod.app.registered_groups if not g.hidden}
+        assert not sorted(n for n in groups if f"fuelrod-backup {n}" not in readme), "document every command group"
 
     def test_every_module_is_in_the_architecture_doc(self):
         doc = (ROOT / "docs" / "ARCHITECTURE.md").read_text(encoding="utf-8")
-        modules = sorted(p.stem for p in (ROOT / "fuelrod_backup").glob("*.py") if p.stem != "__init__")
+        skip = ("__init__", "__main__")
+        modules = sorted(p.stem for p in (ROOT / "fuelrod_backup").glob("*.py") if p.stem not in skip)
         missing = [m for m in modules if f"`{m}.py`" not in doc]
         assert not missing, f"add {missing} to the module table in docs/ARCHITECTURE.md"
+
+
+class TestFocusedInitCommands:
+    def test_every_setting_is_reachable_from_exactly_one_init_command(self):
+        owners: dict[str, list[str]] = {}
+        for name, (_title, keys) in st.INIT_COMMANDS.items():
+            for key in keys:
+                owners.setdefault(key, []).append(f"init {name}")
+        for name, keys in st.INIT_EXTRAS.items():
+            for key in keys:
+                owners.setdefault(key, []).append(f"init {name}")
+        dedicated = {  # asked by their own interactive flow rather than the generic per-feature loop
+            "INCREMENTAL": "init incremental", "INCREMENTAL_KEEP": "init incremental",
+            "INCREMENTAL_MIN_SIZE": "init incremental",
+            "INCREMENTAL_DATABASES": "init incremental", "BACKUP_DATABASES": "init databases",
+            "INCREMENTAL_SCHEMAS": "init incremental", "MYSQL_BINLOG_CMD": "init incremental",
+            "INCREMENTAL_DB_SCHEMAS": "init incremental", "BACKUP_EXCLUDE_DATABASES": "init databases",
+            "RESTORE_DIRS": "init restore",
+        }
+        for key, command in dedicated.items():
+            owners.setdefault(key, []).append(command)
+        for s in st.SETTINGS:
+            if s.wizard != "init" and s.key not in dedicated:  # per-engine lists and remote keys
+                owners.setdefault(s.key, []).append(s.wizard)
+        missing = [s.key for s in st.SETTINGS if s.key not in owners]
+        dupes = {k: v for k, v in owners.items() if len(v) > 1}
+        assert not missing, f"settings no init command asks about: {missing}"
+        assert not dupes, f"settings asked by several init commands: {dupes}"
+
+    def test_every_command_is_registered_and_listed_in_the_readme(self):
+        from pathlib import Path
+
+        readme = (Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
+        registered = {c.name for c in cli_mod.init_app.registered_commands}
+        for name in st.INIT_COMMANDS:
+            assert name in registered, name
+            assert f"fuelrod-backup init {name}" in readme, name
+
+    def test_focused_command_asks_only_its_own_keys(self, tmp_path):
+        cfg = tmp_path / ".backup"
+        q = FakeQ({"KEEP_LAST": "2", "BASE_DIR": str(tmp_path)})
+        keys = set(st.INIT_COMMANDS["storage"][1])
+        cli_mod._run_advanced(q, cfg, ["core", "storage"], only_keys=keys, title="Backup folder")
+        assert set(filter(None, q.asked)) <= keys
+        assert _parse_env_file(cfg)["KEEP_LAST"] == "2"

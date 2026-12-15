@@ -6,21 +6,27 @@ import sys
 from pathlib import Path
 
 from . import prompt as questionary
-from .config import Config, DbType, load_all_configs, load_config
+from .config import Config, DbType, disabled_engines, load_all_configs, load_config, looks_remote
 
 
 def available_engines(base_dir: str | Path) -> list[str]:
-    """Engine folders (postgres / mariadb / mssql) that exist directly under *base_dir*."""
+    """Engine folders (postgres / mariadb / mssql) directly under *base_dir* (a folder or an rclone remote)."""
+    if looks_remote(str(base_dir)):
+        from .restore_source import remote_engines
+
+        return remote_engines(str(base_dir))
     base = Path(base_dir)
     return [e.value for e in DbType if (base / e.value).is_dir() and not (base / e.value).is_symlink()]
 
 
 def candidate_engines(cfg: Config, config_file: Path | None) -> list[str]:
     """Engines the user could mean: backup folders, prefixed credentials, and the configured one."""
-    found = set(available_engines(cfg.base_dir)) if cfg.base_dir else set()
+    root = cfg.restore_root()
+    found = set(available_engines(root)) if root else set()
     found.update(c.db_type.value for c in load_all_configs(config_file))
     found.add(cfg.db_type.value)
-    return [e.value for e in DbType if e.value in found]
+    off = set(disabled_engines())
+    return [e.value for e in DbType if e.value in found and (e.value not in off or e == cfg.db_type)]
 
 
 def load_config_choosing_engine(

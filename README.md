@@ -71,32 +71,49 @@ fuelrod-backup restore
 ## CLI Commands
 
 ```text
-fuelrod-backup init       [OPTIONS]
-fuelrod-backup init incremental [OPTIONS]
-fuelrod-backup init databases [OPTIONS]
+fuelrod-backup init [OPTIONS]
+fuelrod-backup init connection    [OPTIONS]
+fuelrod-backup init storage       [OPTIONS]
+fuelrod-backup init backup        [OPTIONS]
+fuelrod-backup init incremental   [OPTIONS]
+fuelrod-backup init databases     [OPTIONS]
+fuelrod-backup init restore       [OPTIONS]
+fuelrod-backup init encryption    [OPTIONS]
+fuelrod-backup init notifications [OPTIONS]
+fuelrod-backup init quota         [OPTIONS]
+fuelrod-backup init monitoring    [OPTIONS]
+fuelrod-backup init n8n           [OPTIONS]
+fuelrod-backup init rclone        [OPTIONS]
 fuelrod-backup list       [OPTIONS]
 fuelrod-backup test       [OPTIONS]
-fuelrod-backup backup     [OPTIONS]
+fuelrod-backup backup     [OPTIONS]   # alias: bk; also what bare `fuelrod-backup` / `fr-bkp` runs
 fuelrod-backup restore    [OPTIONS]
 fuelrod-backup drop       [OPTIONS]
 fuelrod-backup create     [OPTIONS]
 fuelrod-backup verify    [OPTIONS]
 fuelrod-backup doctor     [OPTIONS]
+fuelrod-backup incremental check [OPTIONS]   # alias: inc check
+fuelrod-backup incremental scan  [OPTIONS]   # alias: inc scan
+fuelrod-backup move-schema SCHEMA [OPTIONS]   # move a PostgreSQL schema to another database
+fuelrod-backup wal-prune        [OPTIONS]   # prune the PostgreSQL WAL archive (WAL_ARCHIVE_DIR)
 fuelrod-backup migrate    [OPTIONS]
 fuelrod-backup n8n-backup  [OPTIONS]
 fuelrod-backup n8n-restore [OPTIONS]
 fuelrod-backup sync        [OPTIONS]
-fuelrod-backup sync-init   [OPTIONS]
+fuelrod-backup init sync [OPTIONS]
+fuelrod-backup remotes     [OPTIONS]
+fuelrod-backup purge       [OPTIONS]
 fuelrod-backup pull        [OPTIONS]
-fuelrod-backup pull-init   [OPTIONS]
+fuelrod-backup init pull [OPTIONS]
 fuelrod-backup push        [OPTIONS]   (alias of sync)
-fuelrod-backup push-init   [OPTIONS]
+fuelrod-backup init push [OPTIONS]
 fuelrod-backup quota       [OPTIONS]
 fuelrod-backup schedule    [OPTIONS]
 fuelrod-backup exec        KEY -- COMMAND
 ```
 
-The short alias `fr-bkp` is equivalent to `fuelrod-backup` for all commands.
+The short aliases `fr-bkp` and `fbkp` are equivalent to `fuelrod-backup` for all commands, and `python -m fuelrod_backup`
+works without installing the scripts. Hidden command aliases: `bk` = `backup`, `rs` = `restore`, `ls` = `list`.
 
 ### `init`
 
@@ -105,7 +122,7 @@ Wizard to generate a `.backup` config file.
 Re-running it on an existing file is safe: the wizard only updates the keys it asks about (in place) and keeps every
 other line — `RETENTION`, `NOTIFY_*`, `ENCRYPT_*`, `PULL_*` / `PUSH_*`, hooks, your comments. The previous file is saved
 as `.backup.bak`. The one exception is deselecting an engine in multi-engine mode, which removes that engine's
-connection keys. `sync-init`, `pull-init` and `push-init` merge the same way.
+connection keys. `init sync`, `init pull` and `init push` merge the same way.
 
 - `--output, -o PATH` — output path (default: `.backup`)
 - `--list, -l` — list **every** setting with its current value, default, description and the command that sets it
@@ -116,9 +133,31 @@ connection keys. `sync-init`, `pull-init` and `push-init` merge the same way.
 - `--advanced` — skip the connection wizard and pick the groups to review from a list
 
 The main wizard ends by offering the pull/push remotes and the advanced settings, so every key of `.backup.example` can be
-set from `init` (`pull-init`, `push-init` and `sync-init` cover the remotes). Settings that only matter when another one is
+set from `init` (`init pull`, `init push` and `init sync` cover the remotes). Settings that only matter when another one is
 on (for example `ENCRYPT_*` when `ENCRYPT=false`) are skipped; answers are validated; values equal to the default are not
 written; clearing an answer removes the key; everything else in the file is left alone.
+
+#### Focused `init` commands
+
+Each one asks only about one feature and merges the answers into the config file (`--output PATH`; `--db-type` where a
+setting needs the server). Together they cover every setting.
+
+| Command | Configures |
+|---|---|
+| `init connection` | engine, host, port, credentials, Docker/service, timeout, `MSSQL_BACKUP_DIR`, dump/restore client paths |
+| `init storage` | `BASE_DIR`, compression, manifest, `KEEP_DAYS`, `KEEP_LAST`, `RETENTION` |
+| `init backup` | `PRE_BACKUP_HOOK`, `POST_BACKUP_HOOK`, `SIZE_WARN_RATIO` |
+| `init incremental` | incremental on/off, chain length, MariaDB binary-log reader (`MYSQL_BINLOG_CMD`), which databases per engine, PostgreSQL schemas |
+| `init databases` | which databases to back up, per engine |
+| `init restore` | extra backup roots `restore` can read from (`RESTORE_DIRS`) — asks the kind (suggested push/pull place, rclone remote / S3 picked from `rclone listremotes`, or a folder), or `--add` / `--remove` / `--clear` |
+| `init encryption` | `ENCRYPT*` |
+| `init notifications` | `NOTIFY_*` |
+| `init push` / `init pull` | destination or source remote, then optionally the `PUSH_*` / `PULL_*` tuning |
+| `init sync` | S3 / generic rclone remote |
+| `init quota` | `PUSH_QUOTA*` |
+| `init monitoring` | Cronitor |
+| `init n8n` | n8n services |
+| `init rclone` | `RCLONE_CMD` |
 
 ### `test`
 
@@ -170,7 +209,12 @@ Interactive restore wizard with engine-specific options. PostgreSQL includes TOC
 
 The wizard navigates the backup directory in these steps:
 
-1. **Engine** — asked when several are available (`--db-type` skips it)
+0. **Backup folder** — asked first when `RESTORE_DIRS` lists extra roots (BASE_DIR is always one of them). A root is a
+   local folder or an rclone remote such as `s3-backup:db-backup` (laid out as `<engine>/<database>/<files>`); missing
+   folders can't be picked, and each root shows which engine folders it holds. A remote root is downloaded first: the
+   newest backups of each database (`--fetch-latest`, default 3; manifests and incremental bases included) go to a
+   temporary folder that is deleted when the command ends (`--keep-download` keeps it). `--from-dir` skips the prompt; define the roots with `init restore`
+1. **Engine** — asked when several are available (`--db-type` skips it); based on the folder chosen above
 2. **Project directory** — only when backups sit under a project folder; if `BASE_DIR/<engine>` exists (what
    `backup` writes) it is used directly
 3. **Database** — pick the database folder within the engine directory
@@ -181,7 +225,11 @@ over active connections unless you confirm (interactive) or pass `--force`. A pe
 overlapping a backup.
 
 - `--no-interactive, -n` — skip the wizard; requires `--db` (and `--project` only if backups sit under a project folder)
-- `--project, -p TEXT` — project/group folder under `BASE_DIR` (only for a project-folder layout)
+- `--from-dir PATH|REMOTE` — backup root to restore from, a folder or an rclone remote like `s3:bucket/db-backup`
+  (default: `BASE_DIR`; with `--no-interactive` extra `RESTORE_DIRS` are only used when you pass them here)
+- `--fetch-latest N` — from a remote root, download only the newest N backups per database (default 3, `0` = all)
+- `--keep-download` — keep backups downloaded from a remote root instead of deleting them
+- `--project, -p TEXT` — project/group folder under the chosen root (only for a project-folder layout)
 - `--db, -d TEXT` — repeatable; database(s) to restore
 - `--file, -f TEXT` — backup file name inside the database folder (default: latest by mtime)
 - `--target-db TEXT` — restore into a different database name
@@ -209,10 +257,51 @@ fuelrod-backup restore -n -p fuelrod -d app --target-db app_restored --dry-run
 fuelrod-backup restore -n -p fuelrod -d app --target-db app_restored --yes
 ```
 
+### Making PostgreSQL backups faster
+
+`backup` runs `pg_dump -F c`, which is single-threaded and already compresses. Three settings change that
+(`init connection` asks for them); the measured numbers are from a 50 MB, 8-table test database:
+
+| Setting | Effect |
+|---|---|
+| `PG_DUMP_JOBS=4` | tables are dumped in parallel (`pg_dump -F d -j 4`) into a temporary folder next to the backup, then packed into a single `.dump` file, so retention, push, encryption and `restore` work unchanged. Host mode only (Docker falls back to one process); needs temporary space about the size of the dump. 3.0 s → 1.4 s |
+| `PG_DUMP_LEVEL=1` | `pg_dump -Z 1`: much less CPU for a file only slightly larger. 3.0 s → 1.2 s; both together 0.7 s |
+| `COMPRESS_FILE=true` | no longer gzips a PostgreSQL dump (it is compressed already, so gzip cost a lot of time for a few percent). It still applies with `PG_DUMP_LEVEL=0`, and to MariaDB dumps (now at gzip level 6, not 9) |
+
+`init connection` asks for `PG_DUMP_JOBS` and `PG_DUMP_LEVEL` only for PostgreSQL (jobs only in host mode) and suggests values for the machine: half its CPU cores for jobs (at most 8), level 1 for compression.
+
+Also worth doing: run the backup on the database host or the same LAN (a dump over a slow link is bandwidth-bound),
+use host mode rather than `docker exec`, and use `INCREMENTAL=true` so only the chain's first backup is a full dump.
+Restore reads parallel dumps transparently, and the restore wizard's job count (`pg_restore -j`) applies to them too.
+
+### `incremental check`
+
+Is a database ready for incremental backups? Per engine it checks the server prerequisites — PostgreSQL `track_counts`,
+MariaDB binary logging (`log_bin`) and `mysqlbinlog`, SQL Server (the `master` database cannot take differentials) — and
+per database the state of its backup chain: a base backup exists and is intact, the chain is not full
+(`INCREMENTAL_KEEP`), the base is still valid on the server (no newer SQL Server full backup, binary logs not purged),
+and what the next `backup` will do.
+
+| Status | Meaning |
+|---|---|
+| `ready` | next run writes an increment, or skips when nothing changed |
+| `needs-full` | fine, but the next run takes a full dump to start a new chain (reason shown) |
+| `blocked` | incremental cannot work, so every run is a full dump (fix the prerequisite) |
+| `excluded` / `disabled` | not in `INCREMENTAL_DATABASES`, or `INCREMENTAL=false` |
+
+Runs for every configured engine unless `--db-type` is given; `--db NAME` (repeatable) limits the databases, default
+`BACKUP_DATABASES` else all. Exit `3` when a database chosen for incremental backups is `blocked`; `--strict` also fails on
+`needs-full`. `--json` for machines.
+
 ### `doctor`
 
 Run pre-flight checks and report everything that is not ready yet, for every configured engine (`--db-type`
 limits it to one).
+
+_Sync destinations:_ `doctor` also connects to each off-site destination (`PUSH_REMOTE` / `REMOTE` / `S3_*` for
+`sync`/`push`, and `PULL_REMOTE` for `pull`) with `rclone lsd`, so expired tokens, suspended accounts and wrong
+credentials show up before a backup run. A destination folder that does not exist yet is a warning for push and a
+failure for pull. `--skip-connection` skips these tests too.
 
 - `--skip-connection` — skip the live database connection test
 - `--db-type, -t` — check only this engine
@@ -222,6 +311,20 @@ Checks the Python runtime, config file discovery, credentials, `BASE_DIR` existe
 free disk space, retention settings, required external binaries (`pg_dump`, `pg_restore`,
 `mariadb-dump`, `mysql`), Docker and service state, the database connection, and the `rclone`
 remote plus n8n service list. Each failure prints a hint with the fix. Exits non-zero on failure.
+
+_Backup state and configuration_ (the server-dependent ones are skipped with `--skip-connection` or when the server is
+unreachable):
+
+| Check | Looks at |
+|---|---|
+| Incremental prerequisites and chains | PostgreSQL `track_counts`, and per database whether the next run is an increment, a skip or a new full (same logic as `incremental-check`); databases not selected for increments collapse into one row |
+| Empty backup files | zero-byte dumps or increments left by a failed run, which break `restore --incremental-chain` |
+| Backup freshness | databases whose newest backup is over 3 days old, and `BACKUP_DATABASES` entries with no backup at all |
+| Disk headroom | free space against the largest recent full backup: a warning below twice its size, a failure below its size |
+| Configured names | names in `BACKUP_DATABASES`, `INCREMENTAL_DATABASES` and `INCREMENTAL_SCHEMAS` that do not exist on the server, or that are never backed up |
+| `pg_dump` / `pg_restore` version | a client older than the server, which refuses to work (host mode only) |
+| Restore roots | every `RESTORE_DIRS` folder or remote exists and holds `<engine>` folders |
+| Google Drive OAuth | a Drive remote still on rclone's shared OAuth client, which is rate limited and easier to get flagged |
 
 ### `verify`
 
@@ -262,7 +365,8 @@ engine and recorded in `.incremental_state.json`:
 | MariaDB / MySQL | `<db>_<ts>_inc.sql` — binary-log events since the base (`mysqlbinlog`) | base, then each `_inc.sql` in order |
 
 To limit incremental backups to some databases, set `INCREMENTAL_DATABASES` to a JSON list
-(`INCREMENTAL_DATABASES=["app","crm"]`; blank means every database) or pass `--incremental-db app
+(`INCREMENTAL_DATABASES=["app","crm"]`; blank means every database; the lists are per engine, so use
+`PG_` / `MY_` / `MS_INCREMENTAL_DATABASES` for engines other than `DB_TYPE`) or pass `--incremental-db app
 --incremental-db crm` to `backup`. All other databases get a full dump each run, and a database taken
 off the list has its old chain released so it ages out normally. `fuelrod-backup init --section backup`
 lists the databases on the server and keeps the JSON list in your config file for you.
@@ -274,9 +378,9 @@ engine reports no changes. Restore with `--incremental-chain`:
 fuelrod-backup restore -n -p fuelrod -d app --file app_20260101_000000.dump     --incremental-chain --target-db app --yes
 ```
 
-- The base of a chain is never pruned by `KEEP_DAYS`; only `_inc` files rotate, keeping the newest
-  `INCREMENTAL_KEEP`. Differential and binlog chains cannot skip a middle artifact, so reaching the
-  limit starts a new full base instead.
+- The base of a chain is never pruned by `KEEP_DAYS`. A chain holds at most `INCREMENTAL_KEEP` increments: no
+  engine can drop a middle one (each holds only what changed since the run before it, or must be applied in
+  sequence), so reaching the limit starts a new full base, and the old chain is removed once the new base exists.
 - If a chain cannot be extended — MSSQL reports a newer full backup than the recorded base LSN, or
   MariaDB binary logs were purged — the run automatically falls back to a fresh full dump.
 - Pointing restore at an `_inc` artifact resolves the chain's base from the sidecar and applies the
@@ -294,7 +398,7 @@ fuelrod-backup restore -n -p fuelrod -d app --file app_20260101_000000.dump     
 - MariaDB incremental backups require binary logging (`log_bin`) and a user allowed to read it
   (`REPLICATION SLAVE` / `BINLOG MONITOR`). The base dump records its position with
   `--source-data=2` (falling back to `--master-data=2`, then to a plain full dump if neither is
-  allowed); the log reader is `MYSQL_BINLOG_CMD` (default `mysqlbinlog`). The captured events are
+  allowed); the log reader is `MYSQL_BINLOG_CMD` (default `mariadb-binlog`; `mysqlbinlog` is used when only that one is installed). The captured events are
   filtered to the database, so a chain must be restored under its original database name —
   renaming requires a full dump.
 
@@ -336,30 +440,210 @@ before anything is created.
 - `--db-type, -t` — engine; asked when several are available
 - `--config, -c PATH`
 
-### `sync-init`
+### Finding what to back up incrementally (`incremental scan`)
+
+`fuelrod-backup incremental scan` (short form `inc scan`; the old `incremental-scan` still works) finds what is big
+enough to deserve incremental backups. Candidates are those at or above `INCREMENTAL_MIN_SIZE` (default `400M`, or
+`--min-size 2G`):
+
+- **PostgreSQL:** every user schema is sized (tables, materialized views, indexes and TOAST), because increments can
+  be limited to chosen schemas.
+- **MariaDB and SQL Server:** increments cover the whole database, so each database is sized and judged as a whole
+  (MariaDB: data plus indexes; SQL Server: data files).
+
+Each candidate database is then verified. The engine's prerequisites must hold (PostgreSQL `track_counts`, MariaDB
+binary logging and `mariadb-binlog`, SQL Server differentials), nothing may block incremental backups, and for
+PostgreSQL the big schemas need tables with change counters. Without `--apply` it only reports.
+
+With `--apply` the verified candidates are written to the config file: `INCREMENTAL=true`, the database added to
+`INCREMENTAL_DATABASES` (the `PG_` / `MY_` / `MS_` form in a multi-engine file) and, for PostgreSQL, its big schemas
+to `INCREMENTAL_DB_SCHEMAS`.
+Existing entries are kept, a `.bak` of the file is left, and re-running changes nothing. On a terminal it asks,
+for each PostgreSQL database with more than one schema, which schemas increments should track (the big ones are
+ticked; tick none to leave the database out), then asks to confirm. With `--yes` (or no terminal) it takes the big
+schemas without asking, so it can run unattended. Exit 3 means there were candidates but none could be verified (nothing is written); 4 means the
+confirmation was declined. The first backup after applying is a full dump. `init incremental` asks for
+`INCREMENTAL_MIN_SIZE`.
+
+### Incremental chains and `PUSH_DELETE_LOCAL`
+
+An increment needs the chain's *state* (`.incremental_state.json`: table counters, binlog position or LSN, the list of
+increments), not the base file itself. So with `PUSH_DELETE_LOCAL=true` the chain keeps going after the local files
+are deleted, as long as the base reached a destination:
+
+- **State beside the backups:** every push also uploads each database's `.incremental_state.json` next to its dumps.
+  A backup with no usable local state (a replaced machine, a wiped folder) adopts the newest one from a push
+  destination, provided the base file is still there, and carries on with the chain instead of taking a full dump.
+- **Push ledger:** `BASE_DIR/.pushed.json` (local only) records which files reached which destination. Local cleanup
+  after a push deletes only files the ledger confirms (same size, every destination), and a chain whose base is
+  recorded there counts as live for retention, `purge` and `incremental check`.
+- **`chains` in `manifest.json`:** the manifest published to the destination lists each chain's base and files, so
+  `pull` fetches exactly the chain (base plus increments) of the newest backup instead of guessing from modification
+  times. Older readers ignore the extra field.
+
+Restoring still needs the base and increments on disk: `pull` them first.
+
+### Moving a schema to another database (`move-schema`)
+
+`fuelrod-backup move-schema workflow --from-db fuelrod --to-db n8n --create-db` moves one PostgreSQL schema to another
+database on the same server. On a terminal just run `fuelrod-backup move-schema`: it asks for the source database, the
+schema (listed with sizes), the target database (or a new one), whether to keep or drop the original afterwards, and
+shows the plan for confirmation; anything given on the command line is not asked again. The source is not touched until
+the copy is verified:
+
+1. **Checks:** the schema exists, the target has no schema of that name, and nothing the schema needs lives elsewhere:
+   a foreign key to a table in another schema, or an extension owned by the schema, stops the move (listed). Foreign
+   keys *from* other schemas only block the final drop.
+2. **Safety dump:** `BASE_DIR/postgres/<source>/schema-moves/<db>_<schema>_<stamp>.dump` (just that schema).
+3. **Restore** into the target (created with `--create-db`; owners and privileges are dropped unless `--keep-owner`).
+   A failed restore removes its partial copy and leaves the source alone.
+4. **Verify:** every table exists in both places with the same exact row count.
+   **Renaming:** `--rename-to public` (or answer the "Schema name in …?" question) restores the schema under its own name
+   and then renames it, e.g. `workflow` → `public`. A schema of the final name that already exists in the target is
+   replaced only when it is empty (a fresh database's `public`); otherwise the move is refused. Function bodies that spell
+   out `workflow.` as text are listed as a warning, since they do not follow the rename; the schema arrives without
+   privileges.
+   **Extensions** that live in the schema (for example `uuid-ossp`) are created again in the copy before the restore
+   (host-mode `pg_restore` only).
+5. **Drop (optional):** with `--drop-source`, or by typing the schema name when asked on a terminal. A rolled-back
+   `DROP SCHEMA ... CASCADE` first lists what would go with it; if any of that is outside the schema (a view or foreign
+   key elsewhere) the source is kept. Without the flag the source is kept, and the command prints how to finish later:
+   `move-schema ... --resume --drop-source` verifies the existing copy again and then drops.
+
+`--dry-run` runs the checks and prints the tables and row counts. Exit code 1 on a problem, 4 when declined. It
+takes the per-engine run lock, so a backup cannot run at the same time. Afterwards point the application at the new
+database (for n8n: `DB_POSTGRESDB_DATABASE` and `DB_POSTGRESDB_SCHEMA`); sequences, views, functions and indexes of
+the schema move with it, but roles and extensions the target does not have must be created there first.
+
+### Pruning the PostgreSQL WAL archive
+
+`fuelrod-backup wal-prune` (also run automatically after every PostgreSQL backup when `WAL_PRUNE=true`, the default)
+trims the folder your `archive_command` copies WAL segments into. Set it with `WAL_ARCHIVE_DIR` (`init storage` asks);
+until a folder is set nothing happens. Segments older than `WAL_KEEP_DAYS` (default 7, `0` = keep everything) are
+deleted, following the `pg_archivecleanup` rule: for each timeline everything *before* the oldest segment still wanted
+goes, and the newest segment is always kept. Compressed segments (`.gz`, `.lz4`, `.zst`, …) and the `.backup` labels
+of removed segments are handled; `.history`, `.partial`, other files and sub-folders are never touched, and it never
+touches the server's own `pg_wal`. The folder must be local and separate from `BASE_DIR`. `--dry-run` lists what would
+go, `--keep-days N` and `--dir PATH` override the settings, and a pruning problem is only a warning after a backup.
+Keep WAL for at least as long as your oldest physical base backup is needed: this tool's `pg_dump` backups do not
+use WAL, but point-in-time recovery from a `pg_basebackup` does.
+
+### Not uploading the same files again
+
+`push` / `sync` skip what the destination already has, in two layers:
+
+- **`PUSH_SKIP_UPLOADED`** (default on): files that the local ledger (`.pushed.json`) shows at this destination with
+  the same size are left out before rclone starts. Nothing new means rclone isn't started at all.
+- **`PUSH_SKIP_EXISTING`** (default on): rclone runs with `--ignore-existing`, so a name the destination already holds
+  is never sent again, even when the remote does not keep modification times (the usual cause of full re-uploads;
+  rclone's default check compares size *and* date). Dump names contain their timestamp, so a name is one backup.
+
+`push --dry-run` marks every file `new` or `already uploaded`; `push --force` sends everything again (use it after
+wiping a destination). A file whose size changed is uploaded again. To see why rclone itself would re-send a file, run
+`rclone copy <BASE_DIR> <remote> --dry-run -vv --include "<name>"`: it prints "Sizes differ" or "Modification times differ".
+
+### Switching an engine off (`DISABLED_ENGINES`)
+
+`DISABLED_ENGINES=["mssql"]` (a JSON list of `postgres`, `mariadb`, `mssql`; `init connection` offers a checkbox)
+turns an engine off while keeping its `PG_` / `MY_` / `MS_` settings in the file. Multi-engine commands
+(`--all-engines`, `doctor`, `incremental check`/`scan`, `backup --dry-run`) skip it and say so. It also stops the
+default `DB_TYPE` engine from being picked and removes it from the interactive engine prompt. `--db-type NAME`
+still reaches a disabled engine for a one-off run. If every configured engine is disabled the command stops with
+exit code 2. Remove the entry to switch the engine back on.
+
+### Previewing a backup (`--dry-run`)
+
+`fuelrod-backup backup --dry-run` covers every configured engine (`--db-type NAME` narrows it to one), lists every
+database on each server and says what the next run would do with it, without dumping, deleting or writing anything:
+
+| Plan | Meaning |
+|---|---|
+| `full` | a full dump, with the reason (incremental off, not on the incremental list, no chain yet, chain full) |
+| `increment` | an increment on the current base (PostgreSQL also says how many tables changed) |
+| `skip` | an incremental database with no changes since its last backup |
+| `excluded` | left out by `BACKUP_EXCLUDE_DATABASES` / `--exclude-db` |
+| `not selected` | not in `BACKUP_DATABASES`, or not named with `--db` |
+
+The *Replaces* column names the earlier full backups the replace window (`BACKUP_REPLACE`, `--replace`) would delete
+once the new one finishes; files of a live incremental chain are never listed. It honours `--db`, `--exclude-db`,
+`--incremental-db`, `--replace` / `--replace-within` and `--json`, and exits 1 only when no engine could be planned.
+
+### Replacing repeated backups
+
+Off by default. With `BACKUP_REPLACE=true`, a new **full** backup replaces the database's earlier full backups (and their
+manifests) made less than `BACKUP_REPLACE_WINDOW` before it: `15m` by default, or any of `90s`, `30m`, `2h`, `1d`.
+So running `backup` several times within 15 minutes leaves only the last one. The window is sliding (measured from the
+new backup, not a fixed clock slot), file names are unchanged, and the old file is deleted only after the new one is
+complete, so a failed run never costs you the previous backup. Increments and the files of a live incremental chain are
+never replaced.
+
+`backup --replace` turns it on for one run (using the configured window, else 15m), `--replace-within 30m` sets the
+window, `--no-replace` turns it off. `init storage` asks for both settings.
+
+### `purge`
+
+Delete local backups under `BASE_DIR`: `--older-than DAYS`, `--keep-last N` (newest N per database kept) or `--all`.
+`--older-than` and `--keep-last` combine, so a backup goes only if it is old enough **and** outside the newest N.
+Scope it with `--engine` and `--db` (repeatable). **Databases that are backed up incrementally are skipped entirely** —
+those with an incremental state file, or covered by `INCREMENTAL` / `INCREMENTAL_DATABASES` for their engine — and the
+run says which ones it left alone. `--include-incremental` purges them too; even then a live chain is kept unless `--all`.
+
+It shows what will go and asks for confirmation (default no, exit code 4); `--yes` skips the prompt, which is required
+with `--json` or without a terminal, and `--dry-run` only previews. Deleting is permanent and covers backups that were
+never synced, so check `list` first. Remote copies are not touched; limit those with `quota` or `sync --days`.
+Manifests are removed with their backups, and `manifest.json` is refreshed.
+
+- `--include-incremental` — also purge databases that use incremental backups
+- `--config, -c PATH`, `--json`
+
+### `remotes`
+
+List the rclone remotes available on this host with their backend type (`s3`, `drive`, `sftp`, …) and which settings
+use each one (`REMOTE`, `PUSH_REMOTE`, `PULL_REMOTE`, `S3_REMOTE`). Names come from `rclone listremotes`, falling back
+to the rclone config file when the binary is missing. A setting that points at a remote rclone does not know is
+flagged `missing`. Secrets are never shown. Supports `--json`.
+
+- `--config, -c PATH`
+
+### `init sync`
 
 Configure the off-site `sync`/`push` remote without running the full `init` wizard: a guided S3 setup (writes the
-rclone remote and the `S3_*` keys) or a generic rclone remote spec (`REMOTE`). `pull-init` and `push-init` choose
+rclone remote and the `S3_*` keys) or a generic rclone remote spec (`REMOTE`). `init pull` and `init push` choose
 the rclone remotes / folders used by `pull` and `push`. All three merge into the existing config file.
 
 - `--output, -o PATH` — config file to update
 
 ### `init databases`
 
-Choose which databases `backup` covers when `--db` is not given: tick them from the server's list and they are
-stored as a JSON list in `BACKUP_DATABASES` (`BACKUP_DATABASES=["app","crm"]`; blank means every database).
-`backup --db NAME` (repeatable) still overrides it for a single run, and the interactive picker pre-ticks the
-configured names. Names that no longer exist on the server are skipped with a warning.
+Choose, **per engine**, which databases `backup` covers when `--db` is not given. It asks which engines to configure
+(PostgreSQL, MariaDB, SQL Server — the ones with backups, credentials or `DB_TYPE`), lists each engine's databases from
+its own server and stores the choice as a JSON list in that engine's key: `PG_BACKUP_DATABASES`, `MY_BACKUP_DATABASES`
+or `MS_BACKUP_DATABASES`. The plain `BACKUP_DATABASES` is the shorthand for the `DB_TYPE` engine only and is ignored for
+other engines; a blank list means every database. `backup --db NAME` (repeatable) still overrides it for one run, the
+interactive picker pre-ticks the configured names, and names missing from the server are skipped with a warning.
+
+It then offers a second list, **databases to skip entirely** (`BACKUP_EXCLUDE_DATABASES`, or `PG_` / `MY_` / `MS_`
+forms): they are left out whenever `--db` is not given, even when `BACKUP_DATABASES` names them or means "all", and
+are hidden in the interactive picker. `backup --db NAME` overrides the configured exclusions for one run; `backup
+--exclude-db NAME` (repeatable) skips more databases for one run and also removes a name given with `--db`.
 
 - `--output, -o PATH` — config file to update
-- `--db-type, -t` — engine whose databases are listed
+- `--db-type, -t` — configure just this engine
 
 ### `init incremental`
 
 Configure incremental backups without the full `init` wizard: turn `INCREMENTAL` on or off, set
-`INCREMENTAL_KEEP`, and tick which databases use incremental backups. The databases are listed from the
-server (typed by hand when it is unreachable) and stored as a JSON list in `INCREMENTAL_DATABASES`.
-Existing keys are merged, never rewritten.
+`INCREMENTAL_KEEP`, then tick, **per engine**, which databases use incremental backups. Each engine's databases are
+listed from its own server (typed by hand when it is unreachable) and stored as a JSON list in `PG_` / `MY_` /
+`MS_INCREMENTAL_DATABASES` (plain `INCREMENTAL_DATABASES` is the shorthand for the `DB_TYPE` engine). Existing keys are
+merged, never rewritten.
+
+For PostgreSQL it then asks, **for each of those databases in turn**, which schemas to track (`INCREMENTAL_DB_SCHEMAS`, a
+JSON object such as `{"app":["public"],"crm":["sales"]}`; none ticked = all). A database without an entry uses the
+shared `INCREMENTAL_SCHEMAS` list, which `init incremental` replaces with the per-database entries. Only tables in the
+ticked schemas are watched for changes, so an increment never contains the others — those are captured by each full backup,
+which means a table in an unticked schema can be out of date after restoring base + increments. One run can override the
+list with `backup --incremental-schema NAME` (repeatable).
 
 - `--output, -o PATH` — config file to update
 - `--db-type, -t` — engine whose databases are listed
@@ -501,7 +785,7 @@ folder (`pull-history.json`). So if `push` (or you) removes the local copy, the 
   refuses to run on a directory that has none (use `--engine NAME` to override).
 - `PULL_REMOTE` (config) — the remote to pull from by default, so a plain `pull` works (cron-friendly). Order:
   `--remote`, then `PULL_REMOTE`, then `REMOTE` / `S3_*`. `PUSH_REMOTE` is the same for `sync` / `push`.
-- `pull-init` / `push-init` — pick one of your configured rclone remotes (`rclone listremotes`), enter the path
+- `init pull` / `init push` — pick one of your configured rclone remotes (`rclone listremotes`), enter the path
   inside it, and optionally test the connection. They write `PULL_REMOTE` / `PUSH_REMOTE` to your config file,
   and `init` offers to run them at the end.
 - `--rclone PATH` / `RCLONE_CMD` (config) — rclone executable to use when it is not on `PATH`, e.g. `D:/tools/rclone.exe`.
@@ -513,6 +797,9 @@ folder (`pull-history.json`). So if `push` (or you) removes the local copy, the 
   whole database). `PULL_EXCLUDE` in config holds a default list, separated by `|`. Excluded files are also never deleted
   on the server by `--delete-remote`
 - `--since INT` — only files modified in the last N days
+- `--latest N` — only the newest N backups of each database; **the default is 1** (`PULL_LATEST`, 0 = all). A database backed up incrementally is the exception: when its newest backup is an increment, the full base and every increment since it come along, since each is needed to restore. The decision is made from the server's `manifest.json` alone, so nothing is listed or downloaded for the rest
+- `--pick` — choose interactively: all databases or some, then the newest 1 / 3 / all backups or individual files, with the total size shown before anything downloads
+- `--transfers N` / `--streams N` — files downloaded at once per folder (`PULL_TRANSFERS`, 4) and connections used for each large file (`PULL_STREAMS`, 8); raise them on a fast link, lower them if the server throttles
 - `--parallel, -j INT` — folder jobs at the same time (default 4)
 - `--transfers INT` / `--checkers INT` — parallelism inside each job (default 4 / 8)
 - `--bwlimit TEXT` — bandwidth limit per job, e.g. `10M`
@@ -560,10 +847,10 @@ deleted only after a successful upload.
   which is `true`). If you also `pull` into the same folder, keep them: deleted files are downloaded again by the next `pull`
   After deleting local files, folders that became empty are removed too (the backup folder itself stays)
 - `--latest, -L INT` — upload only the newest N backups of each database, with their manifests (and the full base of
-  any selected incremental dump). Default `PUSH_LATEST=3`; `0` uploads every file. Only the uploaded files are
+  any selected incremental dump). Default `PUSH_LATEST=1` (the most recent backup of each database); `0` uploads every file. Only the uploaded files are
   deleted locally.
 - `PUSH_REMOTE` (config) — destination(s) to upload to by default, `|`-separated. `push` is an alias of `sync`, and
-  `push-init` sets it interactively: pick rclone remotes or a local folder (for example your OneDrive folder), and
+  `init push` sets it interactively: pick rclone remotes or a local folder (for example your OneDrive folder), and
   add as many as you like (`init` offers it too).
 - `--rclone PATH` — rclone executable to use
 - `--verbose, -v` — show every rclone command (credentials masked) and its log live: each file copied, skipped or
@@ -588,6 +875,12 @@ Works with every backend rclone supports: Google Drive, S3, S3-compatible
 (MinIO, Wasabi), Backblaze B2, SFTP, Azure Blob, WebDAV. Local files are
 deleted only after a successful upload.
 
+Speed: by default `push` sends only the newest backup per database (`PUSH_LATEST`, `--latest N`) and, to be gentle on
+providers, caps the upload at **2 MB/s** with 10 API calls per second. On a fast link that cap is almost always the
+reason a push is slow: set `PUSH_BWLIMIT=0` (or `--bwlimit 0`) for unlimited, or a figure such as `10M`. Also
+`PUSH_TRANSFERS` / `--transfers` (files at once, 4), `PUSH_STREAMS` (connections per large file, 4; S3 multipart) and
+`PUSH_TPSLIMIT` (keep it low for Google Drive). `init push` asks for all of these.
+
 ## Manifest
 
 A **global index of every backup** is kept at the root of the backup folder: `BASE_DIR/manifest.json`. It lists every
@@ -598,6 +891,8 @@ changed.
 - `backup` rewrites it after each run (also after the retention cleanup), `push` rewrites it after deleting local files
   and **publishes a fresh copy on every destination** after uploading and pruning, and `quota --prune` and
   `pull --delete-remote` refresh the one they changed.
+- After a pull, the local `manifest.json` is rebuilt from the whole local tree, so files that were already there stay
+  listed and the server's copy is never copied over it (`MANIFEST=false` turns this off, `--dry-run` writes nothing).
 - `pull` reads that one file with a single request. It builds its jobs and file lists from it **without listing any
   folder**, and if the fingerprint is the same as at the end of the last complete, unfiltered pull it stops right there:
   `NOTHING NEW — no folders were listed`.
@@ -721,7 +1016,7 @@ MariaDB/MySQL:
 |-----|---------|-------------|
 | `MYSQL_DUMP_CMD` | `mariadb-dump` | dump executable |
 | `MYSQL_CMD` | `mysql` | client executable |
-| `MYSQL_BINLOG_CMD` | `mysqlbinlog` | binary-log reader (MariaDB incremental backups) |
+| `MYSQL_BINLOG_CMD` | `mariadb-binlog` | binary-log reader (MariaDB incremental backups) |
 
 MSSQL:
 
@@ -767,7 +1062,7 @@ GNU General Public License v3.0 or later. See [LICENSE](LICENSE).
 
 Behaviour that changed for existing setups:
 
-- **`push` / `sync` uploads only the newest 3 backups per database** (`PUSH_LATEST=3`). For the old
+- **`push` / `sync` uploads only the newest backup per database** (`PUSH_LATEST=1`). For the old
   upload-everything behaviour use `--latest 0` or `PUSH_LATEST=0`.
 - **`push` / `sync` no longer prunes remote files older than 2 days.** That default deleted freshly uploaded backups
   that were older than that. Age pruning now needs `--days N`; bound the remote with a quota (`PUSH_QUOTA`) instead.

@@ -59,7 +59,28 @@ class TestSelectLatest:
             _make(db, "app_c_inc.dump", 1),
         ]
         kept = select_latest(files, 2)
-        assert _names(kept) == ["app_b_inc.dump", "app_c_inc.dump", "app_full_base.dump"]
+        # The whole chain comes along: every increment since the base is needed to restore, not just the newest two.
+        assert _names(kept) == ["app_a_inc.dump", "app_b_inc.dump", "app_c_inc.dump", "app_full_base.dump"]
+
+    def test_newest_full_backup_needs_no_chain(self, tmp_path):
+        db = tmp_path / "postgres" / "app"
+        files = [
+            _make(db, "app_full_old.dump", 10),
+            _make(db, "app_a_inc.dump", 8),
+            _make(db, "app_full_new.dump", 2),
+        ]
+        assert _names(select_latest(files, 1)) == ["app_full_new.dump"]
+
+    def test_chain_stops_at_its_own_base(self, tmp_path):
+        db = tmp_path / "postgres" / "app"
+        files = [
+            _make(db, "app_full_1.dump", 10),
+            _make(db, "app_x_inc.dump", 9),
+            _make(db, "app_full_2.dump", 6),
+            _make(db, "app_y_inc.dump", 4),
+            _make(db, "app_z_inc.dump", 2),
+        ]
+        assert _names(select_latest(files, 1)) == ["app_full_2.dump", "app_y_inc.dump", "app_z_inc.dump"]
 
     def test_encrypted_and_compressed_artifacts_count(self, tmp_path):
         db = tmp_path / "mariadb" / "shop"
@@ -95,25 +116,26 @@ class TestPushLatestUpload:
         patch_rclone(monkeypatch, lambda args, timeout=0: (0, "", ""))
         return cfg, seen
 
-    def test_default_uploads_only_the_latest_three(self, tmp_path, monkeypatch):
+    def test_default_uploads_only_the_most_recent_backup(self, tmp_path, monkeypatch):
         cfg, seen = self._setup(tmp_path, monkeypatch)
         run_sync(cfg, interactive=False, remote="s3:b/x", delete_local=False)
-        assert seen["count"] == 3
-        assert sorted(seen["listed"]) == [f"postgres/app/app_{i}.dump" for i in (1, 2, 3)]
+        assert seen["count"] == 1
+        assert seen["listed"] == ["postgres/app/app_1.dump"]
         assert "--include" not in seen["args"]
 
     def test_latest_flag_overrides_config_and_zero_means_all(self, tmp_path, monkeypatch):
         cfg, seen = self._setup(tmp_path, monkeypatch)
         run_sync(cfg, interactive=False, remote="s3:b/x", delete_local=False, latest=2)
         assert seen["count"] == 2
-        run_sync(cfg, interactive=False, remote="s3:b/x", delete_local=False, latest=0)
+        run_sync(cfg, interactive=False, remote="s3:b/x", delete_local=False, latest=0, force=True)
         assert seen["count"] == 5 and seen["listed"] is None and "--include" in seen["args"]
+        assert "--ignore-existing" not in seen["args"], "--force sends everything again"
 
     def test_only_uploaded_files_are_deleted_locally(self, tmp_path, monkeypatch):
         cfg, _seen = self._setup(tmp_path, monkeypatch)
         run_sync(cfg, interactive=False, remote="s3:b/x", delete_local=True)
         left = sorted(p.name for p in (tmp_path / "backups" / "postgres" / "app").iterdir())
-        assert left == ["app_4.dump", "app_5.dump"]
+        assert left == ["app_2.dump", "app_3.dump", "app_4.dump", "app_5.dump"]
 
     def test_temp_file_list_is_cleaned_up(self, tmp_path, monkeypatch):
         cfg, seen = self._setup(tmp_path, monkeypatch)
@@ -126,7 +148,7 @@ class TestPushLatestUpload:
         _load_pull(cfg, lambda key, default="": {"PUSH_LATEST": "5"}.get(key, default))
         assert cfg.push_latest == 5
         _load_pull(cfg, lambda key, default="": {"PUSH_LATEST": "junk"}.get(key, default))
-        assert cfg.push_latest == 3
+        assert cfg.push_latest == 1
 
 
 class TestDeleteLocalDefault:
@@ -159,3 +181,45 @@ class TestDeleteLocalDefault:
         assert run(None) is False           # config says keep
         assert run(False) is True           # --delete-local wins
         assert run(True) is False           # --keep-local wins
+
+
+class TestNoReupload:
+    def test_a_second_push_sends_nothing_and_a_new_file_sends_only_itself(self, tmp_path, monkeypatch):
+        cfg, seen = TestPushLatestUpload()._setup(tmp_path, monkeypatch)
+        cfg.push_latest = 0
+        run_sync(cfg, interactive=False, remote="s3:b/x", delete_local=False)
+        assert seen["count"] == 5
+        seen["count"] = 0
+        run_sync(cfg, interactive=False, remote="s3:b/x", delete_local=False)
+        assert seen["count"] == 0, "everything is already in the ledger, so rclone is not even started"
+        folder = tmp_path / "backups" / "postgres" / "app"
+        (folder / "app_6.dump").write_bytes(b"x" * 10)
+        run_sync(cfg, interactive=False, remote="s3:b/x", delete_local=False)
+        assert seen["count"] == 1
+        assert "--files-from" in seen["args"] and "--include" not in seen["args"]
+
+    def test_force_and_the_setting_turn_it_off(self, tmp_path, monkeypatch):
+        cfg, seen = TestPushLatestUpload()._setup(tmp_path, monkeypatch)
+        cfg.push_latest = 0
+        run_sync(cfg, interactive=False, remote="s3:b/x", delete_local=False)
+        run_sync(cfg, interactive=False, remote="s3:b/x", delete_local=False, force=True)
+        assert seen["count"] == 5 and "--ignore-existing" not in seen["args"]
+        cfg.push_skip_uploaded = False
+        cfg.push_skip_existing = False
+        run_sync(cfg, interactive=False, remote="s3:b/x", delete_local=False)
+        assert seen["count"] == 5 and "--ignore-existing" not in seen["args"]
+
+    def test_existing_names_are_ignored_by_rclone_by_default(self, tmp_path, monkeypatch):
+        cfg, seen = TestPushLatestUpload()._setup(tmp_path, monkeypatch)
+        run_sync(cfg, interactive=False, remote="s3:b/x", delete_local=False)
+        assert "--ignore-existing" in seen["args"]
+
+    def test_a_changed_size_is_uploaded_again(self, tmp_path, monkeypatch):
+        cfg, seen = TestPushLatestUpload()._setup(tmp_path, monkeypatch)
+        cfg.push_latest = 0
+        run_sync(cfg, interactive=False, remote="s3:b/x", delete_local=False)
+        seen["count"] = 0
+        victim = tmp_path / "backups" / "postgres" / "app" / "app_3.dump"
+        victim.write_bytes(victim.read_bytes() + b"more")
+        run_sync(cfg, interactive=False, remote="s3:b/x", delete_local=False)
+        assert seen["count"] == 1
