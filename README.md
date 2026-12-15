@@ -486,7 +486,9 @@ Restoring still needs the base and increments on disk: `pull` them first.
 ### Moving a schema to another database (`move-schema`)
 
 `fuelrod-backup move-schema workflow --from-db fuelrod --to-db n8n --create-db` moves one PostgreSQL schema to another
-database on the same server (omit `--from-db` / `--to-db` on a terminal to pick them). The source is not touched until
+database on the same server. On a terminal just run `fuelrod-backup move-schema`: it asks for the source database, the
+schema (listed with sizes), the target database (or a new one), whether to keep or drop the original afterwards, and
+shows the plan for confirmation; anything given on the command line is not asked again. The source is not touched until
 the copy is verified:
 
 1. **Checks:** the schema exists, the target has no schema of that name, and nothing the schema needs lives elsewhere:
@@ -496,6 +498,13 @@ the copy is verified:
 3. **Restore** into the target (created with `--create-db`; owners and privileges are dropped unless `--keep-owner`).
    A failed restore removes its partial copy and leaves the source alone.
 4. **Verify:** every table exists in both places with the same exact row count.
+   **Renaming:** `--rename-to public` (or answer the "Schema name in …?" question) restores the schema under its own name
+   and then renames it, e.g. `workflow` → `public`. A schema of the final name that already exists in the target is
+   replaced only when it is empty (a fresh database's `public`); otherwise the move is refused. Function bodies that spell
+   out `workflow.` as text are listed as a warning, since they do not follow the rename; the schema arrives without
+   privileges.
+   **Extensions** that live in the schema (for example `uuid-ossp`) are created again in the copy before the restore
+   (host-mode `pg_restore` only).
 5. **Drop (optional):** with `--drop-source`, or by typing the schema name when asked on a terminal. A rolled-back
    `DROP SCHEMA ... CASCADE` first lists what would go with it; if any of that is outside the schema (a view or foreign
    key elsewhere) the source is kept. Without the flag the source is kept, and the command prints how to finish later:
