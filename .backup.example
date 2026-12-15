@@ -102,6 +102,8 @@ MSSQL_BACKUP_DIR=/var/opt/mssql/backups
 # Point PULL_REMOTE at the folder that holds the postgres/ mariadb/ mssql/ folders
 # PULL_REMOTE=akilimo-bkp:db-backup
 # Files pull never downloads (globs, separated by |); matches the name, the path or engine/database/file
+# Download only files matching these globs (| separated; blank = everything).
+# PULL_INCLUDE=
 # PULL_EXCLUDE=*_inc.*|manifest_*.txt|postgres/sonar/*
 # Delete the files on the server after they are verified in the local folder (pull --delete-remote needs --yes)
 # PULL_DELETE_REMOTE=false
@@ -110,6 +112,8 @@ MSSQL_BACKUP_DIR=/var/opt/mssql/backups
 # Several destinations, separated by |  (rclone remotes and/or local folders such as a OneDrive folder):
 # PUSH_REMOTE=akilimo-bkp:backups|D:/OneDrive/Backups
 # Newest backups per database that push/sync uploads (0 = all files)
+# Upload only files matching these globs (| separated; blank = every backup), e.g. postgres/** | *.dump.gz
+# PUSH_INCLUDE=
 # PUSH_LATEST=3
 # Delete local files after a successful push? Set false if you also pull into this folder
 # PUSH_DELETE_LOCAL=true
@@ -127,6 +131,13 @@ MSSQL_BACKUP_DIR=/var/opt/mssql/backups
 # Back up only these databases when --db is not given (JSON list; blank = every database).
 # `fuelrod-backup init databases` maintains it.
 # BACKUP_DATABASES=["app","crm"]
+# Lists are per engine: the plain key is for DB_TYPE, PG_ / MY_ / MS_ keys hold the other engines' lists.
+# PG_BACKUP_DATABASES=["app"]
+# MY_BACKUP_DATABASES=["crm"]
+# MS_BACKUP_DATABASES=["erp"]
+# PG_INCREMENTAL_DATABASES=["app"]
+# MY_INCREMENTAL_DATABASES=["crm"]
+# MS_INCREMENTAL_DATABASES=["erp"]
 # INCREMENTAL=false
 # INCREMENTAL_KEEP=5
 # Limit incremental backups to these databases (JSON list; blank = every database).
@@ -147,7 +158,7 @@ MSSQL_BACKUP_DIR=/var/opt/mssql/backups
 # NOTIFY_HOOK_SUCCESS=
 # NOTIFY_HOOK_FAILURE=
 
-# ── Off-site sync: S3 and generic remote (set with `fuelrod-backup sync-init`) ──
+# ── Off-site sync: S3 and generic remote (set with `fuelrod-backup init sync`) ──
 # S3_REMOTE=s3-backup
 # S3_BUCKET=
 # S3_PREFIX=
