@@ -216,7 +216,7 @@ class TestCheckIncremental:
         doctor.check_incremental(
             _cfg(db_type=DbType.MARIADB, incremental=True), report, skip_connection=True
         )
-        assert _names(report)["Binary: mysqlbinlog"] == "fail"
+        assert _names(report)["Binary: mariadb-binlog"] == "fail"
 
     @pytest.mark.parametrize(("value", "status"), [("ON", "ok"), ("OFF", "warn")])
     def test_mariadb_log_bin_state(self, monkeypatch, value, status):

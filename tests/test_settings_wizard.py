@@ -282,6 +282,7 @@ class TestFocusedInitCommands:
         dedicated = {  # asked by their own interactive flow rather than the generic per-feature loop
             "INCREMENTAL": "init incremental", "INCREMENTAL_KEEP": "init incremental",
             "INCREMENTAL_DATABASES": "init incremental", "BACKUP_DATABASES": "init databases",
+            "INCREMENTAL_SCHEMAS": "init incremental", "MYSQL_BINLOG_CMD": "init incremental",
             "RESTORE_DIRS": "init restore",
         }
         for key, command in dedicated.items():
