@@ -508,7 +508,7 @@ def _sync_one(
         remote = cfg.push_remote  # PUSH_REMOTE: a configured rclone remote
     spec = remote or default_remote(cfg)
     if not spec:
-        _die("No remote configured. Pass --remote, or set PUSH_REMOTE / REMOTE / S3_* (see `push-init`).")
+        _die("No remote configured. Pass --remote, or set PUSH_REMOTE / REMOTE / S3_* (see `init push`).")
     try:
         target = parse_remote(spec)
     except ValueError as exc:
@@ -528,7 +528,7 @@ def _sync_one(
     days = age_days if age_days is not None else 0
     prune_by_age = age_days is not None
     prune_text = f"files older than {days} days on remote" if prune_by_age else "off (set --days N or a quota)"
-    patterns = include_patterns or ["*"]
+    patterns = include_patterns or cfg.push_include or ["*"]
     remote_path = target.location
     keep_latest = cfg.push_latest if latest is None else max(0, latest)
 

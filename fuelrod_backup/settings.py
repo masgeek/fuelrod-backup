@@ -121,10 +121,12 @@ SETTINGS: tuple[Setting, ...] = (
     S("INCREMENTAL_KEEP", "backup", "int", "5", "Incremental dumps to keep per base", minimum=1,
       depends_on=("INCREMENTAL", "true")),
     S("BACKUP_DATABASES", "backup", "jsonlist", "",
-      'Databases to back up when --db is not given, a JSON list such as ["app","crm"] (blank = all of them)',
+      'DB_TYPE engine: databases to back up when --db is not given, a JSON list such as ["app","crm"] '
+      '(blank = all; other engines use PG_/MY_/MS_BACKUP_DATABASES)',
       validate=_check_db_list),
     S("INCREMENTAL_DATABASES", "backup", "jsonlist", "",
-      'Databases that use incremental backups, a JSON list such as ["app","crm"] (blank = all of them)',
+      'DB_TYPE engine: databases that use incremental backups, a JSON list such as ["app","crm"] '
+      '(blank = all; other engines use PG_/MY_/MS_INCREMENTAL_DATABASES)',
       depends_on=("INCREMENTAL", "true"), validate=_check_db_list),
     S("SIZE_WARN_RATIO", "backup", "float", "0.5",
       "Warn when a dump is smaller than this fraction of the previous one (0 = off)", validate=_check_ratio),
@@ -153,7 +155,27 @@ SETTINGS: tuple[Setting, ...] = (
 
     # ── push ──
     S("PUSH_REMOTE", "remote", "text", "", "Push destinations (rclone remotes / folders, | separated)",
-      wizard="push-init"),
+      wizard="init push"),
+    S("PG_BACKUP_DATABASES", "core", "jsonlist", "",
+      'PostgreSQL: databases to back up when --db is not given, a JSON list (blank = all)',
+      wizard="init databases", validate=_check_db_list),
+    S("MY_BACKUP_DATABASES", "core", "jsonlist", "",
+      'MariaDB: databases to back up when --db is not given, a JSON list (blank = all)',
+      wizard="init databases", validate=_check_db_list),
+    S("MS_BACKUP_DATABASES", "core", "jsonlist", "",
+      'SQL Server: databases to back up when --db is not given, a JSON list (blank = all)',
+      wizard="init databases", validate=_check_db_list),
+    S("PG_INCREMENTAL_DATABASES", "core", "jsonlist", "",
+      'PostgreSQL: databases that use incremental backups, a JSON list (blank = all)',
+      wizard="init incremental", validate=_check_db_list),
+    S("MY_INCREMENTAL_DATABASES", "core", "jsonlist", "",
+      'MariaDB: databases that use incremental backups, a JSON list (blank = all)',
+      wizard="init incremental", validate=_check_db_list),
+    S("MS_INCREMENTAL_DATABASES", "core", "jsonlist", "",
+      'SQL Server: databases that use incremental backups, a JSON list (blank = all)',
+      wizard="init incremental", validate=_check_db_list),
+    S("PUSH_INCLUDE", "push", "list", "",
+      "Globs of files push uploads, | separated, e.g. postgres/** *.dump.gz (blank = every backup)"),
     S("PUSH_LATEST", "push", "int", "3", "Newest backups per database a push uploads (0 = all)", minimum=0),
     S("PUSH_DELETE_LOCAL", "push", "bool", "true", "Delete local files after a successful push"),
 
@@ -165,7 +187,8 @@ SETTINGS: tuple[Setting, ...] = (
       depends_on=("PUSH_QUOTA", "*")),
 
     # ── pull ──
-    S("PULL_REMOTE", "remote", "text", "", "rclone remote pull downloads from", wizard="pull-init"),
+    S("PULL_REMOTE", "remote", "text", "", "rclone remote pull downloads from", wizard="init pull"),
+    S("PULL_INCLUDE", "pull", "list", "", "Globs of files pull downloads, | separated (blank = everything)"),
     S("PULL_EXCLUDE", "pull", "list", "", "Globs of files pull never downloads, | separated"),
     S("PULL_DELETE_REMOTE", "pull", "bool", "false", "Delete server files after they are verified locally"),
     S("PULL_KEEP_REMOTE", "pull", "int", "0", "Newest backups per database left on the server", minimum=0,
@@ -173,15 +196,15 @@ SETTINGS: tuple[Setting, ...] = (
 
     # ── rclone ──
     S("RCLONE_CMD", "rclone", "text", "rclone", "rclone executable (name on PATH or full path)"),
-    S("REMOTE", "remote", "text", "", "Generic rclone remote for sync", wizard="sync-init"),
-    S("S3_REMOTE", "remote", "text", "", "rclone remote name for S3", wizard="sync-init"),
-    S("S3_BUCKET", "remote", "text", "", "S3 bucket", wizard="sync-init"),
-    S("S3_PREFIX", "remote", "text", "", "S3 key prefix", wizard="sync-init"),
-    S("S3_PROVIDER", "remote", "text", "", "S3 provider", wizard="sync-init"),
-    S("S3_REGION", "remote", "text", "", "S3 region", wizard="sync-init"),
-    S("S3_ENDPOINT", "remote", "text", "", "S3 endpoint", wizard="sync-init"),
-    S("S3_ACCESS_KEY_ID", "remote", "text", "", "S3 access key id", wizard="sync-init"),
-    S("S3_SECRET_ACCESS_KEY", "remote", "secret", "", "S3 secret access key", wizard="sync-init"),
+    S("REMOTE", "remote", "text", "", "Generic rclone remote for sync", wizard="init sync"),
+    S("S3_REMOTE", "remote", "text", "", "rclone remote name for S3", wizard="init sync"),
+    S("S3_BUCKET", "remote", "text", "", "S3 bucket", wizard="init sync"),
+    S("S3_PREFIX", "remote", "text", "", "S3 key prefix", wizard="init sync"),
+    S("S3_PROVIDER", "remote", "text", "", "S3 provider", wizard="init sync"),
+    S("S3_REGION", "remote", "text", "", "S3 region", wizard="init sync"),
+    S("S3_ENDPOINT", "remote", "text", "", "S3 endpoint", wizard="init sync"),
+    S("S3_ACCESS_KEY_ID", "remote", "text", "", "S3 access key id", wizard="init sync"),
+    S("S3_SECRET_ACCESS_KEY", "remote", "secret", "", "S3 secret access key", wizard="init sync"),
 
     # ── n8n ──
     S("N8N_SERVICES", "n8n", "list", "n8n", "Docker services to snapshot with n8n-backup (space separated)"),
