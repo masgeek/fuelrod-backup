@@ -1546,3 +1546,35 @@ class TestIncrementalSchemas:
         cfg = Config()
         _apply_incremental_dbs(cfg, [], ["archive", "archive"])
         assert cfg.incremental and cfg.incremental_schemas == ["archive"]
+
+
+def test_check_reports_a_full_postgres_chain_as_needing_a_new_full(tmp_path):
+    import json
+
+    from fuelrod_backup.config import Config
+    from fuelrod_backup.incremental_check import check_database
+
+    class A:
+        incremental_kind = "tables"
+
+        def incremental_blocker(self, db):
+            return None
+
+        def table_change_signature(self, db):
+            return {"s.t": 2}
+
+    cfg = Config()
+    cfg.base_dir = str(tmp_path)
+    cfg.incremental = True
+    cfg.incremental_keep = 2
+    d = Path(cfg.backup_dir) / "app"
+    d.mkdir(parents=True)
+    (d / "app_1.dump").write_text("x")
+    (d / ".incremental_state.json").write_text(
+        json.dumps({"kind": "tables", "base": "app_1.dump", "signature": {"s.t": 1}, "chain_depth": 2}),
+        encoding="utf-8",
+    )
+    row = check_database(cfg, A(), "app", True)
+    assert row.status == "needs-full" and "chain is full" in row.detail
+    cfg.incremental_keep = 5
+    assert check_database(cfg, A(), "app", True).status == "ready"
