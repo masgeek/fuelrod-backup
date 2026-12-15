@@ -447,7 +447,7 @@ def run_pull(
         remote = cfg.pull_remote  # PULL_REMOTE: a configured rclone remote
     spec = remote or default_remote(cfg)
     if not spec:
-        _die("No remote configured. Pass --remote or set PULL_REMOTE (see `fuelrod-backup pull-init`).")
+        _die("No remote configured. Pass --remote or set PULL_REMOTE (see `fuelrod-backup init pull`).")
     try:
         target = parse_remote(spec)
     except ValueError as exc:
@@ -468,6 +468,7 @@ def run_pull(
     key = history_key(remote_path, destination)
     history = PullHistory()
     exclusions = _exclude_list(cfg, exclude_patterns)
+    include_patterns = include_patterns or cfg.pull_include or None
     unfiltered = not (engines or databases or include_patterns or exclusions or since is not None)
 
     jobs: list[PullJob] | None = None

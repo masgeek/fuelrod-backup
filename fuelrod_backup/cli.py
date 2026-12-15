@@ -14,7 +14,7 @@ from rich.panel import Panel
 from .config import DbType, load_all_configs, load_config
 from .engine_select import load_config_choosing_engine as _choose_cfg
 from .notify import EXIT_ABORTED, EXIT_FAILURE, EXIT_USAGE
-from .output import emit, enable_json, error, json_enabled, register
+from .output import emit, enable_json, error, json_enabled, register, warn
 
 _VERSION = _pkg_version("fuelrod-backup")
 
@@ -382,6 +382,120 @@ def _engine_cfgs(config_file: Path | None, db_type: str | None, use_docker: bool
     return cfgs
 
 
+@app.command("purge")
+def purge_cmd(
+        engine: Annotated[
+            list[str],
+            typer.Option("--engine", "-e", help="Restrict to this engine (repeatable): postgres | mariadb | mssql."),
+        ] = [],
+        database: Annotated[
+            list[str],
+            typer.Option("--db", "-d", help="Restrict to this database folder (repeatable)."),
+        ] = [],
+        older_than: Annotated[
+            int | None,
+            typer.Option("--older-than", min=0, help="Delete backups older than N days."),
+        ] = None,
+        keep_last: Annotated[
+            int | None,
+            typer.Option("--keep-last", min=0, help="Keep the newest N backups of each database, delete the rest."),
+        ] = None,
+        everything: Annotated[
+            bool,
+            typer.Option("--all", help="Delete every backup in scope, including live incremental chains."),
+        ] = False,
+        dry_run: Annotated[bool, typer.Option("--dry-run", help="Show what would be deleted and exit.")] = False,
+        yes: Annotated[bool, typer.Option("--yes", "-y", help="Do not ask for confirmation.")] = False,
+        as_json: Annotated[bool, _JSON_OPT] = False,
+        config_file: Annotated[Path | None, _CONFIG_OPT] = None,
+) -> None:
+    """Delete local backups: by age, by count, or everything in scope (never touches the remote).
+
+    Pick at least one of --older-than, --keep-last or --all. --older-than and --keep-last combine: a backup
+    goes only if it is old enough AND outside the newest N. Files of a live incremental chain are kept
+    unless --all. Backups that were never synced off-site are deleted too, so check `list` first.
+    """
+    from .backup import _active_chain_files
+    from .fileutil import human_size, remove_empty_dirs
+    from .lock import LockError, run_lock
+    from .manifest import write_local
+    from .purge import build_plan, collect, delete_plan
+
+    _enable_json(as_json)
+    for name in engine:
+        _validate_db_type(name)
+    if older_than is None and keep_last is None and not everything:
+        _fail("Say what to purge: --older-than DAYS, --keep-last N or --all.", EXIT_USAGE)
+    if everything and (older_than is not None or keep_last is not None):
+        _fail("--all cannot be combined with --older-than or --keep-last.", EXIT_USAGE)
+    cfg = load_config(config_file)
+    if not cfg.base_dir or not Path(cfg.base_dir).is_dir():
+        _fail(f"Backup directory not found: {cfg.base_dir}", EXIT_FAILURE)
+    base = Path(cfg.base_dir)
+
+    entries = collect(cfg.base_dir, list(engine) or None, list(database) or None)
+    plan = build_plan(
+        entries, older_than_days=older_than, keep_last=keep_last, everything=everything,
+        chain_files=_active_chain_files(base),
+    )
+    summary = {
+        "command": "purge", "base_dir": cfg.base_dir, "dry_run": dry_run,
+        "files": len(plan.doomed), "bytes": plan.total_bytes, "protected": len(plan.protected),
+    }
+    if not plan.doomed:
+        if json_enabled():
+            emit({**summary, "status": "nothing-to-do"})
+        else:
+            console.print("[green]Nothing to purge.[/]")
+        return
+
+    if not json_enabled():
+        from rich.table import Table
+
+        table = Table(show_header=True, header_style="bold")
+        for col in ("Engine", "Database", "File", "Size"):
+            table.add_column(col, overflow="fold")
+        for e in plan.doomed:
+            table.add_row(e.engine, e.database, Path(e.file).name, human_size(e.size))
+        console.print(table)
+        kept = f"; {len(plan.protected)} kept as part of a live incremental chain." if plan.protected else "."
+        console.print(f"[bold]{len(plan.doomed)} file(s), {human_size(plan.total_bytes)}[/] would be deleted{kept}")
+        console.print("[yellow]Local files only; copies already pushed off-site are not touched.[/]")
+    if dry_run:
+        if json_enabled():
+            emit({**summary, "status": "dry-run", "plan": [e.file for e in plan.doomed]})
+        return
+    if not yes:
+        if json_enabled() or not sys.stdin.isatty():
+            _fail("Purging deletes files for good: add --yes (or use --dry-run to preview).", EXIT_USAGE)
+        from . import prompt as q
+
+        if not q.confirm(f"Delete these {len(plan.doomed)} file(s) permanently?", default=False).ask():
+            console.print("[yellow]Aborted — nothing was deleted.[/]")
+            raise typer.Exit(code=EXIT_ABORTED)
+
+    engines_involved = sorted({e.engine for e in plan.doomed})
+    try:
+        from contextlib import ExitStack
+
+        with ExitStack() as stack:
+            for name in engines_involved:
+                stack.enter_context(run_lock(cfg.base_dir, name, "purge"))
+            removed = delete_plan(plan, base, everything=everything)
+    except LockError as exc:
+        _fail(str(exc), EXIT_FAILURE)
+    remove_empty_dirs(base)
+    if cfg.manifest:
+        try:
+            write_local(base)
+        except OSError as exc:
+            warn(f"could not update manifest.json: {exc}")
+    if json_enabled():
+        emit({**summary, "status": "ok", "removed": len(removed)})
+    else:
+        console.print(f"[green]✓[/] Deleted {len(plan.doomed)} backup(s), {human_size(plan.total_bytes)} freed.")
+
+
 @app.command("remotes")
 def remotes_cmd(
         as_json: Annotated[bool, _JSON_OPT] = False,
@@ -399,7 +513,7 @@ def remotes_cmd(
               "remotes": [r.to_dict() for r in remotes]})
         return
     if not remotes:
-        console.print("[yellow]No rclone remotes configured. Run `rclone config` or `fuelrod-backup sync-init`.[/]")
+        console.print("[yellow]No rclone remotes configured. Run `rclone config` or `fuelrod-backup init sync`.[/]")
         return
     from rich.table import Table
 
@@ -411,7 +525,7 @@ def remotes_cmd(
         table.add_row(f"{r.name}:", r.type, ", ".join(r.used_by) or "—", style=style)
     console.print(table)
     if any(r.type == "missing" for r in remotes):
-        console.print("[red]A setting points at a remote rclone does not know. Run `sync-init` or `rclone config`.[/]")
+        console.print("[red]A setting points at a remote rclone does not know. Run `init sync` or `rclone config`.[/]")
 
 
 @app.command("list")
@@ -1185,7 +1299,7 @@ def _init_generic_remote(q, output: Path, updating: bool, existing_raw: dict[str
     return {"REMOTE": remote} if remote else {}
 
 
-def _pick_databases(q, setting, current: str | None, db_lookup) -> str | None:
+def _pick_databases(q, setting, current: str | None, db_lookup, title: str | None = None) -> str | None:
     """Choose databases from the live server when reachable, else type them; stored as a JSON list."""
     from .config import parse_db_list
     from .settings import format_db_list, normalise
@@ -1195,12 +1309,12 @@ def _pick_databases(q, setting, current: str | None, db_lookup) -> str | None:
     except ValueError:
         selected = []
     available = db_lookup() if db_lookup else None
-    label = f"{setting.help} ({setting.key})"
+    label = title or f"{setting.help} ({setting.key})"
     if available:
         # Keep names already in the config even if the server no longer lists them.
         names = available + [d for d in selected if d not in available]
         picked = q.checkbox(
-            f"{setting.help}\n(none ticked = every database)",
+            f"{title or setting.help}\n(none ticked = every database)",
             choices=[q.Choice(n, checked=n in selected) for n in names],
         ).ask()
         return None if picked is None else format_db_list(picked)
@@ -1933,6 +2047,78 @@ def _init_single_engine(q, output: Path, updating: bool, existing_cfg, existing_
     _write_config(output, lines, updating)
 
 
+def _list_key_for(engine: str, base_key: str, raw: dict[str, str]) -> str:
+    """The config key that holds *engine*'s list: PG_/MY_/MS_ form when it has its own keys, else the plain one."""
+    from .config import _ENGINE_PREFIXES, DbType, engine_list_key
+
+    prefix = _ENGINE_PREFIXES[DbType(engine)]
+    file_engine = (raw.get("DB_TYPE") or "postgres").strip().lower()
+    has_own_keys = any(k.startswith(prefix) for k in raw)
+    return engine_list_key(base_key, engine) if (has_own_keys or engine != file_engine) else base_key
+
+
+def _configure_engine_lists(q, output: Path, base_key: str, db_type: str | None) -> None:
+    """Ask which engines to configure, then pick the databases of each and merge them into the config file."""
+    from . import settings as st
+    from .config import _parse_env_file, load_config
+    from .engine_select import candidate_engines
+
+    raw = _parse_env_file(output) if output.is_file() else {}
+    base_setting = st.BY_KEY[base_key]
+    if db_type:
+        engines = [db_type]
+    else:
+        found = candidate_engines(load_config(output), output)
+        engines = found if len(found) < 2 else (q.checkbox(
+            "Which engines do you want to configure?",
+            choices=[q.Choice(e, checked=True) for e in found],
+        ).ask() or [])
+    if not engines:
+        console.print("[yellow]No engine selected.[/]")
+        return
+
+    from .adapters import get_adapter
+
+    changes: dict[str, str] = {}
+    removals: set[str] = set()
+    for engine in engines:
+        key = _list_key_for(engine, base_key, raw)
+        current = raw.get(key) if key in raw else raw.get(base_key) if key == base_key else None
+
+        def lookup(engine=engine):
+            try:
+                cfg = load_config(output, db_type_override=engine)
+                adapter = get_adapter(cfg)
+                adapter.check_connection()
+                return adapter.list_databases()
+            except Exception:  # noqa: BLE001 — unreachable server just means "type the names instead"
+                return None
+
+        console.print()
+        console.rule(f"[bold cyan]{engine}[/]  [dim]({key})[/]")
+        answer = _pick_databases(
+            q, base_setting, current, lookup, title=f"{engine}: {base_setting.help.split(': ', 1)[-1]}",
+        )
+        if answer is None or answer == (current or ""):
+            continue
+        if answer == "":
+            removals.add(key)
+        else:
+            changes[key] = answer
+    if not changes and not removals:
+        console.print("\n[yellow]No changes.[/]")
+        return
+    console.print()
+    for key, value in changes.items():
+        console.print(f"  [green]+[/] {key}={value}")
+    for key in sorted(removals):
+        console.print(f"  [red]-[/] {key}")
+    if not q.confirm(f"Save these changes to {output}?", default=True).ask():
+        console.print("[yellow]Aborted.[/]")
+        raise typer.Exit(EXIT_ABORTED)
+    _write_config(output, [f"{k}={v}" for k, v in changes.items()], output.is_file(), remove=removals)
+
+
 @init_app.command("databases")
 def databases_init(
         output: Annotated[
@@ -1944,14 +2130,17 @@ def databases_init(
             typer.Option("--db-type", "-t", help="Engine whose databases are listed (default: DB_TYPE)."),
         ] = None,
 ) -> None:
-    """Choose which databases `backup` covers when --db is not given (BACKUP_DATABASES, a JSON list)."""
+    """Choose, per engine, which databases `backup` covers when --db is not given.
+
+    Stored as a JSON list in BACKUP_DATABASES (the DB_TYPE engine) or PG_ / MY_ / MS_BACKUP_DATABASES.
+    """
     from . import prompt as q
     from .config import user_config_dir
 
     _validate_db_type(db_type)
     if output is None:
         output = user_config_dir() / ".backup"
-    _run_advanced(q, output.resolve(), ["backup"], only_keys={"BACKUP_DATABASES"}, db_type=db_type)
+    _configure_engine_lists(q, output.resolve(), "BACKUP_DATABASES", db_type)
 
 
 @init_app.command("incremental")
@@ -1967,8 +2156,8 @@ def incremental_init(
 ) -> None:
     """Configure incremental backups: on/off, chain length and which databases use them.
 
-    Merges INCREMENTAL, INCREMENTAL_KEEP and INCREMENTAL_DATABASES (a JSON list) into the
-    config file without running the full init wizard.
+    Merges INCREMENTAL and INCREMENTAL_KEEP, then asks per engine which databases use increments
+    (INCREMENTAL_DATABASES for the DB_TYPE engine, PG_ / MY_ / MS_INCREMENTAL_DATABASES for the others).
     """
     from . import prompt as q
     from .config import user_config_dir
@@ -1976,14 +2165,12 @@ def incremental_init(
     _validate_db_type(db_type)
     if output is None:
         output = user_config_dir() / ".backup"
-    _run_advanced(
-        q, output.resolve(), ["backup"],
-        only_keys={"INCREMENTAL", "INCREMENTAL_KEEP", "INCREMENTAL_DATABASES"},
-        db_type=db_type,
-    )
+    output = output.resolve()
+    _run_advanced(q, output, ["backup"], only_keys={"INCREMENTAL", "INCREMENTAL_KEEP"}, db_type=db_type)
+    _configure_engine_lists(q, output, "INCREMENTAL_DATABASES", db_type)
 
 
-@app.command("sync-init")
+@init_app.command("sync")
 def sync_init(
         output: Annotated[
             Path,
@@ -2158,7 +2345,7 @@ def _save_pull_source(q, output: Path) -> None:
     _save_remote_target(q, output, "PULL")
 
 
-@app.command("pull-init")
+@init_app.command("pull")
 def pull_init(
         output: Annotated[
             Path,
@@ -2174,7 +2361,7 @@ def pull_init(
     _save_pull_source(q, output.resolve())
 
 
-@app.command("push-init")
+@init_app.command("push")
 def push_init(
         output: Annotated[
             Path,
@@ -2306,7 +2493,7 @@ def quota_cmd(
 
     specs = resolve_destinations(cfg, list(remote) or None)
     if not specs:
-        _fail("No destination configured. Pass --remote or set PUSH_REMOTE (see `push-init`).", EXIT_USAGE)
+        _fail("No destination configured. Pass --remote or set PUSH_REMOTE (see `init push`).", EXIT_USAGE)
     quota_text = (quota or cfg.push_quota).strip()
     if not quota_text:
         _fail("No quota set. Pass --quota 50G or set PUSH_QUOTA in your config.", EXIT_USAGE)
@@ -2384,7 +2571,10 @@ def pull_cmd(
         ] = [],
         include: Annotated[
             list[str],
-            typer.Option("--include", "-i", help="rclone glob to include (repeatable), e.g. *.dump.gz."),
+            typer.Option(
+                "--include", "-i",
+                help="rclone glob to include (repeatable; overrides PUSH_INCLUDE), e.g. *.dump.gz.",
+            ),
         ] = [],
         exclude: Annotated[
             list[str],
@@ -2542,7 +2732,7 @@ def sync_cmd(
         ] = None,
         include: Annotated[
             list[str],
-            typer.Option("--include", "-i", help="Glob pattern to include (repeatable, overrides INCLUDE_FILES)."),
+            typer.Option("--include", "-i", help="Glob pattern to include (repeatable, overrides PULL_INCLUDE)."),
         ] = [],
         keep_local: Annotated[
             bool | None,

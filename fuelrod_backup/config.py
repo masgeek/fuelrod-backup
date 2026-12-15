@@ -57,6 +57,8 @@ class Config:
     push_quota_target: int = 90    # PUSH_QUOTA_TARGET — prune down to this percent of the quota
     push_quota_keep: int = 1       # PUSH_QUOTA_KEEP — newest backups per database that are never pruned
     push_delete_local: bool = True # PUSH_DELETE_LOCAL — delete local files after a successful push (false = keep them)
+    push_include: list[str] = field(default_factory=list)  # PUSH_INCLUDE — globs push uploads (empty = all)
+    pull_include: list[str] = field(default_factory=list)  # PULL_INCLUDE — globs pull downloads (empty = all)
     push_latest: int = 3           # PUSH_LATEST — newest backups per database to upload (0 = all)
     push_remote: str = ""          # PUSH_REMOTE — configured rclone remote (e.g. akilimo-bkp:/in); beats REMOTE
     pull_delete_remote: bool = False  # PULL_DELETE_REMOTE — delete server files after they are safely pulled
@@ -149,6 +151,11 @@ def _parse_env_file(path: Path) -> dict[str, str]:
     return result
 
 
+def split_globs(text: str) -> list[str]:
+    """``*.dump.gz | postgres/**`` -> ['*.dump.gz', 'postgres/**'] (| or whitespace separated)."""
+    return [p for p in re.split(r"[|\s]+", text or "") if p]
+
+
 def parse_db_list(text: str) -> list[str]:
     """
     Parse a database list: a JSON array (``["app","crm"]``) or, leniently, comma separated names.
@@ -175,17 +182,39 @@ def parse_db_list(text: str) -> list[str]:
     return names
 
 
+def engine_list_key(key: str, engine: str) -> str:
+    """``BACKUP_DATABASES`` + ``postgres`` -> ``PG_BACKUP_DATABASES`` (the per-engine form of a list key)."""
+    return _ENGINE_PREFIXES[DbType(engine)] + key
+
+
+def _load_engine_lists(cfg: Config, get) -> None:
+    """
+    BACKUP_DATABASES / INCREMENTAL_DATABASES are per engine: database names on a PostgreSQL server mean
+    nothing on MariaDB. ``PG_`` / ``MY_`` / ``MS_`` keys hold each engine's list; the unprefixed key is
+    the shorthand for the engine named by ``DB_TYPE`` and is ignored for every other engine.
+    """
+    try:
+        file_engine = DbType(get("DB_TYPE", "postgres").strip().lower())
+    except ValueError:
+        file_engine = DbType.POSTGRES
+    unset = "\0unset"
+
+    def one(key: str) -> list[str]:
+        value = get(engine_list_key(key, cfg.db_type), unset)
+        if value == unset:
+            value = get(key, "") if cfg.db_type == file_engine else ""
+        try:
+            return parse_db_list(value)
+        except ValueError:
+            return []
+
+    cfg.backup_databases = one("BACKUP_DATABASES")
+    cfg.incremental_databases = one("INCREMENTAL_DATABASES")
+
+
 def _load_incremental(cfg: Config, get) -> None:
     """Parse INCREMENTAL / INCREMENTAL_KEEP / INCREMENTAL_DATABASES from any lookup callable."""
     cfg.incremental = get("INCREMENTAL", "false").strip().lower() in ("true", "1", "yes")
-    try:
-        cfg.backup_databases = parse_db_list(get("BACKUP_DATABASES", ""))
-    except ValueError:
-        cfg.backup_databases = []
-    try:
-        cfg.incremental_databases = parse_db_list(get("INCREMENTAL_DATABASES", ""))
-    except ValueError:
-        cfg.incremental_databases = []
     try:
         cfg.incremental_keep = int(get("INCREMENTAL_KEEP", "5"))
     except ValueError:
@@ -231,6 +260,8 @@ def _load_pull(cfg: Config, get) -> None:
         cfg.push_quota_keep = max(0, int(get("PUSH_QUOTA_KEEP", "1")))
     except ValueError:
         cfg.push_quota_keep = 1
+    cfg.push_include = split_globs(get("PUSH_INCLUDE", ""))
+    cfg.pull_include = split_globs(get("PULL_INCLUDE", ""))
     try:
         cfg.push_latest = max(0, int(get("PUSH_LATEST", "3")))
     except ValueError:
@@ -431,6 +462,7 @@ def load_config(config_file: Path | None = None, db_type_override: str | None = 
         cfg.days_to_keep = 7
 
     _load_incremental(cfg, _get)
+    _load_engine_lists(cfg, _get)
     _load_ops(cfg, _get)
     _load_pull(cfg, _get)
     _load_encryption(cfg, _get)
@@ -483,6 +515,7 @@ def _load_prefixed_config(
     except ValueError:
         cfg.days_to_keep = 7
     _load_incremental(cfg, _get)
+    _load_engine_lists(cfg, _get)
     _load_ops(cfg, _get)
     _load_pull(cfg, _get)
     _load_encryption(cfg, _get)
