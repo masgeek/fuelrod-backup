@@ -8,7 +8,6 @@ from types import SimpleNamespace
 
 import pytest
 
-import fuelrod_backup.cli as cli_mod
 from fuelrod_backup import cronitor
 from fuelrod_backup import schedule as sched
 from fuelrod_backup.commands import maintenance, schedule
@@ -243,7 +242,7 @@ def wizard_env(monkeypatch):
     monkeypatch.setattr(sched, "list_jobs", lambda **kw: sched.list_cron())
     remove = sched.remove_job
     monkeypatch.setattr(sched, "remove_job", lambda job, engine=None, **kw: remove(job, engine, windows=False, **kw))
-    monkeypatch.setattr(cli_mod.Path, "mkdir", lambda *a, **k: None)
+    monkeypatch.setattr("pathlib.Path.mkdir", lambda *a, **k: None)
     engines = ["postgres", "mariadb"]
     monkeypatch.setattr("fuelrod_backup.commands.schedule.load_all_configs",
                         lambda cf=None: [SimpleNamespace(db_type=SimpleNamespace(value=e)) for e in engines])
