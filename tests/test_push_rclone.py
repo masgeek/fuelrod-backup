@@ -1,4 +1,4 @@
-"""Tests for PULL_REMOTE / PUSH_REMOTE, push-init and the configurable rclone executable."""
+"""Tests for PULL_REMOTE / PUSH_REMOTE, init push and the configurable rclone executable."""
 
 from __future__ import annotations
 
