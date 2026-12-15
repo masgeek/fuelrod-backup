@@ -194,6 +194,14 @@ def backup(
                      "INCREMENTAL_SCHEMAS; tables in other schemas are captured by full backups only.",
             ),
         ] = [],
+        dry_run: Annotated[
+            bool,
+            typer.Option(
+                "--dry-run",
+                help="Show what would happen to every database (full dump, increment, skipped, excluded, or an "
+                     "earlier backup replaced by the replace window) and change nothing.",
+            ),
+        ] = False,
         use_docker: Annotated[bool | None, _DOCKER_OPT] = None,
         db_type: Annotated[str | None, _DB_TYPE_OPT] = None,
         as_json: Annotated[bool, _JSON_OPT] = False,
@@ -202,12 +210,19 @@ def backup(
     """Back up one or more databases (postgres | mariadb | mssql). Alias: bk.
 
     Use --all-engines to back up every engine whose PG_/MY_/MS_ credentials
-    are configured, running all engines in parallel.
+    are configured, running all engines in parallel. --dry-run previews every
+    configured engine (or only --db-type) without --all-engines.
     """
     from .backup import run_backup, run_parallel_backup
 
     _validate_db_type(db_type)
     _enable_json(as_json)
+    if dry_run:
+        _backup_dry_run(
+            config_file, db_type, list(databases), exclude_db, incremental_db, incremental_schema,
+            replace_within, replace, use_docker,
+        )
+        return
     if all_engines:
         configs = load_all_configs(config_file)
         for cfg in configs:
@@ -1088,11 +1103,10 @@ def doctor(
         raise typer.Exit(code=code)
 
 
-def _scan_databases(cfg, adapter, given: list[str], every: bool) -> list[str]:
+def _scan_databases(cfg, adapter, given: list[str]) -> list[str]:
     """
-    Databases for `incremental check` / `incremental scan`: the ones named with --db, else every database on the
-    server (BACKUP_EXCLUDE_DATABASES still applies; BACKUP_DATABASES does not). On a terminal the user ticks which
-    ones to scan; --all, --json or no terminal scans them all without asking.
+    Databases for `incremental check` / `incremental scan`: every database on the server (BACKUP_EXCLUDE_DATABASES
+    still applies; BACKUP_DATABASES does not), or only those named with --db.
     """
     from .backup import _resolve_databases
 
@@ -1105,31 +1119,15 @@ def _scan_databases(cfg, adapter, given: list[str], every: bool) -> list[str]:
     names = [d for d in adapter.list_databases() if d not in excluded]
     if not names:
         _fail(f"{cfg.db_type.value}: no databases found to scan.", EXIT_FAILURE)
-    if every or json_enabled() or not _stdin_is_tty():
-        return names
-    from . import prompt as q
-
-    picked = q.checkbox(
-        f"{cfg.db_type.value}: which databases do you want to scan?",
-        choices=[q.Choice(f"{d}", value=d, checked=True) for d in names],
-    ).ask()
-    if picked is None:
-        raise typer.Exit(code=EXIT_ABORTED)
-    if not picked:
-        _fail(f"{cfg.db_type.value}: no database selected.", EXIT_USAGE)
-    return list(picked)
+    return names
 
 
 @app.command("incremental-check", hidden=True, help="Alias of `incremental check`.")
 def incremental_check_cmd(
         databases: Annotated[
             list[str],
-            typer.Option("--db", "-d", help="Database(s) to check (repeatable). Default: ask, on a terminal."),
+            typer.Option("--db", "-d", help="Only these database(s) (repeatable). Default: every database."),
         ] = [],
-        every: Annotated[
-            bool,
-            typer.Option("--all", "-a", help="Check every database on the server without asking."),
-        ] = False,
         strict: Annotated[
             bool,
             typer.Option("--strict", help="Also exit non-zero when a database needs a full backup first."),
@@ -1144,8 +1142,7 @@ def incremental_check_cmd(
     mysqlbinlog, SQL Server differential support), then per database the state of the backup chain: whether a base
     exists, the chain is full, the base is still valid on the server, and what the next `backup` run will do
     (increment, skip, or a new full). Runs for every configured engine unless --db-type is given. Covers every
-    database on the server, not only BACKUP_DATABASES: on a terminal you tick which ones to check; --all or
-    --db NAME skips the question.
+    database on the server, not only BACKUP_DATABASES; --db NAME narrows it.
 
     Exit 3 when a database selected for incremental backups is blocked (every run would be a full dump);
     with --strict also when it only needs a full backup first.
@@ -1162,7 +1159,7 @@ def incremental_check_cmd(
             _fail(f"{cfg.db_type.value}: password is not set; cannot reach the server.", EXIT_FAILURE)
         try:
             adapter.check_connection()
-            names = _scan_databases(cfg, adapter, databases, every)
+            names = _scan_databases(cfg, adapter, databases)
         except (typer.Exit, SystemExit):
             raise
         except Exception as exc:  # noqa: BLE001 — surface it as an operational failure, not a traceback
@@ -1179,6 +1176,35 @@ def incremental_check_cmd(
         raise typer.Exit(code=EXIT_VERIFY_FAILED)
 
 
+def _confirm_schemas(candidates: list[dict]) -> None:
+    """
+    For every candidate PostgreSQL database with more than one schema, let the user tick the schemas to track.
+
+    The big ones are ticked to start with. Ticking nothing leaves that database out; cancelling aborts everything.
+    Edits the scan rows in place, so the planned config changes follow the choice.
+    """
+    from . import prompt as q
+    from .incremental_scan import SKIPPED
+
+    for entry in candidates:
+        if entry.get("unit", "schema") != "schema" or len(entry["schemas"]) < 2:
+            continue
+        picked = q.checkbox(
+            f"{entry['database']}: which schemas should increments track?",
+            choices=[
+                q.Choice(f"{s['schema']}  ({s['size']})", value=s["schema"], checked=s["candidate"])
+                for s in entry["schemas"]
+            ],
+        ).ask()
+        if picked is None:
+            console.print("[yellow]Aborted: nothing was written.[/]")
+            raise typer.Exit(code=EXIT_ABORTED)
+        entry["candidate_schemas"] = list(picked)
+        if not picked:
+            entry["status"] = SKIPPED
+            console.print(f"  [dim]{entry['database']}: no schema chosen, left out.[/]")
+
+
 def _stdin_is_tty() -> bool:
     return sys.stdin.isatty()
 
@@ -1187,12 +1213,8 @@ def _stdin_is_tty() -> bool:
 def incremental_scan_cmd(
         databases: Annotated[
             list[str],
-            typer.Option("--db", "-d", help="Database(s) to scan (repeatable). Default: ask, on a terminal."),
+            typer.Option("--db", "-d", help="Only these database(s) (repeatable). Default: every database."),
         ] = [],
-        every: Annotated[
-            bool,
-            typer.Option("--all", "-a", help="Scan every database on the server without asking."),
-        ] = False,
         min_size: Annotated[
             str | None,
             typer.Option("--min-size", help="Schemas at least this big are candidates, e.g. 400M or 2G "
@@ -1208,12 +1230,14 @@ def incremental_scan_cmd(
         as_json: Annotated[bool, _JSON_OPT] = False,
         config_file: Annotated[Path | None, _CONFIG_OPT] = None,
 ) -> None:
-    """Find the schemas big enough to deserve incremental backups, verify them, and optionally switch them on.
+    """Find what is big enough to deserve incremental backups, verify it, and optionally switch it on.
 
-    Sizes every user schema (PostgreSQL) and marks those at or above --min-size (default 400M) as candidates.
-    Each candidate database is then verified: the server prerequisites hold (track_counts), nothing blocks
-    incremental backups, and the big schemas have tables with change counters. With --apply the verified candidates
-    are written to the config file: INCREMENTAL=true, the database added to INCREMENTAL_DATABASES, and its big
+    PostgreSQL: sizes every user schema and marks those at or above --min-size (default 400M) as candidates.
+    MariaDB and SQL Server: increments cover a whole database, so each database is sized and judged as a whole.
+    Each candidate database is then verified: the server prerequisites hold (PostgreSQL track_counts, MariaDB
+    binary logging and its reader, SQL Server differentials), nothing blocks incremental backups and, for PostgreSQL,
+    the big schemas have tables with change counters. With --apply the verified candidates are written to the config
+    file: INCREMENTAL=true, the database added to the engine's INCREMENTAL_DATABASES and, for PostgreSQL, its big
     schemas to INCREMENTAL_DB_SCHEMAS. Existing entries are kept. The first backup after that is a full dump.
 
     Exit 3 with --apply when there are candidates but none could be verified (nothing is written); 4 when the
@@ -1221,7 +1245,7 @@ def incremental_scan_cmd(
     """
     from .adapters import get_adapter
     from .config import _find_config_file, _parse_env_file, user_config_dir
-    from .incremental_scan import CANDIDATE, UNVERIFIED, plan_changes, scan_engine
+    from .incremental_scan import CANDIDATE, SKIPPED, UNVERIFIED, plan_changes, scan_engine
     from .quota import parse_size
 
     _enable_json(as_json)
@@ -1239,31 +1263,41 @@ def incremental_scan_cmd(
             _fail(f"{cfg.db_type.value}: password is not set; cannot reach the server.", EXIT_FAILURE)
         try:
             adapter.check_connection()
-            names = _scan_databases(cfg, adapter, databases, every)
+            names = _scan_databases(cfg, adapter, databases)
         except (typer.Exit, SystemExit):
             raise
         except Exception as exc:  # noqa: BLE001
             _fail(f"{cfg.db_type.value}: cannot reach the server: {exc}", EXIT_FAILURE)
         results.append(scan_engine(cfg, adapter, names, override or cfg.incremental_min_size))
     if not results:
-        _fail("No configured engine can report schema sizes (only PostgreSQL can).", EXIT_USAGE)
+        _fail("No configured engine can report schema sizes.", EXIT_USAGE)
 
     rows = [d for r in results for d in r["databases"]]
+    for r in results:
+        for d in r["databases"]:
+            d["engine"] = r["engine"]  # the rows are edited in place by the schema questions
     picked = [d for d in rows if d["status"] == CANDIDATE]
     unverified = [d for d in rows if d["status"] == UNVERIFIED]
     target = (config_file or _find_config_file() or (user_config_dir() / ".backup")) if apply else None
     changes: dict[str, str] = {}
     written = False
+    if not json_enabled():
+        _print_incremental_scan(results)
     if apply and picked:
         if not target.is_file():
             _fail(f"No config file at {target}; run `fuelrod-backup init` first or pass --config.", EXIT_USAGE)
+        if not yes and not json_enabled() and _stdin_is_tty():
+            _confirm_schemas(picked)  # a database with several schemas: the user decides which are tracked
         current = _parse_env_file(target)
         changes = {
             k: v for k, v in plan_changes(results, current, _list_key_for).items() if current.get(k, "") != v
         }
-
+    if apply and not json_enabled():
+        for d in (r for r in rows if r["status"] in (UNVERIFIED, SKIPPED)):
+            what = ", ".join(d["candidate_schemas"]) if d.get("unit", "schema") == "schema" else "whole database"
+            why = "; ".join(d["problems"]) or "no schema chosen"
+            console.print(f"[yellow]Not applied:[/] {d['engine']}/{d['database']} ({what}) — {why}")
     if not json_enabled():
-        _print_incremental_scan(results)
         if changes:
             console.print(f"\n[bold]Changes for {target}:[/]")
             for key, value in changes.items():
@@ -1302,6 +1336,69 @@ def incremental_scan_cmd(
         raise typer.Exit(code=EXIT_VERIFY_FAILED)
 
 
+def _backup_dry_run(
+    config_file, db_type, databases, exclude_db, incremental_db, incremental_schema,
+    replace_within, replace, use_docker,
+) -> None:
+    """`backup --dry-run`: the plan for every configured engine (or just --db-type), nothing changed."""
+    from .adapters import get_adapter
+    from .backup_plan import plan_engine
+
+    if db_type is None:  # the preview covers every configured engine unless --db-type narrows it
+        configs = load_all_configs(config_file)
+    else:
+        configs = [_choose_cfg(config_file, db_type, interactive=False, loader=load_config)]
+    results = []
+    for cfg in configs:
+        _apply_docker_override(cfg, use_docker)
+        _apply_incremental_dbs(cfg, incremental_db, incremental_schema)
+        cfg.exclude_databases_cli = list(dict.fromkeys(exclude_db))
+        _apply_replace_window(cfg, replace_within, replace)
+        try:
+            results.append(plan_engine(cfg, get_adapter(cfg), databases or None))
+        except Exception as exc:  # noqa: BLE001 — one unreachable engine must not hide the others
+            first = str(exc).strip().splitlines()[0][:160] if str(exc).strip() else type(exc).__name__
+            results.append({
+                "engine": cfg.db_type.value, "replace_window": cfg.replace_window,
+                "problem": f"could not plan the backup: {first}", "databases": [],
+            })
+    if json_enabled():
+        emit({"command": "backup", "dry_run": True, "engines": results})
+    else:
+        _print_backup_plan(results)
+    if all(r["problem"] and not r["databases"] for r in results):
+        raise typer.Exit(code=EXIT_FAILURE)
+
+
+def _print_backup_plan(results: list[dict]) -> None:
+    from rich.table import Table
+
+    from .backup import _human_interval as _interval_text
+    from .backup_plan import EXCLUDED, FULL, INCREMENT, NOT_SELECTED, SKIP
+
+    style = {FULL: "green", INCREMENT: "cyan", SKIP: "yellow", EXCLUDED: "dim", NOT_SELECTED: "dim"}
+    for result in results:
+        window = result["replace_window"]
+        rule = f"replace window {_interval_text(window)}" if window else "replace window off"
+        console.print(f"\n[bold]{result['engine']}[/]  [dim]({rule})[/]")
+        if result.get("problem"):
+            console.print(f"  [red]{result['problem']}[/]")
+        if not result["databases"]:
+            continue
+        table = Table(show_header=True, header_style="bold")
+        for column in ("Database", "Plan", "Why", "Replaces"):
+            table.add_column(column)
+        for d in result["databases"]:
+            color = style.get(d["action"], "white")
+            gone = [n for n in d["replaces"] if not n.startswith("manifest_")]
+            table.add_row(d["database"], f"[{color}]{d['action']}[/]", d["detail"], "\n".join(gone) or "-")
+        console.print(table)
+        counts = {a: sum(1 for d in result["databases"] if d["action"] == a) for a in style}
+        console.print(
+            "  " + ", ".join(f"{n} {a}" for a, n in counts.items() if n) + "  [dim]— nothing was changed.[/]"
+        )
+
+
 def _print_incremental_scan(results: list[dict]) -> None:
     from rich.table import Table
 
@@ -1328,7 +1425,8 @@ def _print_incremental_scan(results: list[dict]) -> None:
                 if s["candidate"]:
                     verdict = f"[{color}]{d['status']}[/]" + (f"  {'; '.join(d['problems'])}" if d["problems"] else "")
                 label = d["database"] if i == 0 else ""
-                table.add_row(label, s["schema"], s["size"], verdict or "[dim]below threshold[/]")
+                name = "(whole database)" if d.get("unit") == "database" else s["schema"]
+                table.add_row(label, name, s["size"], verdict or "[dim]below threshold[/]")
         console.print(table)
 
 
@@ -1670,6 +1768,8 @@ def init_config(
     else:
         _init_single_engine(q, output, updating, existing_cfg, existing_raw)
 
+    if output.is_file():
+        _init_replace_window(q, output)
     if output.is_file() and q.confirm(
         "Configure an rclone remote to pull backups from?", default=False
     ).ask():
@@ -1687,6 +1787,32 @@ def init_config(
 # ──────────────────────────────────────────────────────────────────────────────
 #  init helpers
 # ──────────────────────────────────────────────────────────────────────────────
+
+def _init_replace_window(q, output: Path) -> None:
+    """Main wizard step: replace an earlier full backup made shortly before a new one (BACKUP_REPLACE[_WINDOW])."""
+    from .config import _parse_env_file
+    from .settings import BY_KEY
+
+    current = _parse_env_file(output) if output.is_file() else {}
+    on = current.get("BACKUP_REPLACE", "false").strip().lower() in ("true", "1", "yes", "on")
+    console.print()
+    console.rule("[bold cyan]Repeated backups[/]")
+    if not q.confirm(
+        "Replace a database's earlier full backup when a new one is made soon after it? (BACKUP_REPLACE)\n"
+        "Never touches incremental chains.",
+        default=on,
+    ).ask():
+        if "BACKUP_REPLACE" in current:
+            _update_config_keys(output, {"BACKUP_REPLACE": "false"})
+        return
+    window = _ask_setting(q, BY_KEY["BACKUP_REPLACE_WINDOW"], current.get("BACKUP_REPLACE_WINDOW"))
+    keys = {"BACKUP_REPLACE": "true"}
+    if window:
+        keys["BACKUP_REPLACE_WINDOW"] = window
+    _update_config_keys(output, keys)
+    shown = keys.get("BACKUP_REPLACE_WINDOW", "15m")
+    console.print(f"  [green]✓[/] Replacing backups made within {shown} of each other")
+
 
 def _init_generic_remote(q, output: Path, updating: bool, existing_raw: dict[str, str]) -> dict[str, str]:
     """Collect a generic rclone remote string."""
@@ -1736,6 +1862,19 @@ def _ask_setting(q, setting, current: str | None, db_lookup=None) -> str | None:
     """Prompt for one setting. Returns the normalised value, or None to leave it untouched."""
     from .settings import normalise
 
+    if setting.key == "DISABLED_ENGINES":
+        from .config import parse_disabled_engines
+        from .settings import format_db_list
+
+        try:
+            off = parse_disabled_engines(current or "")
+        except ValueError:
+            off = []
+        picked = q.checkbox(
+            "Which engines should be switched off?\n(settings stay in the file; none ticked = all enabled)",
+            choices=[q.Choice(e.value, checked=e.value in off) for e in DbType],
+        ).ask()
+        return None if picked is None else format_db_list(picked)
     if setting.kind == "jsonlist":
         return _pick_databases(q, setting, current, db_lookup)
 
