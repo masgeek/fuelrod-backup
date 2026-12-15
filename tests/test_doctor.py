@@ -230,3 +230,56 @@ class TestCheckIncremental:
         report = Report()
         doctor.check_incremental(_cfg(db_type=DbType.MARIADB, incremental=True), report)
         assert _names(report)["Binary log"] == status
+
+
+class TestCheckDestinations:
+    @staticmethod
+    def _proc(code, err=b""):
+        import subprocess
+
+        return subprocess.CompletedProcess([], code, b"", err)
+
+    @staticmethod
+    def _cfg(**kw):
+        from fuelrod_backup.config import Config
+
+        cfg = Config()
+        for k, v in kw.items():
+            setattr(cfg, k, v)
+        return cfg
+
+    def _run(self, monkeypatch, cfg, proc, **kw):
+        from fuelrod_backup import doctor
+
+        monkeypatch.setattr(doctor.shutil, "which", lambda _n: "rclone")
+        monkeypatch.setattr(doctor, "run_rclone_process", lambda args, timeout, label="": proc)
+        report = doctor.Report()
+        doctor.check_destinations(cfg, report, **kw)
+        return report
+
+    def test_no_destinations_is_a_skip(self, monkeypatch):
+        report = self._run(monkeypatch, self._cfg(), self._proc(0))
+        assert [c.status for c in report.checks] == ["skip"]
+
+    def test_reachable_destination_is_ok_and_shared_spec_is_tested_once(self, monkeypatch):
+        cfg = self._cfg(push_remote="b2:backups", pull_remote="b2:backups")
+        report = self._run(monkeypatch, cfg, self._proc(0))
+        assert len(report.checks) == 1
+        check = report.checks[0]
+        assert check.status == "ok" and "sync/push, pull" in check.name
+
+    def test_missing_folder_warns_for_push_but_fails_for_pull(self, monkeypatch):
+        push = self._run(monkeypatch, self._cfg(push_remote="b2:new"), self._proc(3))
+        assert push.checks[0].status == "warn"
+        pull = self._run(monkeypatch, self._cfg(pull_remote="b2:new"), self._proc(3))
+        assert pull.checks[0].status == "fail"
+
+    def test_auth_failure_reports_the_last_error_line(self, monkeypatch):
+        report = self._run(
+            monkeypatch, self._cfg(push_remote="gd:x"), self._proc(1, b"NOTICE: x\nCouldn't login: 403 suspended\n"),
+        )
+        assert report.checks[0].status == "fail" and "403 suspended" in report.checks[0].detail
+
+    def test_skip_connection_does_not_call_rclone(self, monkeypatch):
+        report = self._run(monkeypatch, self._cfg(push_remote="b2:x"), None, skip_connection=True)
+        assert report.checks[0].status == "skip"

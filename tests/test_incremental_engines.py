@@ -686,3 +686,37 @@ class TestKeepLast:
         f = tmp_path / ".backup"
         f.write_text("KEEP_LAST=2\n", encoding="utf-8")
         assert load_config(f).keep_last == 2
+
+
+class TestRemotesListing:
+    def test_remote_of_ignores_paths_and_drive_letters(self):
+        from fuelrod_backup.remotes import _remote_of
+
+        assert _remote_of("b2:bucket/folder") == "b2"
+        assert _remote_of("C:\\backups") == ""
+        assert _remote_of("/mnt/backups") == ""
+
+    def test_collect_merges_types_usage_and_flags_missing(self, tmp_path, monkeypatch):
+        import fuelrod_backup.remotes as rem
+
+        monkeypatch.setattr(rem, "remote_types", lambda: {"b2": "s3", "gd": "drive"})
+        monkeypatch.setattr(rem, "_names_from_rclone", lambda _bin: ["b2", "gd"])
+        cfg = _cfg(tmp_path, DbType.POSTGRES)
+        cfg.push_remote = "b2:backups"
+        cfg.pull_remote = "ghost:"
+        cfg.s3_remote = "b2"
+
+        remotes, source = rem.collect(cfg, "rclone")
+
+        by = {r.name: r for r in remotes}
+        assert by["b2"].type == "s3" and by["b2"].used_by == ["PUSH_REMOTE", "S3_REMOTE"]
+        assert by["gd"].used_by == []
+        assert by["ghost"].type == "missing" and by["ghost"].used_by == ["PULL_REMOTE"]
+        assert source == "rclone listremotes"
+
+    def test_falls_back_to_the_config_file_without_rclone(self, tmp_path, monkeypatch):
+        import fuelrod_backup.remotes as rem
+
+        monkeypatch.setattr(rem, "remote_types", lambda: {"gd": "drive"})
+        remotes, source = rem.collect(_cfg(tmp_path, DbType.POSTGRES), None)
+        assert [r.name for r in remotes] == ["gd"] and source.startswith("config file")
