@@ -3629,7 +3629,10 @@ def pull_cmd(
 
 @app.command("move-schema")
 def move_schema_cmd(
-        schema: Annotated[str, typer.Argument(help="Schema to move, e.g. workflow.")],
+        schema: Annotated[
+            str | None,
+            typer.Argument(help="Schema to move, e.g. workflow (picked from a list when omitted)."),
+        ] = None,
         source: Annotated[
             str | None,
             typer.Option("--from-db", "--from", help="Database the schema is in (asked when omitted)."),
@@ -3650,6 +3653,14 @@ def move_schema_cmd(
                      "outside the schema depend on it). Default: keep it.",
             ),
         ] = False,
+        new_name: Annotated[
+            str | None,
+            typer.Option(
+                "--rename-to", "--as",
+                help="Name the schema gets in the target database (e.g. workflow -> public). An empty schema of "
+                     "that name there (a fresh database's public) is replaced.",
+            ),
+        ] = None,
         resume: Annotated[
             bool,
             typer.Option(
@@ -3672,8 +3683,9 @@ def move_schema_cmd(
 ) -> None:
     """Move a PostgreSQL schema to another database on the same server (copy, verify, then optionally drop).
 
-    A safety dump of the schema is written first; the source is only dropped after every table's row count matches
-    the copy, and only with --drop-source (or by typing the schema name when asked).
+    On a terminal, anything not given is asked for: source database, schema (listed with sizes), target database
+    (or a new one), whether to keep or drop the source afterwards, and a confirmation after the plan is shown.
+    A safety dump is written first; the source is only dropped after every table's row count matches the copy.
     """
     from .adapters import get_adapter
     from .lock import LockError, run_lock
@@ -3688,28 +3700,56 @@ def move_schema_cmd(
         databases = adapter.list_databases()
     except Exception as exc:  # noqa: BLE001
         _fail(f"Cannot reach PostgreSQL: {exc}", EXIT_FAILURE)
-    if (source is None or target is None) and not interactive:
-        _fail("Give --from-db and --to-db (they are only asked for on a terminal).", EXIT_USAGE)
+    if (schema is None or source is None or target is None) and not interactive:
+        _fail("Give the schema, --from-db and --to-db (they are only asked for on a terminal).", EXIT_USAGE)
     if drop_source and not (yes or interactive):
         _fail("--drop-source needs --yes when there is no terminal.", EXIT_USAGE)
+    ask_drop = interactive and not drop_source and not dry_run
     if interactive:
         from . import prompt as q
+        from .fileutil import human_size
 
         if source is None:
-            source = q.select(f"Move {schema} out of which database?", choices=databases).ask()
-        if target is None and source:
+            source = q.select("Move a schema out of which database?", choices=databases).ask()
+        if source and schema is None:
+            sizes = adapter._runner.schema_sizes(source)
+            if not sizes:
+                _fail(f"{source} has no user schemas to move.", EXIT_FAILURE)
+            schema = q.select(
+                f"Which schema in {source}?",
+                choices=[q.Choice(f"{name}  ({human_size(size)})", value=name) for name, size in sorted(sizes.items())],
+            ).ask()
+        if target is None and source and schema:
             others = [d for d in databases if d != source]
             picked = q.select(
-                "Move it to which database?",
+                f"Move {source}.{schema} to which database?",
                 choices=[*others, q.Choice("(a new database…)", value="")],
             ).ask()
             if picked == "":
                 picked = q.text("Name of the new database:").ask()
                 create_db = bool(picked)
             target = picked
-        if not source or not target:
+        if not (source and schema and target):
             console.print("[yellow]Aborted: nothing was changed.[/]")
             raise typer.Exit(code=EXIT_ABORTED)
+        if new_name is None:
+            answer = q.text(f"Schema name in {target}? (Enter keeps '{schema}', or type e.g. public)", default="").ask()
+            if answer is None:
+                console.print("[yellow]Aborted: nothing was changed.[/]")
+                raise typer.Exit(code=EXIT_ABORTED)
+            new_name = answer.strip() or None
+        if ask_drop:
+            choice = q.select(
+                "After the copy is verified, what happens to the original?",
+                choices=[
+                    q.Choice("Keep it (safe; remove it later)", value=False),
+                    q.Choice("Drop it from the source database", value=True),
+                ],
+            ).ask()
+            if choice is None:
+                console.print("[yellow]Aborted: nothing was changed.[/]")
+                raise typer.Exit(code=EXIT_ABORTED)
+            drop_source = choice
 
     def say(message: str) -> None:
         if not json_enabled():
@@ -3734,8 +3774,8 @@ def move_schema_cmd(
         with run_lock(cfg.base_dir, "postgres", "move-schema"):
             rep = move_schema(
                 cfg, adapter, Ops(adapter._runner), schema, source, target,
-                create_db=create_db, drop_source=drop_source or interactive, keep_owner=keep_owner, dry_run=dry_run,
-                resume=resume,
+                create_db=create_db, drop_source=drop_source, keep_owner=keep_owner, dry_run=dry_run,
+                resume=resume, new_name=new_name if new_name != schema else None,
                 confirm_copy=confirm_copy, confirm_drop=confirm_drop if (interactive or drop_source) else None, say=say,
             )
     except LockError as exc:
@@ -3758,7 +3798,8 @@ def move_schema_cmd(
         console.print("  [dim]Dry run: nothing was changed.[/]")
         return
     console.print(
-        f"\n[green]✓[/] {schema}: {len(rep.tables)} table(s), {sum(rep.tables.values())} row(s) copied from "
+        f"\n[green]✓[/] {schema}{' → ' + rep.target_schema if rep.target_schema not in ('', schema) else ''}: "
+        f"{len(rep.tables)} table(s), {sum(rep.tables.values())} row(s) copied from "
         f"{source} to {target} and verified."
     )
     console.print(f"  Safety dump: {rep.safety_dump}")
@@ -3766,6 +3807,7 @@ def move_schema_cmd(
         f"  [green]{source}.{schema} was dropped.[/]" if rep.dropped_source
         else f"  [yellow]{source}.{schema} was kept.[/] Remove it later with: fuelrod-backup move-schema {schema} "
         f"--from-db {source} --to-db {target} --resume --drop-source"
+        + (f" --rename-to {new_name}" if new_name and new_name != schema else "")
     )
     for w in rep.warnings:
         console.print(f"  [yellow]![/] {w}")
@@ -3777,7 +3819,9 @@ def move_schema_cmd(
 def _print_move_plan(rep) -> None:
     from rich.table import Table
 
-    console.print(f"\n[bold]Move schema[/] {rep.schema}:  {rep.source} → {rep.target}")
+    final = rep.target_schema or rep.schema
+    renamed = f" (as {final})" if final != rep.schema else ""
+    console.print(f"\n[bold]Move schema[/] {rep.schema}:  {rep.source} → {rep.target}{renamed}")
     if rep.tables:
         table = Table(show_header=True, header_style="bold")
         table.add_column("Table")
