@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from fuelrod_backup import pull, storage
+from fuelrod_backup.commands import init_prompts
 from fuelrod_backup.config import Config, _load_pull
 from fuelrod_backup.storage import run_sync
 from tests.conftest import patch_rclone
@@ -123,7 +124,6 @@ class TestPushRemote:
         assert calls == ["s3:bucket/x"]
 
     def test_push_init_saves_push_remote_only(self, tmp_path, monkeypatch):
-        import fuelrod_backup.cli as cli_mod
 
         monkeypatch.setattr("fuelrod_backup.storage.rclone_available", lambda: False)
         out = tmp_path / ".backup"
@@ -144,7 +144,7 @@ class TestPushRemote:
                         return False
                 return A()
 
-        cli_mod._save_remote_target(Q(), out, "PUSH")
+        init_prompts._save_remote_target(Q(), out, "PUSH")
         text = out.read_text()
         assert "PUSH_REMOTE=offsite:incoming" in text and "PULL_REMOTE=src:out" in text
 
