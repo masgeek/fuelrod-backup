@@ -2252,7 +2252,7 @@ class TestWalPrune:
         folder = self._archive(tmp_path, [30, 20, 1])
         cfg = _cfg(tmp_path / "bk", DbType.POSTGRES)
         cfg.wal_archive_dir = str(folder)
-        monkeypatch.setattr(cli, "load_config", lambda *a, **k: cfg)
+        monkeypatch.setattr("fuelrod_backup.commands.maintenance.load_config", lambda *a, **k: cfg)
         result = CliRunner().invoke(cli.app, ["wal-prune", "--dry-run"])
         assert result.exit_code == 0, result.output
         assert "Would remove" in result.output and len(list(folder.iterdir())) == 3

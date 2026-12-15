@@ -148,7 +148,7 @@ class TestExecCommand:
             cronitor, "ping", lambda api_key, key, state, **kw: pings.append((state, key, kw)) or None,
         )
         cfg = SimpleNamespace(cronitor_api_key="KEY", cronitor_url="https://x.example")
-        monkeypatch.setattr(cli_mod, "load_config", lambda *a, **k: cfg)
+        monkeypatch.setattr("fuelrod_backup.commands.maintenance.load_config", lambda *a, **k: cfg)
         state = {"code": 0}
 
         def fake_run(cmd, **kw):
