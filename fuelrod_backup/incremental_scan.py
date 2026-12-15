@@ -32,6 +32,8 @@ class DbScan:
     schemas: list[SchemaRow] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)
     unit: str = "schema"  # "database" for engines whose increments cover the whole database (MariaDB, SQL Server)
+    applied: bool = False  # incremental backups are already switched on for this database in the current config
+    tracked: list[str] = field(default_factory=list)  # PostgreSQL: the schemas those increments follow (empty = all)
 
     @property
     def candidates(self) -> list[str]:
@@ -45,6 +47,7 @@ class DbScan:
         return {
             "database": self.database, "status": self.status, "unit": self.unit, "candidate_schemas": self.candidates,
             "schemas": [s.to_dict() for s in self.schemas], "problems": self.problems,
+            "applied": self.applied, "tracked_schemas": self.tracked,
         }
 
 
@@ -105,12 +108,27 @@ def scan_engine(cfg: Config, adapter: DbAdapter, databases: list[str], min_bytes
         ok = False
         prereqs.append({"status": "fail", "message": "this engine has no incremental backups", "hint": ""})
     failed = [p["message"] for p in prereqs if p["status"] != "ok"]
+    rows = []
+    for db in databases:
+        row = scan_database(cfg, adapter, db, min_bytes, ok, failed)
+        row.applied = is_applied(cfg, adapter, db)
+        if row.applied and row.unit == "schema":
+            row.tracked = list(cfg.incremental_schema_map.get(db) or cfg.incremental_schemas)
+        rows.append(row.to_dict())
     return {
         "engine": cfg.db_type.value,
         "min_size": min_bytes,
         "prerequisites": prereqs,
-        "databases": [scan_database(cfg, adapter, db, min_bytes, ok, failed).to_dict() for db in databases],
+        "databases": rows,
     }
+
+
+def is_applied(cfg: Config, adapter: DbAdapter, database: str) -> bool:
+    """Incremental is on for *database* now: INCREMENTAL, a capable engine, and listed (or the list is empty)."""
+    return bool(
+        cfg.incremental and adapter.supports_incremental
+        and (not cfg.incremental_databases or database in cfg.incremental_databases)
+    )
 
 
 def plan_changes(results: list[dict], raw: dict[str, str], list_key) -> dict[str, str]:
