@@ -487,7 +487,7 @@ def check_incremental_chains(cfg: Config, report: Report, *, skip_connection: bo
     status = {READY: "ok", NEEDS_FULL: "warn", BLOCKED: "fail", EXCLUDED: "skip", DISABLED: "skip"}
     hint = {
         NEEDS_FULL: "Fine: the next backup takes a full dump to start a new chain.",
-        BLOCKED: "Every backup of this database is a full dump until this is fixed (see `incremental-check`).",
+        BLOCKED: "Every backup of this database is a full dump until this is fixed (see `incremental check`).",
     }
     skipped = [r["database"] for r in result["databases"] if r["status"] in (EXCLUDED, DISABLED)]
     if skipped:  # one row for all of them: a long list of "excluded" lines hides the ones that matter

@@ -154,6 +154,22 @@ def backup(
             list[str],
             typer.Option("--schema", "-s", help="Schemas to back up (repeatable). Only applies to supported engines."),
         ] = [],
+        replace_within: Annotated[
+            str | None,
+            typer.Option(
+                "--replace-within",
+                help="Interval such as 15m, 90s or 2h: replace this database's earlier full backups made less "
+                     "than this long ago (default: BACKUP_REPLACE_WINDOW; 0 = off). Never touches incremental chains.",
+            ),
+        ] = None,
+        replace: Annotated[
+            bool | None,
+            typer.Option(
+                "--replace/--no-replace",
+                help="Replace earlier full backups made within BACKUP_REPLACE_WINDOW (default 15m); overrides "
+                     "BACKUP_REPLACE.",
+            ),
+        ] = None,
         exclude_db: Annotated[
             list[str],
             typer.Option(
@@ -198,6 +214,7 @@ def backup(
             _apply_docker_override(cfg, use_docker)
             _apply_incremental_dbs(cfg, incremental_db, incremental_schema)
             cfg.exclude_databases_cli = list(dict.fromkeys(exclude_db))
+            _apply_replace_window(cfg, replace_within, replace)
         if encrypt is not None:
             for c in configs:
                 c.encrypt = encrypt
@@ -215,6 +232,7 @@ def backup(
     _apply_docker_override(cfg, use_docker)
     _apply_incremental_dbs(cfg, incremental_db, incremental_schema)
     cfg.exclude_databases_cli = list(dict.fromkeys(exclude_db))
+    _apply_replace_window(cfg, replace_within, replace)
     if encrypt is not None:
         cfg.encrypt = encrypt
     run_backup(
@@ -430,6 +448,21 @@ def restore(
         force=force,
         safety_dump=safety_dump,
     )
+
+
+def _apply_replace_window(cfg, within: str | None, replace: bool | None) -> None:
+    """--replace / --no-replace / --replace-within DURATION: how recent an earlier full backup must be to go."""
+    from .config import DEFAULT_REPLACE_WINDOW, parse_duration
+
+    try:
+        if replace is False:
+            cfg.replace_window = 0
+        elif within is not None:
+            cfg.replace_window = parse_duration(within)
+        elif replace and not cfg.replace_window:
+            cfg.replace_window = parse_duration(DEFAULT_REPLACE_WINDOW)
+    except ValueError as exc:
+        _fail(f"--replace-within: {exc}", EXIT_USAGE)
 
 
 def _apply_incremental_dbs(cfg, names: list[str], schemas: list[str] | None = None) -> None:
@@ -1055,7 +1088,7 @@ def doctor(
         raise typer.Exit(code=code)
 
 
-@app.command("incremental-check")
+@app.command("incremental-check", hidden=True, help="Alias of `incremental check`.")
 def incremental_check_cmd(
         databases: Annotated[
             list[str],
@@ -1107,6 +1140,156 @@ def incremental_check_cmd(
         _print_incremental_check(results)
     if failing:
         raise typer.Exit(code=EXIT_VERIFY_FAILED)
+
+
+def _stdin_is_tty() -> bool:
+    return sys.stdin.isatty()
+
+
+@app.command("incremental-scan", hidden=True, help="Alias of `incremental scan`.")
+def incremental_scan_cmd(
+        databases: Annotated[
+            list[str],
+            typer.Option("--db", "-d", help="Database(s) to scan (repeatable). Default: BACKUP_DATABASES, else all."),
+        ] = [],
+        min_size: Annotated[
+            str | None,
+            typer.Option("--min-size", help="Schemas at least this big are candidates, e.g. 400M or 2G "
+                                           "(default: INCREMENTAL_MIN_SIZE, 400M)."),
+        ] = None,
+        apply: Annotated[
+            bool,
+            typer.Option("--apply", help="Switch incremental backups on for the verified candidates "
+                                         "(config file: INCREMENTAL, INCREMENTAL_DATABASES, INCREMENTAL_DB_SCHEMAS)."),
+        ] = False,
+        yes: Annotated[bool, typer.Option("--yes", "-y", help="With --apply: do not ask for confirmation.")] = False,
+        db_type: Annotated[str | None, _DB_TYPE_OPT] = None,
+        as_json: Annotated[bool, _JSON_OPT] = False,
+        config_file: Annotated[Path | None, _CONFIG_OPT] = None,
+) -> None:
+    """Find the schemas big enough to deserve incremental backups, verify them, and optionally switch them on.
+
+    Sizes every user schema (PostgreSQL) and marks those at or above --min-size (default 400M) as candidates.
+    Each candidate database is then verified: the server prerequisites hold (track_counts), nothing blocks
+    incremental backups, and the big schemas have tables with change counters. With --apply the verified candidates
+    are written to the config file: INCREMENTAL=true, the database added to INCREMENTAL_DATABASES, and its big
+    schemas to INCREMENTAL_DB_SCHEMAS. Existing entries are kept. The first backup after that is a full dump.
+
+    Exit 3 with --apply when there are candidates but none could be verified (nothing is written); 4 when the
+    confirmation is declined. Without --yes, --apply needs a terminal.
+    """
+    from .adapters import get_adapter
+    from .backup import _resolve_databases
+    from .config import _find_config_file, _parse_env_file, user_config_dir
+    from .incremental_scan import CANDIDATE, UNVERIFIED, plan_changes, scan_engine
+    from .quota import parse_size
+
+    _enable_json(as_json)
+    _validate_db_type(db_type)
+    try:
+        override = parse_size(min_size) if min_size else None
+    except ValueError as exc:
+        _fail(f"--min-size: {exc}", EXIT_USAGE)
+    results: list[dict] = []
+    for cfg in _engine_cfgs(config_file, db_type):
+        adapter = get_adapter(cfg)
+        if not adapter.supports_schema_sizes:
+            continue
+        if not cfg.password:
+            _fail(f"{cfg.db_type.value}: password is not set; cannot reach the server.", EXIT_FAILURE)
+        try:
+            adapter.check_connection()
+            names, problem = _resolve_databases(list(databases) or None, cfg, adapter)
+        except Exception as exc:  # noqa: BLE001
+            _fail(f"{cfg.db_type.value}: cannot reach the server: {exc}", EXIT_FAILURE)
+        if problem:
+            _fail(f"{cfg.db_type.value}: {problem}", EXIT_FAILURE)
+        results.append(scan_engine(cfg, adapter, names, override or cfg.incremental_min_size))
+    if not results:
+        _fail("No configured engine can report schema sizes (only PostgreSQL can).", EXIT_USAGE)
+
+    rows = [d for r in results for d in r["databases"]]
+    picked = [d for d in rows if d["status"] == CANDIDATE]
+    unverified = [d for d in rows if d["status"] == UNVERIFIED]
+    target = (config_file or _find_config_file() or (user_config_dir() / ".backup")) if apply else None
+    changes: dict[str, str] = {}
+    written = False
+    if apply and picked:
+        if not target.is_file():
+            _fail(f"No config file at {target}; run `fuelrod-backup init` first or pass --config.", EXIT_USAGE)
+        current = _parse_env_file(target)
+        changes = {
+            k: v for k, v in plan_changes(results, current, _list_key_for).items() if current.get(k, "") != v
+        }
+
+    if not json_enabled():
+        _print_incremental_scan(results)
+        if changes:
+            console.print(f"\n[bold]Changes for {target}:[/]")
+            for key, value in changes.items():
+                console.print(f"  {key}={value or '(removed)'}")
+    if changes:
+        if not yes:
+            if json_enabled() or not _stdin_is_tty():
+                _fail("--apply needs --yes when there is no terminal.", EXIT_USAGE)
+            if not typer.confirm("Write these settings?", default=False):
+                console.print("[yellow]Aborted: nothing was written.[/]")
+                raise typer.Exit(code=EXIT_ABORTED)
+        import shutil
+
+        shutil.copy2(target, target.with_name(target.name + ".bak"))  # an unattended edit keeps the previous file
+        _update_config_keys(
+            target, {k: v for k, v in changes.items() if v},
+            remove={k for k, v in changes.items() if not v},
+        )
+        written = True
+    failed = apply and bool(unverified) and not picked
+    if json_enabled():
+        emit({
+            "command": "incremental-scan", "status": "fail" if failed else "ok", "engines": results,
+            "applied": written, "config": str(target) if target else None, "changes": changes,
+        })
+    else:
+        if written:
+            console.print(f"\n[green]✓ Config updated: {target}[/]  The next backup of these databases is a full dump.")
+        elif apply and not picked and not unverified:
+            console.print("\n[dim]Nothing to apply: no schema reaches the threshold.[/]")
+        elif apply and picked:
+            console.print("\n[dim]Already configured: the config file needs no changes.[/]")
+        elif not apply and picked:
+            console.print("\n[dim]Run again with --apply to switch these on.[/]")
+    if failed:
+        raise typer.Exit(code=EXIT_VERIFY_FAILED)
+
+
+def _print_incremental_scan(results: list[dict]) -> None:
+    from rich.table import Table
+
+    from .fileutil import human_size
+    from .incremental_scan import BELOW, CANDIDATE, UNVERIFIED
+
+    style = {CANDIDATE: "green", UNVERIFIED: "red", BELOW: "dim"}
+    for result in results:
+        console.print(
+            f"\n[bold]{result['engine']}[/]  schemas of at least {human_size(result['min_size'])} are candidates"
+        )
+        for p in result["prerequisites"]:
+            mark = "[green]✓[/]" if p["status"] == "ok" else "[red]✗[/]"
+            console.print(f"  {mark} {p['message']}" + (f"  [dim]{p['hint']}[/]" if p["hint"] else ""))
+        table = Table(show_header=True, header_style="bold")
+        for column in ("Database", "Schema", "Size", "Verdict"):
+            table.add_column(column)
+        for d in result["databases"]:
+            color = style.get(d["status"], "white")
+            if not d["schemas"]:
+                table.add_row(d["database"], "-", "-", f"[{color}]{d['status']}[/]  {'; '.join(d['problems'])}")
+            for i, s in enumerate(d["schemas"]):
+                verdict = ""
+                if s["candidate"]:
+                    verdict = f"[{color}]{d['status']}[/]" + (f"  {'; '.join(d['problems'])}" if d["problems"] else "")
+                label = d["database"] if i == 0 else ""
+                table.add_row(label, s["schema"], s["size"], verdict or "[dim]below threshold[/]")
+        console.print(table)
 
 
 def _print_incremental_check(results: list[dict]) -> None:
@@ -2363,7 +2546,7 @@ def incremental_init(
     output = output.resolve()
     _run_advanced(
         q, output, ["backup"],
-        only_keys={"INCREMENTAL", "INCREMENTAL_KEEP", "MYSQL_BINLOG_CMD"}, db_type=db_type,
+        only_keys={"INCREMENTAL", "INCREMENTAL_KEEP", "INCREMENTAL_MIN_SIZE", "MYSQL_BINLOG_CMD"}, db_type=db_type,
     )
     _configure_engine_lists(q, output, "INCREMENTAL_DATABASES", db_type)
     _configure_incremental_schemas(q, output, db_type)
@@ -3364,6 +3547,13 @@ def sync_cmd(
 
 
 app.command("push", help="Upload backups to an rclone remote (alias of sync).")(sync_cmd)
+
+# `incremental check` / `incremental scan`, with `inc` as the short form. The old hyphenated names keep working.
+incremental_app = typer.Typer(help="Find, verify and check databases for incremental backups.", no_args_is_help=True)
+incremental_app.command("check")(incremental_check_cmd)
+incremental_app.command("scan")(incremental_scan_cmd)
+app.add_typer(incremental_app, name="incremental")
+app.add_typer(incremental_app, name="inc", hidden=True)
 
 # Short command aliases (hidden from --help; same function, same options).
 COMMAND_ALIASES: dict[str, str] = {"bk": "backup", "rs": "restore", "ls": "list"}

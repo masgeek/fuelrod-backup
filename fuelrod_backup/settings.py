@@ -68,6 +68,12 @@ def _check_ratio(value: str) -> None:
         raise ValueError("must be 0 or more")
 
 
+def _check_duration(value: str) -> None:
+    from .config import parse_duration
+
+    parse_duration(value)
+
+
 def _check_dump_level(value: str) -> None:
     if value.strip() and not (value.strip().isdigit() and 0 <= int(value.strip()) <= 9):
         raise ValueError("expected a number from 0 to 9, or blank")
@@ -131,6 +137,12 @@ SETTINGS: tuple[Setting, ...] = (
     S("MSSQL_BACKUP_DIR", "core", "text", "/var/opt/mssql/backups", "SQL Server backup directory inside the container"),
 
     # ── storage ──
+    S("BACKUP_REPLACE", "storage", "bool", "false",
+      "Replace a database's earlier full backup when a new one is made within BACKUP_REPLACE_WINDOW of it "
+      "(off by default). Never touches incremental chains; the old file goes only after the new one is complete"),
+    S("BACKUP_REPLACE_WINDOW", "storage", "text", "15m",
+      "How recent an earlier full backup must be to be replaced: 15m, 90s, 2h or 1d (max 1d)",
+      depends_on=("BACKUP_REPLACE", "true"), validate=_check_duration),
     S("KEEP_LAST", "storage", "int", "0",
       "Keep only the newest N backups per database and delete the rest, synced or not "
       "(overrides KEEP_DAYS and RETENTION; 0 = off)", minimum=0),
@@ -142,6 +154,9 @@ SETTINGS: tuple[Setting, ...] = (
     # ── backup behaviour ──
     S("INCREMENTAL", "backup", "bool", "false",
       "Incremental backups (PostgreSQL: changed tables; MSSQL: differential; MariaDB: binary log)"),
+    S("INCREMENTAL_MIN_SIZE", "backup", "size", "400M",
+      "PostgreSQL schemas at least this big are suggested for incremental backups by `incremental scan` "
+      "(e.g. 400M, 2G)", depends_on=("INCREMENTAL", "true"), validate=_check_size),
     S("INCREMENTAL_KEEP", "backup", "int", "5", "Incremental dumps to keep per base", minimum=1,
       depends_on=("INCREMENTAL", "true")),
     S("BACKUP_EXCLUDE_DATABASES", "backup", "jsonlist", "",
@@ -297,6 +312,7 @@ INIT_COMMANDS: dict[str, tuple[str, tuple[str, ...]]] = {
     )),
     "storage": ("Backup folder, compression and retention", (
         "BASE_DIR", "COMPRESS_FILE", "MANIFEST", "KEEP_DAYS", "KEEP_LAST", "RETENTION",
+        "BACKUP_REPLACE", "BACKUP_REPLACE_WINDOW",
     )),
     "backup": ("Backup hooks and size warning", ("SIZE_WARN_RATIO", "PRE_BACKUP_HOOK", "POST_BACKUP_HOOK")),
     "encryption": ("Encryption at rest", tuple(s.key for s in SETTINGS if s.group == "encryption")),

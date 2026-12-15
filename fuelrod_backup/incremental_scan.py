@@ -1,0 +1,140 @@
+"""Find the schemas worth backing up incrementally (big ones), verify they can be, and plan the config changes."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from .adapters.base import DbAdapter
+from .config import Config
+from .fileutil import human_size
+
+CANDIDATE = "candidate"        # big enough and verified: safe to switch on
+UNVERIFIED = "unverified"      # big enough, but incremental backups cannot work yet (reason given)
+BELOW = "below-threshold"      # no schema reaches the threshold
+UNSUPPORTED = "unsupported"    # this engine cannot report schema sizes
+
+
+@dataclass
+class SchemaRow:
+    name: str
+    size: int
+    big: bool
+
+    def to_dict(self) -> dict:
+        return {"schema": self.name, "bytes": self.size, "size": human_size(self.size), "candidate": self.big}
+
+
+@dataclass
+class DbScan:
+    database: str
+    status: str
+    schemas: list[SchemaRow] = field(default_factory=list)
+    problems: list[str] = field(default_factory=list)
+
+    @property
+    def candidates(self) -> list[str]:
+        return [s.name for s in self.schemas if s.big]
+
+    @property
+    def all_schemas(self) -> list[str]:
+        return [s.name for s in self.schemas]
+
+    def to_dict(self) -> dict:
+        return {
+            "database": self.database, "status": self.status, "candidate_schemas": self.candidates,
+            "schemas": [s.to_dict() for s in self.schemas], "problems": self.problems,
+        }
+
+
+def scan_database(
+    cfg: Config, adapter: DbAdapter, database: str, min_bytes: int, prerequisites_ok: bool,
+) -> DbScan:
+    """Size every schema of *database*; for the big ones, check that increments can really be taken."""
+    if not adapter.supports_schema_sizes:
+        return DbScan(database, UNSUPPORTED, problems=[f"{cfg.db_type.value} cannot report schema sizes"])
+    try:
+        sizes = adapter.schema_sizes(database)
+    except Exception as exc:  # noqa: BLE001 — report it per database instead of aborting the whole scan
+        return DbScan(database, UNVERIFIED, problems=[f"could not read schema sizes: {exc}"])
+    rows = [SchemaRow(name, size, size >= min_bytes) for name, size in sizes.items()]
+    result = DbScan(database, BELOW, rows)
+    if not result.candidates:
+        return result
+
+    problems: list[str] = []
+    if not prerequisites_ok:
+        problems.append("a server prerequisite for incremental backups is missing (see the checks above)")
+    blocker = adapter.incremental_blocker(database)
+    if blocker:
+        problems.append(blocker)
+    if not problems:
+        try:
+            wanted = set(result.candidates)
+            tracked = [t for t in adapter.table_change_signature(database) if t.split(".", 1)[0] in wanted]
+        except Exception as exc:  # noqa: BLE001
+            problems.append(f"could not read table change counters: {exc}")
+        else:
+            if not tracked:
+                problems.append("no table in the big schemas has change counters yet (empty, or statistics reset)")
+    result.problems = problems
+    result.status = UNVERIFIED if problems else CANDIDATE
+    return result
+
+
+def scan_engine(cfg: Config, adapter: DbAdapter, databases: list[str], min_bytes: int) -> dict:
+    """Prerequisites of the engine plus a scan row per database."""
+    prereqs: list[dict] = []
+    ok = True
+    if adapter.supports_incremental:
+        try:
+            for status, message, hint in adapter.incremental_prerequisites():
+                prereqs.append({"status": status, "message": message, "hint": hint})
+                ok = ok and status == "ok"
+        except Exception as exc:  # noqa: BLE001
+            prereqs.append({"status": "fail", "message": f"could not check prerequisites: {exc}", "hint": ""})
+            ok = False
+    else:
+        ok = False
+        prereqs.append({"status": "fail", "message": "this engine has no incremental backups", "hint": ""})
+    return {
+        "engine": cfg.db_type.value,
+        "min_size": min_bytes,
+        "prerequisites": prereqs,
+        "databases": [scan_database(cfg, adapter, db, min_bytes, ok).to_dict() for db in databases],
+    }
+
+
+def plan_changes(results: list[dict], raw: dict[str, str], list_key) -> dict[str, str]:
+    """
+    The config keys to write for every verified candidate: INCREMENTAL on, the database added to the engine's
+    INCREMENTAL_DATABASES, and its big schemas recorded in INCREMENTAL_DB_SCHEMAS (only when they are a strict
+    subset of the database's schemas — tracking all of them needs no entry). Existing entries are kept.
+    """
+    import json
+
+    from .config import parse_db_list, parse_schema_map
+
+    changes: dict[str, str] = {}
+    schema_map = parse_schema_map(raw.get("INCREMENTAL_DB_SCHEMAS", ""))
+    schema_changed = False
+    for result in results:
+        picked = [d for d in result["databases"] if d["status"] == CANDIDATE]
+        if not picked:
+            continue
+        changes["INCREMENTAL"] = "true"
+        key = list_key(result["engine"], "INCREMENTAL_DATABASES", raw)
+        names = parse_db_list(changes.get(key, raw.get(key, "")))
+        for entry in picked:
+            if entry["database"] not in names:
+                names.append(entry["database"])
+            every = {s["schema"] for s in entry["schemas"]}
+            if set(entry["candidate_schemas"]) < every:
+                schema_map[entry["database"]] = list(entry["candidate_schemas"])
+                schema_changed = True
+            elif entry["database"] in schema_map:
+                del schema_map[entry["database"]]
+                schema_changed = True
+        changes[key] = json.dumps(names, separators=(",", ":"))
+    if schema_changed:
+        changes["INCREMENTAL_DB_SCHEMAS"] = json.dumps(schema_map, separators=(",", ":")) if schema_map else ""
+    return changes

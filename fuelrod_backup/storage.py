@@ -337,6 +337,8 @@ def _collect_files(base_dir: Path, patterns: list[str]) -> list[Path]:
         for f in base_dir.rglob(pattern):
             if f.name == "manifest.json" and f.parent == base_dir:
                 continue  # the index is regenerated at the destination, not copied as a backup
+            if f.name == ".pushed.json" and f.parent == base_dir:
+                continue  # the local push ledger never leaves this machine
             if f.is_file() and f not in seen:
                 seen.add(f)
                 result.append(f)
@@ -354,7 +356,7 @@ def _mtime(f) -> float:
     return f.mtime if hasattr(f, "mtime") else f.stat().st_mtime
 
 
-def select_latest(files: list, latest: int) -> list:
+def select_latest(files: list, latest: int, chain: dict | None = None) -> list:
     """
     Keep only the newest *latest* backups of each database folder.
 
@@ -363,6 +365,10 @@ def select_latest(files: list, latest: int) -> list:
     increment is useless without them), so a database backed up incrementally is the exception to
     "newest N". Other files (state sidecars, notes) are not kept. Works on local ``Path`` objects and on
     remote listings (``.mtime`` attribute).
+
+    *chain* is the destination manifest's record of this folder's live chain (``{"files": [base, increments…]}``).
+    When a chosen backup belongs to it, exactly those files are used instead of inferring the chain from
+    modification times, which some remotes do not preserve.
     """
     if latest <= 0:
         return list(files)
@@ -387,6 +393,11 @@ def select_latest(files: list, latest: int) -> list:
             floor = _mtime(base[0]) if base else oldest
             between = [f for f in artifacts if "_inc." in f.name and floor < _mtime(f) <= newest]
             chosen = sorted({*chosen, *base, *between}, key=order)
+        names = set(chain.get("files", [])) if chain else set()
+        if names and any(f.name in names for f in chosen):
+            chosen = sorted(
+                {*(f for f in chosen if "_inc." not in f.name), *(f for f in artifacts if f.name in names)}, key=order,
+            )
         kept.extend(chosen)
         for manifest in (f for f in group if f.name.startswith("manifest_") and f.name.endswith(".txt")):
             stamp = manifest.name[len("manifest_"):-len(".txt")]
@@ -413,14 +424,55 @@ def _refresh_local_manifest(base_dir: Path) -> None:
         warn(f"could not update manifest.json: {exc}")
 
 
-def _refresh_destination_manifest(remote_path: str, extra: list[str]) -> None:
+def _refresh_destination_manifest(remote_path: str, extra: list[str], chains: dict | None = None) -> None:
     """List the destination once and publish manifest.json there so `pull` never has to traverse it."""
     from .manifest import refresh_remote
 
     try:
-        refresh_remote(remote_path, extra)
+        refresh_remote(remote_path, extra, chains)
     except StorageError as exc:
         warn(f"could not update the manifest on {remote_path}: {exc}")
+
+
+def _rel(base_dir: Path, f: Path) -> str:
+    return f.relative_to(base_dir).as_posix()
+
+
+def _confirmed_pushed(base_dir: Path, f: Path, destinations: list[str]) -> bool:
+    """The push ledger says *f* (at its current size) reached every one of *destinations*."""
+    from . import pushed
+
+    try:
+        size = f.stat().st_size
+    except OSError:
+        return False
+    rel = _rel(Path(base_dir), f)
+    return all(pushed.is_pushed(Path(base_dir), rel, size, d) for d in destinations)
+
+
+def _record_push(base_dir: Path, remote_path: str, files: list[Path], extra: list[str]) -> None:
+    """After a successful upload: note the files in the ledger and put each database's chain state next to them."""
+    from . import pushed
+    from .chains import upload_states
+
+    pairs = []
+    for f in files:
+        try:
+            pairs.append((_rel(base_dir, f), f.stat().st_size))
+        except OSError:
+            continue
+    if not pairs:
+        return
+    try:
+        pushed.record(base_dir, remote_path, pairs)
+    except OSError as exc:
+        warn(f"could not update the push ledger: {exc}")
+        return
+    keys = {"/".join(rel.split("/")[:2]) for rel, _size in pairs if rel.count("/") >= 2}
+    try:
+        upload_states(base_dir, remote_path, extra, keys)
+    except (OSError, StorageError) as exc:
+        warn(f"could not upload the incremental state files: {exc}")
 
 
 def _upload(base_dir: Path, remote_path: str, transfer_args: list[str], count: int) -> None:
@@ -713,6 +765,7 @@ def _sync_one(
         finally:
             if files_from is not None:
                 files_from.unlink(missing_ok=True)
+        _record_push(base_dir, remote_path, files, provider_args(target.provider, cfg))
 
     if delete_local:
         _section("Local cleanup")
@@ -720,6 +773,9 @@ def _sync_one(
             if dry_run:
                 console.print(f"  [dim][DRY RUN] Would remove: {f}[/]")
             elif f.exists():
+                if not _confirmed_pushed(base_dir, f, [remote_path]):
+                    console.print(f"  [yellow]Kept (not recorded as uploaded): {f}[/]")
+                    continue
                 f.unlink()
                 removed += 1
                 console.print(f"  [dim]Removed: {f}[/]")
@@ -773,7 +829,11 @@ def _sync_one(
             console.print(f"  [yellow]Warning: quota check failed: {exc}[/]")
 
     if cfg.manifest and not dry_run:
-        _refresh_destination_manifest(remote_path, provider_args(target.provider, cfg))
+        from .chains import chains_from_states
+
+        _refresh_destination_manifest(
+            remote_path, provider_args(target.provider, cfg), chains_from_states(base_dir),
+        )
 
     status = "warn" if prune_errors else "ok"
     if json_enabled():
@@ -884,7 +944,7 @@ def run_sync(
                 console.print(f"\n  [yellow]Local files kept: {len(failed)} destination(s) failed.[/]")
         else:
             for f in files:
-                if f.exists():
+                if f.exists() and _confirmed_pushed(selection["base_dir"], f, dests):
                     f.unlink()
                     removed += 1
             if removed and selection.get("base_dir"):

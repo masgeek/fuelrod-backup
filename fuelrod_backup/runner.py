@@ -124,6 +124,19 @@ class PgRunner:
                 cur.execute(query)
                 return {str(name): int(count) for name, count in cur.fetchall()}
 
+    def schema_sizes(self, dbname: str) -> dict[str, int]:
+        """On-disk size in bytes of every user schema (tables, materialized views, their indexes and TOAST data)."""
+        query = (
+            "SELECT n.nspname, COALESCE(SUM(pg_total_relation_size(c.oid)), 0)::bigint "
+            "FROM pg_namespace n LEFT JOIN pg_class c ON c.relnamespace = n.oid AND c.relkind IN ('r', 'm') "
+            "WHERE n.nspname NOT LIKE 'pg\\_%%' AND n.nspname <> 'information_schema' "
+            "GROUP BY n.nspname ORDER BY 2 DESC, 1"
+        )
+        with self._connect(dbname) as conn:
+            with conn.cursor() as cur:
+                cur.execute(query)
+                return {str(name): int(size) for name, size in cur.fetchall()}
+
     def _execute(self, query: str | pgsql.Composed, params: tuple = (), dbname: str = "postgres") -> None:
         """Execute a DDL statement (with autocommit)."""
         with self._connect(dbname, autocommit=True) as conn:

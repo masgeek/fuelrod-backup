@@ -51,7 +51,11 @@ def _read_state(db_dir: Path) -> tuple[dict | None, str | None]:
     if not base:
         return None, "the chain state names no base backup"
     if not (db_dir / base).is_file():
-        return None, f"the base backup {base} no longer exists"
+        from . import pushed
+
+        # Deleted locally after a push is fine: the next increment needs only this state file.
+        if not pushed.is_pushed(db_dir.parent.parent, f"{db_dir.parent.name}/{db_dir.name}/{base}"):
+            return None, f"the base backup {base} no longer exists"
     return state, None
 
 

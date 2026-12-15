@@ -19,6 +19,7 @@ class DbAdapter(ABC):
       supports_roles    – engine has role/ownership semantics readable from dump (PG)
       supports_toc      – engine can read a table-of-contents from the dump (PG)
       supports_incremental – engine can take an incremental backup
+      supports_schema_sizes – schema_sizes() reports per-schema sizes (used to find incremental candidates)
       incremental_kind  – how it does so: "tables" (PG), "differential" (MSSQL),
                           "binlog" (MariaDB)
       dump_extension    – default file extension for dump files
@@ -31,6 +32,7 @@ class DbAdapter(ABC):
     supports_schema_create: bool = False
     supports_incremental: bool = False
     incremental_kind: str = ""
+    supports_schema_sizes: bool = False
     dump_extension: str = ".dump"
 
     # ──────────────────────────────────────────────────────────────
@@ -150,6 +152,10 @@ class DbAdapter(ABC):
 
     def get_table_count(self, dbname: str, schema: str | None = None) -> str:
         return "?"
+
+    def schema_sizes(self, dbname: str) -> dict[str, int]:
+        """Size in bytes of each user schema; engines without ``supports_schema_sizes`` return nothing."""
+        return {}
 
     def get_user_schemas(self, dbname: str) -> list[str]:
         return []

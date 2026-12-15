@@ -48,6 +48,7 @@ class Config:
     # the base dump is kept until a new chain supersedes it.
     incremental: bool = False
     incremental_keep: int = 5
+    incremental_min_size: int = 400 * 1024 * 1024  # INCREMENTAL_MIN_SIZE (bytes): big schemas are candidates
     incremental_databases: list[str] = field(default_factory=list)  # empty = every database
     incremental_schemas: list[str] = field(default_factory=list)  # PostgreSQL: empty = every schema
     incremental_schema_map: dict[str, list[str]] = field(default_factory=dict)  # per database; wins over the list
@@ -56,6 +57,7 @@ class Config:
     exclude_databases_cli: list[str] = field(default_factory=list)  # --exclude-db: also filters an explicit --db
     # Operations: retention profile, lifecycle hooks, size-trend warning
     keep_last: int = 0  # keep only the newest N backups per database (0 = off)
+    replace_window: int = 0  # BACKUP_REPLACE_WINDOW in seconds; a new full backup replaces earlier ones this recent
     retention: str = ""            # RETENTION — e.g. "daily=7,weekly=4,monthly=12" (overrides KEEP_DAYS)
     hook_pre_backup: str = ""      # PRE_BACKUP_HOOK — command; non-zero exit aborts the backup
     hook_post_backup: str = ""     # POST_BACKUP_HOOK — command; failure only warns
@@ -229,6 +231,30 @@ def split_globs(text: str) -> list[str]:
     return [p for p in re.split(r"[|\s]+", text or "") if p]
 
 
+DEFAULT_REPLACE_WINDOW = "15m"
+
+
+def _parse_min_size(text: str) -> int:
+    from .quota import parse_size
+
+    return parse_size(text)
+
+
+def parse_duration(text: str) -> int:
+    """
+    Seconds in *text*: ``15m``, ``90s``, ``2h``, ``1d``, or a bare number of minutes (``15``).
+    Blank, ``0``, ``off``, ``no`` and ``false`` mean 0 (off). Raises ValueError otherwise; capped at one day.
+    """
+    value = (text or "").strip().lower()
+    if value in ("", "0", "off", "no", "false", "none"):
+        return 0
+    match = re.fullmatch(r"(\d+)\s*([smhd]?)", value)
+    if not match:
+        raise ValueError("expected a duration such as 15m, 90s, 2h or 1d (0 or off = disabled)")
+    seconds = int(match.group(1)) * {"s": 1, "m": 60, "h": 3600, "d": 86400, "": 60}[match.group(2)]
+    return min(seconds, 86400)
+
+
 def parse_schema_map(text: str) -> dict[str, list[str]]:
     """Parse ``{"app": ["public"], "crm": ["sales", "audit"]}`` (database -> schemas). Blank gives {}."""
     value = (text or "").strip()
@@ -316,6 +342,10 @@ def _load_incremental(cfg: Config, get) -> None:
     """Parse INCREMENTAL / INCREMENTAL_KEEP / INCREMENTAL_DATABASES from any lookup callable."""
     cfg.incremental = get("INCREMENTAL", "false").strip().lower() in ("true", "1", "yes")
     try:
+        cfg.incremental_min_size = _parse_min_size(get("INCREMENTAL_MIN_SIZE", "400M"))
+    except ValueError:
+        cfg.incremental_min_size = 400 * 1024 * 1024
+    try:
         cfg.incremental_keep = int(get("INCREMENTAL_KEEP", "5"))
     except ValueError:
         cfg.incremental_keep = 5
@@ -332,6 +362,11 @@ def _load_incremental(cfg: Config, get) -> None:
 def _load_ops(cfg: Config, get) -> None:
     """Parse RETENTION / lifecycle hooks / SIZE_WARN_RATIO from any lookup callable."""
     cfg.retention = get("RETENTION", "").strip()
+    try:
+        on = get("BACKUP_REPLACE", "false").strip().lower() in ("true", "1", "yes", "on")
+        cfg.replace_window = parse_duration(get("BACKUP_REPLACE_WINDOW", DEFAULT_REPLACE_WINDOW)) if on else 0
+    except ValueError:
+        cfg.replace_window = 0
     try:
         cfg.keep_last = max(0, int(get("KEEP_LAST", "0")))
     except ValueError:
