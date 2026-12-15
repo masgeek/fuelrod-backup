@@ -16,6 +16,7 @@ class PostgresAdapter(DbAdapter):
     supports_schema_drop: bool = True
     supports_schema_create: bool = True
     supports_incremental: bool = True
+    incremental_kind: str = "tables"
     dump_extension: str = ".dump"
 
     def __init__(self, cfg: Config) -> None:
@@ -184,6 +185,12 @@ class PostgresAdapter(DbAdapter):
         password: str | None = None,
     ) -> None:
         self._runner.create_role(role, superuser=superuser, can_login=can_login, password=password)
+
+    def detach_tables(self, dbname: str, tables: list[tuple[str, str]]) -> list[str]:
+        return self._runner.detach_tables(dbname, tables)
+
+    def reattach_tables(self, dbname: str, fk_statements: list[str]) -> None:
+        self._runner.reattach_tables(dbname, fk_statements)
 
     def ensure_schemas(self, dbname: str, schemas: list[str]) -> None:
         self._runner.ensure_schemas(dbname, schemas)

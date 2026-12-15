@@ -19,11 +19,33 @@ from pathlib import Path
 
 from ..config import Config
 from ..procenv import minimal_env
-from .base import DbAdapter
+from .base import DbAdapter, IncrementalUnavailable
 
 # Identifiers used in DDL (DROP/CREATE DATABASE) cannot be parameterised.
 # Validate them against a safe allowlist before interpolating.
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_\- ]+$")
+
+# mysqldump --master-data=2 (or --source-data=2) records these coordinates in a
+# comment at the top of the dump; MySQL 8 and MariaDB use either terminology.
+_BINLOG_FILE_RE = re.compile(r"(?:MASTER|SOURCE)_LOG_FILE\s*=\s*'([^']+)'")
+_BINLOG_POS_RE = re.compile(r"(?:MASTER|SOURCE)_LOG_POS\s*=\s*(\d+)")
+
+
+def _read_binlog_coordinates(dump_file: Path) -> tuple[str, int] | None:
+    """Parse the CHANGE MASTER/SOURCE comment written by ``--master-data=2``."""
+    try:
+        with dump_file.open("r", encoding="utf-8", errors="replace") as fh:
+            for _ in range(200):
+                line = fh.readline()
+                if not line:
+                    break
+                file_match = _BINLOG_FILE_RE.search(line)
+                pos_match = _BINLOG_POS_RE.search(line)
+                if file_match and pos_match:
+                    return file_match.group(1), int(pos_match.group(1))
+    except OSError:
+        return None
+    return None
 
 
 def _validate_identifier(name: str, label: str = "identifier") -> None:
@@ -43,6 +65,8 @@ class MariaDbAdapter(DbAdapter):
     supports_schemas: bool = False
     supports_roles: bool = False
     supports_toc: bool = False
+    supports_incremental: bool = True
+    incremental_kind: str = "binlog"
     dump_extension: str = ".sql"
 
     def __init__(self, cfg: Config) -> None:
@@ -134,6 +158,9 @@ class MariaDbAdapter(DbAdapter):
 
     def check_connection(self) -> None:
         cfg = self._cfg
+        binaries = [cfg.mysql_dump_cmd, cfg.mysql_cmd]
+        if cfg.incremental:
+            binaries.append(cfg.mysql_binlog_cmd)
 
         if cfg.use_docker:
             if not shutil.which("docker"):
@@ -152,7 +179,7 @@ class MariaDbAdapter(DbAdapter):
                     f"Container '{cfg.service}' is not running (state: {status or 'missing'}). "
                     "Start it or check SERVICE= in your config."
                 )
-            for binary in (cfg.mysql_dump_cmd, cfg.mysql_cmd):
+            for binary in binaries:
                 chk = subprocess.run(
                     ["docker", "exec", cfg.service, "which", binary],
                     capture_output=True,
@@ -165,7 +192,7 @@ class MariaDbAdapter(DbAdapter):
                         "Is this a MariaDB/MySQL container?"
                     )
         else:
-            for binary in (cfg.mysql_dump_cmd, cfg.mysql_cmd):
+            for binary in binaries:
                 if not shutil.which(binary):
                     raise MariaDbError(
                         f"'{binary}' not found in PATH. Install mariadb-client or mysql-client."
@@ -206,7 +233,6 @@ class MariaDbAdapter(DbAdapter):
             "--routines",
             "--triggers",
             "--events",
-            dbname,
         ]
 
         if cfg.use_docker:
@@ -215,8 +241,27 @@ class MariaDbAdapter(DbAdapter):
             cmd = base_args
         env = self._host_env()
 
+        if not cfg.incremental:
+            with out_file.open("wb") as f_out:
+                subprocess.run(cmd + [dbname], stdout=f_out, env=env, check=True)
+            return
+
+        # Record the binlog coordinates in a comment at the top of the dump,
+        # inside the same consistent snapshot. Requires the RELOAD privilege.
+        # MariaDB 10.5+ / MySQL 8.0.26+ prefer --source-data; older servers only
+        # know --master-data.
+        for flag in ("--source-data=2", "--master-data=2"):
+            try:
+                with out_file.open("wb") as f_out:
+                    subprocess.run(cmd + [flag, dbname], stdout=f_out, env=env, check=True)
+                return
+            except subprocess.CalledProcessError:
+                continue
+
+        # No coordinates (missing RELOAD privilege, unsupported flag): still take
+        # a plain full dump — the next run will treat it as a new base.
         with out_file.open("wb") as f_out:
-            subprocess.run(cmd, stdout=f_out, env=env, check=True)
+            subprocess.run(cmd + [dbname], stdout=f_out, env=env, check=True)
 
     def restore_db(
         self,
@@ -273,6 +318,114 @@ class MariaDbAdapter(DbAdapter):
         finally:
             if tmp_sql and tmp_sql.exists():
                 tmp_sql.unlink()
+
+    # ── incremental (binary log capture) ───────────────────────────
+
+    def _safe_rows(self, sql: str) -> list[dict]:
+        try:
+            return self._query_rows(sql)
+        except Exception:  # noqa: BLE001 — unsupported SHOW variant on other server versions
+            return []
+
+    def _master_status(self) -> tuple[str, int] | None:
+        """Current binlog file/position, trying the old and new SHOW spellings."""
+        for sql in ("SHOW MASTER STATUS", "SHOW BINARY LOG STATUS"):
+            for row in self._safe_rows(sql):
+                name = row.get("File") or row.get("Log_name") or row.get("log_name")
+                pos = row.get("Position") or row.get("Pos") or row.get("position")
+                if name and pos is not None:
+                    try:
+                        return str(name), int(pos)
+                    except (TypeError, ValueError):
+                        continue
+        return None
+
+    def _binlog_files(self) -> list[str]:
+        names: list[str] = []
+        for row in self._safe_rows("SHOW BINARY LOGS"):
+            name = row.get("Log_name") or row.get("File") or row.get("log_name")
+            if name:
+                names.append(str(name))
+        return names
+
+    def incremental_state_after_full(self, dbname: str, dump_file: Path) -> dict:
+        coords = _read_binlog_coordinates(dump_file)
+        if not coords:
+            return {}
+        return {"binlog_file": coords[0], "binlog_pos": coords[1]}
+
+    def can_incremental(self, dbname: str, state: dict) -> bool:
+        """A binlog increment is possible while the base's log file still exists."""
+        start_file = state.get("binlog_file")
+        start_pos = state.get("binlog_pos")
+        if not start_file or start_pos is None:
+            return False
+        status = self._master_status()
+        files = self._binlog_files()
+        if status is None or start_file not in files:
+            return False
+        current_file, current_pos = status
+        if current_file not in files:
+            return False
+        if files.index(current_file) < files.index(start_file):
+            return False
+        return not (current_file == start_file and int(current_pos) < int(start_pos))
+
+    def incremental_pending(self, dbname: str, state: dict) -> bool:
+        status = self._master_status()
+        if status is None:
+            return False
+        start = (state.get("binlog_file"), int(state.get("binlog_pos") or 0))
+        return status != start
+
+    def backup_incremental(
+        self,
+        dbname: str,
+        out_file: Path,
+        *,
+        base_file: Path,
+        state: dict,
+    ) -> dict:
+        """Capture the binlog events between *state* and the current position."""
+        _validate_identifier(dbname, "database name")
+        cfg = self._cfg
+
+        status = self._master_status()
+        files = self._binlog_files()
+        start_file = state.get("binlog_file")
+        if status is None or not start_file or start_file not in files:
+            raise IncrementalUnavailable("binary logs are no longer available")
+
+        end_file, end_pos = status
+        if end_file not in files:
+            raise IncrementalUnavailable(f"binary log {end_file} disappeared")
+
+        start_idx = files.index(start_file)
+        end_idx = files.index(end_file)
+        if end_idx < start_idx:
+            raise IncrementalUnavailable("binary log rotated backwards")
+        selected = files[start_idx:end_idx + 1]
+
+        args = [
+            cfg.mysql_binlog_cmd,
+            "--read-from-remote-server",
+            "--host", cfg.host,
+            "--port", str(cfg.port),
+            "--user", cfg.user,
+            "--database", dbname,
+            f"--start-position={int(state.get('binlog_pos') or 0)}",
+            f"--stop-position={end_pos}",
+        ]
+        args += selected
+
+        cmd = self._docker_prefix() + args if cfg.use_docker else args
+        try:
+            with out_file.open("wb") as f_out:
+                subprocess.run(cmd, stdout=f_out, env=self._host_env(), check=True)
+        except subprocess.CalledProcessError as exc:
+            raise IncrementalUnavailable(f"mysqlbinlog failed: {exc}") from exc
+
+        return {"binlog_file": end_file, "binlog_pos": end_pos}
 
     # ── optional ───────────────────────────────────────────────────
 

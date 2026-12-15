@@ -20,7 +20,7 @@ from rich.table import Column, Table
 
 from . import prompt as questionary
 from .adapters import get_adapter
-from .adapters.base import DbAdapter
+from .adapters.base import DbAdapter, IncrementalUnavailable
 from .catalog import size_anomaly
 from .config import Config
 from .crypto import CryptoError, encrypt_file, validate_config
@@ -87,11 +87,16 @@ def _load_incremental_state(db_dir: Path) -> dict | None:
         state = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return None
-    if not isinstance(state, dict) or "signature" not in state:
+    if not isinstance(state, dict):
+        return None
+    kind = state.get("kind", "tables")
+    if kind == "tables" and "signature" not in state:
+        return None
+    if kind != "tables" and "kind" not in state:
         return None
     # The recorded base must still exist, otherwise fall back to a full dump.
     base = state.get("base")
-    if base and not (db_dir / base).is_file():
+    if not base or not (db_dir / base).is_file():
         return None
     return state
 
@@ -111,7 +116,31 @@ def changed_tables(previous: dict[str, int], current: dict[str, int]) -> list[st
     return sorted(changed)
 
 
-def prune_incremental(db_dir: Path, keep: int) -> list[Path]:
+def _increment_files(db_dir: Path) -> list[Path]:
+    """Every incremental artifact in *db_dir*, oldest first (matches ``_inc.<ext>``)."""
+    return sorted(
+        (p for p in db_dir.glob(f"*{_INCREMENT_SUFFIX}.*") if p.is_file()),
+        key=lambda p: (p.stat().st_mtime, p.name),
+    )
+
+
+def _chain_depth(db_dir: Path, base_name: str, state: dict | None = None) -> int:
+    """Number of increments already taken on top of *base_name* (historical count)."""
+    if state and isinstance(state.get("chain_depth"), int):
+        return int(state["chain_depth"])
+    base = db_dir / base_name
+    if not base.is_file():
+        return 0
+    base_mtime = base.stat().st_mtime
+    return sum(1 for p in _increment_files(db_dir) if p.stat().st_mtime > base_mtime)
+
+
+def prune_incremental(
+    db_dir: Path,
+    keep: int,
+    *,
+    base_file: Path | None = None,
+) -> list[Path]:
     """
     Delete all but the newest *keep* incremental dumps.
 
@@ -119,9 +148,29 @@ def prune_incremental(db_dir: Path, keep: int) -> list[Path]:
     without it — so age-based retention must not be the only thing pruning
     this directory. Returns the removed paths.
     """
-    increments = sorted(db_dir.glob(f"*_*{_INCREMENT_SUFFIX}.dump*"))
+    increments = _increment_files(db_dir)
+    if base_file is not None and base_file.is_file():
+        base_mtime = base_file.stat().st_mtime
+        increments = [p for p in increments if p.stat().st_mtime > base_mtime]
     removed: list[Path] = []
     for path in increments[:-keep] if keep > 0 else increments:
+        try:
+            path.unlink()
+        except OSError:
+            continue
+        removed.append(path)
+    return removed
+
+
+def prune_obsolete_increments(db_dir: Path, base_file: Path) -> list[Path]:
+    """Delete increment files older than *base_file* (they belong to a superseded chain)."""
+    if not base_file.is_file():
+        return []
+    base_mtime = base_file.stat().st_mtime
+    removed: list[Path] = []
+    for path in _increment_files(db_dir):
+        if path.stat().st_mtime > base_mtime:
+            continue
         try:
             path.unlink()
         except OSError:
@@ -143,17 +192,57 @@ def _protected_bases(backup_dir: Path) -> set[str]:
     return protected
 
 
-def incremental_chain(db_dir: Path, base_file: Path) -> list[Path]:
+def _active_chain_files(backup_dir: Path) -> set[str]:
+    """Base *and* increment file names of every live incremental chain."""
+    protected: set[str] = set()
+    if not backup_dir.is_dir():
+        return protected
+    for state_path in backup_dir.rglob(_STATE_FILE):
+        state = _load_incremental_state(state_path.parent)
+        if not state:
+            continue
+        base = state.get("base")
+        if not base:
+            continue
+        protected.add(base)
+        base_path = state_path.parent / base
+        if not base_path.is_file():
+            continue
+        base_mtime = base_path.stat().st_mtime
+        for path in _increment_files(state_path.parent):
+            if path.stat().st_mtime > base_mtime:
+                protected.add(path.name)
+    return protected
+
+
+def incremental_chain(db_dir: Path, base_file: Path, kind: str = "tables") -> list[Path]:
     """
-    Incremental dumps that belong on top of *base_file*, oldest first.
+    Incremental dumps that belong on top of *base_file*, in apply order.
 
     Only dumps newer than the base are applied, so restoring an old base plus
-    everything after it reproduces the state at the newest dump.
+    everything after it reproduces the state at the newest dump. Differential
+    backups are cumulative from the base, so only the newest one applies.
     """
-    candidates = sorted(
-        p for p in db_dir.glob(f"*{_INCREMENT_SUFFIX}.dump*")
-        if p.name != base_file.name and p.stat().st_mtime > base_file.stat().st_mtime
-    )
+    if not base_file.is_file():
+        return []
+    base_mtime = base_file.stat().st_mtime
+    # When a sidecar records a different base, these increments belong to another
+    # chain and must not be layered onto this one (MSSQL differentials are tied to
+    # their base LSN; binlogs start from their base's coordinates).
+    state = _load_incremental_state(db_dir)
+    if state is not None:
+        if state.get("base") != base_file.name:
+            return []
+    elif (db_dir / _STATE_FILE).is_file():
+        # A sidecar exists but is unreadable or points at a vanished base: the
+        # ownership of these increments cannot be proven, so restore only the base.
+        return []
+    candidates = [
+        p for p in _increment_files(db_dir)
+        if p.name != base_file.name and p.stat().st_mtime > base_mtime
+    ]
+    if kind == "differential":
+        return candidates[-1:]
     return candidates
 
 
@@ -218,6 +307,30 @@ def _wizard_connection(cfg: Config, adapter: DbAdapter) -> None:
     console.print("[green]Connection OK.[/]")
 
 
+def _resolve_databases(
+        databases: list[str] | None, cfg: Config, adapter: DbAdapter,
+) -> tuple[list[str], str | None]:
+    """
+    Pick the databases to back up: explicit ``--db`` names, else BACKUP_DATABASES, else everything.
+
+    Returns ``(names, error)``. Names from BACKUP_DATABASES that no longer exist on the server are
+    skipped with a warning; if none remain that is an error rather than a silent full backup.
+    """
+    if databases:
+        return list(databases), None
+    available = adapter.list_databases()
+    if not available:
+        return [], "no databases found"
+    if not cfg.backup_databases:
+        return available, None
+    present = [d for d in cfg.backup_databases if d in available]
+    for missing in (d for d in cfg.backup_databases if d not in available):
+        warn(f"BACKUP_DATABASES lists '{missing}' but it is not on the server; skipping.")
+    if not present:
+        return [], "none of the databases in BACKUP_DATABASES exist on the server"
+    return present, None
+
+
 def _wizard_databases(cfg: Config, adapter: DbAdapter) -> list[str]:
     """Let user pick which databases to back up."""
     _section("Select Databases")
@@ -235,7 +348,7 @@ def _wizard_databases(cfg: Config, adapter: DbAdapter) -> list[str]:
         table.add_row(str(i), db, size)
     console.print(table)
 
-    choices = [questionary.Choice(title=db, value=db) for db in all_dbs]
+    choices = [questionary.Choice(title=db, value=db, checked=db in cfg.backup_databases) for db in all_dbs]
     selected = questionary.checkbox(
         "Select databases to back up (Space to toggle, Enter to confirm, none = all)",
         choices=choices,
@@ -304,6 +417,7 @@ def _backup_one(
         schemas: list[str] | None = None,
         progress=None,
         task_id=None,
+        _force_full: bool = False,
 ) -> Path | None:
     """
     Dump a single database. Returns the final dump file path.
@@ -326,28 +440,58 @@ def _backup_one(
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     ext = adapter.dump_extension
+    kind = adapter.incremental_kind
+    if not isinstance(kind, str) or not kind:
+        kind = "tables"
 
-    incremental = cfg.incremental and adapter.supports_incremental
-    state = _load_incremental_state(db_dir) if incremental else None
+    incremental = (
+        cfg.incremental
+        and adapter.supports_incremental
+        and (not cfg.incremental_databases or db in cfg.incremental_databases)
+    )
+    if cfg.incremental and adapter.supports_incremental and not incremental:
+        # This database was taken out of the incremental list: forget its chain so the
+        # old base and increments age out normally instead of being protected forever.
+        (db_dir / _STATE_FILE).unlink(missing_ok=True)
+    state = _load_incremental_state(db_dir) if incremental and not _force_full else None
     tables: list[str] | None = None
     base_name: str | None = None
 
     if state is not None:
-        current = adapter.table_change_signature(db)
-        tables = changed_tables(state["signature"], current)
         base_name = state.get("base")
-        if not tables:
+        if kind == "tables":
+            current = adapter.table_change_signature(db)
+            tables = changed_tables(state.get("signature", {}), current)
+            if not tables:
+                _phase(f"[dim]{db}[/]  [dim]no changes[/]")
+                if task_id is None:
+                    console.print(
+                        f"  [dim]-[/] {db} [dim]— no table changes since the last backup[/]"
+                    )
+                return None
+        elif (
+            not base_name
+            or _chain_depth(db_dir, base_name, state) >= cfg.incremental_keep
+            or not adapter.can_incremental(db, state)
+        ):
+            # No usable chain: start a fresh one with a full dump.
+            state = None
+            base_name = None
+        elif not adapter.incremental_pending(db, state):
             _phase(f"[dim]{db}[/]  [dim]no changes[/]")
             if task_id is None:
-                console.print(f"  [dim]-[/] {db} [dim]— no table changes since the last backup[/]")
+                console.print(f"  [dim]-[/] {db} [dim]— no changes since the last backup[/]")
             return None
+        else:
+            tables = []  # marker: this run writes an increment
 
-    suffix = f"{_INCREMENT_SUFFIX}{ext}" if tables is not None else ext
+    is_increment = tables is not None
+    suffix = f"{_INCREMENT_SUFFIX}{ext}" if is_increment else ext
     dump_file = _unique_dump_path(db_dir, f"{db}_{timestamp}", suffix)
     manifest_file = db_dir / f"manifest_{timestamp}.txt"
 
     # Write manifest
-    mode = "incremental" if tables is not None else "full"
+    mode = "incremental" if is_increment else "full"
     with manifest_file.open("w") as mf:
         mf.write(f"Database  : {db}\n")
         mf.write(f"Engine    : {cfg.db_type.value}\n")
@@ -360,15 +504,36 @@ def _backup_one(
         mf.write(f"Mode      : {mode}\n")
         if base_name:
             mf.write(f"Base      : {base_name}\n")
+        if kind == "tables" and is_increment:
             mf.write(f"Tables    : {len(tables)} changed\n")
             for t in tables:
                 mf.write(f"  - {t}\n")
+        elif is_increment:
+            mf.write(f"Incremental: {kind}\n")
 
-    saved_tables: list[str] | None = None
-    if tables is not None:
-        _phase(f"[cyan]{db}[/]  dumping {len(tables)} changed table(s)…")
-        adapter.backup_tables(db, dump_file, tables)
-        saved_tables = tables
+    state_extra: dict = {}
+    if is_increment:
+        _phase(f"[cyan]{db}[/]  taking a {kind} increment…")
+        if kind == "tables":
+            adapter.backup_tables(db, dump_file, tables or [])
+        else:
+            try:
+                state_extra = adapter.backup_incremental(
+                    db,
+                    dump_file,
+                    base_file=db_dir / (base_name or ""),
+                    state=state or {},
+                )
+            except IncrementalUnavailable:
+                # The chain became unusable mid-run (e.g. logs purged). Start over
+                # with a full dump rather than shipping a broken increment.
+                dump_file.unlink(missing_ok=True)
+                manifest_file.unlink(missing_ok=True)
+                return _backup_one(
+                    db, cfg, adapter,
+                    schemas=schemas, progress=progress, task_id=task_id,
+                    _force_full=True,
+                )
     else:
         _phase(f"[cyan]{db}[/]  dumping…")
         adapter.backup_db(
@@ -377,6 +542,8 @@ def _backup_one(
             include_schemas=schemas or [],
             exclude_schemas=[],
         )
+        if incremental:
+            state_extra = adapter.incremental_state_after_full(db, dump_file)
 
     if cfg.compress and dump_file.suffix != ".bak":
         _phase(f"[cyan]{db}[/]  compressing…")
@@ -397,15 +564,44 @@ def _backup_one(
     # State is written after compression so `base` points at the file that
     # actually survives on disk.
     if incremental:
-        signature = adapter.table_change_signature(db)
-        if signature:
-            _save_incremental_state(db_dir, {
-                "base": base_name if saved_tables is not None else dump_file.name,
+        if kind == "tables":
+            signature = adapter.table_change_signature(db)
+            if signature:
+                _save_incremental_state(db_dir, {
+                    "kind": "tables",
+                    "base": base_name if is_increment else dump_file.name,
+                    "timestamp": timestamp,
+                    "tables": tables or [],
+                    "signature": signature,
+                })
+                prune_incremental(db_dir, cfg.incremental_keep)
+        elif is_increment:
+            new_state = dict(state or {})
+            new_state.update(state_extra)
+            new_state["kind"] = kind
+            new_state["base"] = base_name
+            new_state["timestamp"] = timestamp
+            new_state["chain_depth"] = _chain_depth(db_dir, base_name or "", state) + 1
+            _save_incremental_state(db_dir, new_state)
+            if kind == "differential":
+                # Differential backups are cumulative: only the newest is useful.
+                prune_incremental(db_dir, 1, base_file=db_dir / (base_name or ""))
+        elif state_extra:
+            new_state = {
+                "kind": kind,
+                "base": dump_file.name,
                 "timestamp": timestamp,
-                "tables": saved_tables or [],
-                "signature": signature,
-            })
-            prune_incremental(db_dir, cfg.incremental_keep)
+                "chain_depth": 0,
+            }
+            new_state.update(state_extra)
+            _save_incremental_state(db_dir, new_state)
+            prune_obsolete_increments(db_dir, dump_file)
+        else:
+            # The engine cannot support increments (e.g. binlog disabled):
+            # drop any stale sidecar and orphaned increments so the next run
+            # starts a clean chain with a full dump.
+            (db_dir / _STATE_FILE).unlink(missing_ok=True)
+            prune_obsolete_increments(db_dir, dump_file)
 
     size = dump_file.stat().st_size
     human = human_size(size)
@@ -426,11 +622,25 @@ def _prune_by_profile(base_dir: str, profile: dict[str, int], protect: set[str])
     """Apply a GFS retention profile independently to each database folder."""
     from .retention import select_keep
 
+    _prune_with(base_dir, lambda dumps: select_keep(dumps, profile), protect)
+
+
+def _prune_newest(base_dir: str, keep_last: int, protect: set[str]) -> None:
+    """Keep only the *keep_last* newest dumps per database folder (plus any live incremental chain)."""
+
+    def newest(dumps: list[Path]) -> set[Path]:
+        return set(sorted(dumps, key=lambda p: p.stat().st_mtime, reverse=True)[:keep_last])
+
+    _prune_with(base_dir, newest, protect)
+
+
+def _prune_with(base_dir: str, select, protect: set[str]) -> None:
+    """Delete, per database folder, every dump *select* does not return (nothing checks sync state)."""
     for db_dir in Path(base_dir).iterdir():
         if not db_dir.is_dir():
             continue
         dumps = [f for pat in _DUMP_PATTERNS for f in db_dir.glob(pat) if f.is_file()]
-        keep = select_keep(dumps, profile)
+        keep = select(dumps)
         for f in dumps:
             if f not in keep and f.name not in protect:
                 f.unlink()
@@ -457,9 +667,13 @@ def _write_manifest(cfg: Config) -> None:
 
 
 def _cleanup_cfg(cfg: Config) -> None:
-    """Retention for one engine: RETENTION profile when set, else KEEP_DAYS."""
+    """Retention for one engine: KEEP_LAST, else the RETENTION profile, else KEEP_DAYS."""
     base = str(cfg.backup_dir)
-    protect = _protected_bases(Path(base))
+    # Keep every file of a live chain: an increment is useless without its base.
+    protect = _active_chain_files(Path(base))
+    if cfg.keep_last > 0:
+        _prune_newest(base, cfg.keep_last, protect)
+        return
     if cfg.retention:
         from .retention import parse_profile
 
@@ -591,12 +805,9 @@ def _run_backup(
             _die(str(exc))
         console.print("[green]Connection OK.[/]")
 
-        if databases:
-            dbs_to_backup = databases
-        else:
-            dbs_to_backup = adapter.list_databases()
-            if not dbs_to_backup:
-                _die("No databases found.")
+        dbs_to_backup, problem = _resolve_databases(databases, cfg, adapter)
+        if problem:
+            _die(problem.capitalize() + ".")
 
     if not cfg.base_dir:
         _die("BASE_DIR is not set. Add it to .backup/.env config.")
@@ -732,9 +943,9 @@ def run_parallel_backup(
             except TimeoutError as exc:
                 return engine, False, str(exc)
 
-            dbs_to_backup = databases or adapter.list_databases()
-            if not dbs_to_backup:
-                return engine, False, "no databases found"
+            dbs_to_backup, problem = _resolve_databases(databases, cfg, adapter)
+            if problem:
+                return engine, False, problem
 
             if not cfg.base_dir:
                 return engine, False, "BASE_DIR not set"

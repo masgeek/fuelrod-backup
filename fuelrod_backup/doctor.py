@@ -255,6 +255,41 @@ def check_connection(cfg: Config, report: Report) -> None:
         report.add("Database connection", "ok", f"{cfg.db_type.value} reachable")
 
 
+def check_incremental(cfg: Config, report: Report, *, skip_connection: bool = False) -> None:
+    """Prerequisites of the engine's incremental strategy (MariaDB needs binary logging)."""
+    if not cfg.incremental:
+        report.add("Incremental backups", "skip", "disabled (INCREMENTAL=false)")
+        return
+    if cfg.db_type.value != "mariadb":
+        report.add("Incremental backups", "ok", f"{cfg.db_type.value}: no extra prerequisites")
+        return
+
+    if not cfg.use_docker and not shutil.which(cfg.mysql_binlog_cmd):
+        report.add(
+            "Binary: mysqlbinlog", "fail", f"{cfg.mysql_binlog_cmd} not on PATH",
+            "Install mysqlbinlog / mariadb-binlog or set MYSQL_BINLOG_CMD.",
+        )
+    if skip_connection:
+        report.add("Binary log", "skip", "connection checks skipped")
+        return
+
+    from .adapters import get_adapter
+
+    try:
+        rows = get_adapter(cfg)._query_rows("SHOW VARIABLES LIKE 'log_bin'")  # noqa: SLF001
+    except Exception as exc:  # noqa: BLE001 — a driver error is a diagnosis, not a crash
+        report.add("Binary log", "warn", f"could not read log_bin: {exc}")
+        return
+    enabled = bool(rows) and str(rows[0].get("Value", "")).upper() in ("ON", "1")
+    if enabled:
+        report.add("Binary log", "ok", "log_bin is ON")
+    else:
+        report.add(
+            "Binary log", "warn", "log_bin is OFF — every run will take a full dump",
+            "Enable binary logging (log_bin) on the server to get real incremental backups.",
+        )
+
+
 def check_encryption(cfg: Config, report: Report) -> None:
     from .crypto import tool_available, validate_config
 
@@ -359,6 +394,7 @@ def run_doctor(cfg: Config, *, skip_connection: bool = False, collect: list | No
     check_docker(cfg, report)
     if not skip_connection:
         check_connection(cfg, report)
+    check_incremental(cfg, report, skip_connection=skip_connection)
     check_encryption(cfg, report)
     check_rclone(cfg, report)
     check_n8n_services(cfg, report)

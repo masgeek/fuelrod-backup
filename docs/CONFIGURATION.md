@@ -59,11 +59,15 @@ fails when it is out of date; regenerate it with `python -m fuelrod_backup.setti
 | `PSQL_CMD` | `psql` | psql command | `init` |
 | `MYSQL_DUMP_CMD` | `mysqldump` | mysqldump / mariadb-dump command | `init` |
 | `MYSQL_CMD` | `mysql` | mysql client command | `init` |
+| `MYSQL_BINLOG_CMD` | `mysqlbinlog` | mysqlbinlog / mariadb-binlog command (MariaDB incremental backups) | `init` |
 | `MSSQL_BACKUP_DIR` | `/var/opt/mssql/backups` | SQL Server backup directory inside the container | `init` |
+| `KEEP_LAST` | `0` | Keep only the newest N backups per database and delete the rest, synced or not (overrides KEEP_DAYS and RETENTION; 0 = off) | `init --section storage` |
 | `RETENTION` | — | GFS retention, e.g. daily=7,weekly=4,monthly=12 (overrides KEEP_DAYS; blank = use KEEP_DAYS) | `init --section storage` |
 | `MANIFEST` | `true` | Keep manifest.json, an index of all backups that pull reads | `init --section storage` |
-| `INCREMENTAL` | `false` | Incremental backups (PostgreSQL: dump only changed tables) | `init --section backup` |
+| `INCREMENTAL` | `false` | Incremental backups (PostgreSQL: changed tables; MSSQL: differential; MariaDB: binary log) | `init --section backup` |
 | `INCREMENTAL_KEEP` | `5` | Incremental dumps to keep per base (only when `INCREMENTAL` is set) | `init --section backup` |
+| `BACKUP_DATABASES` | — | Databases to back up when --db is not given, a JSON list such as ["app","crm"] (blank = all of them) | `init --section backup` |
+| `INCREMENTAL_DATABASES` | — | Databases that use incremental backups, a JSON list such as ["app","crm"] (blank = all of them) (only when `INCREMENTAL` is set) | `init --section backup` |
 | `SIZE_WARN_RATIO` | `0.5` | Warn when a dump is smaller than this fraction of the previous one (0 = off) | `init --section backup` |
 | `PRE_BACKUP_HOOK` | — | Command run before a backup; a non-zero exit aborts it | `init --section backup` |
 | `POST_BACKUP_HOOK` | — | Command run after a backup; failure only warns | `init --section backup` |
@@ -99,6 +103,8 @@ fails when it is out of date; regenerate it with `python -m fuelrod_backup.setti
 | `S3_SECRET_ACCESS_KEY` | — | S3 secret access key | `sync-init` |
 | `N8N_SERVICES` | `n8n` | Docker services to snapshot with n8n-backup (space separated) | `init --section n8n` |
 | `SKIP_SERVICES` | — | Services n8n-backup must skip (space separated) | `init --section n8n` |
+| `CRONITOR_API_KEY` | — | Cronitor telemetry API key (blank = no monitoring) | `init --section monitoring` |
+| `CRONITOR_URL` | `https://cronitor.link` | Cronitor telemetry base URL (only when `CRONITOR_API_KEY` is set) | `init --section monitoring` |
 <!-- settings:end -->
 
 Value conventions: booleans are `true`/`false`; lists are `|` separated (`PULL_EXCLUDE`, `PUSH_REMOTE`) or space
@@ -121,6 +127,7 @@ folders (`D:/OneDrive/Backups`).
 |----------|---------|-------------|
 | `MYSQL_DUMP_CMD` | `mariadb-dump` | Path or name of the dump executable |
 | `MYSQL_CMD` | `mysql` | Path or name of the client executable |
+| `MYSQL_BINLOG_CMD` | `mysqlbinlog` | Path or name of the binary-log reader (MariaDB incremental backups) |
 
 ### MSSQL
 
