@@ -1900,3 +1900,110 @@ class TestPerDatabaseSchemas:
         assert asked == ["app", "crm"]
         assert 'INCREMENTAL_DB_SCHEMAS={"app":["public"],"crm":["sales","hr"]}' in text
         assert "INCREMENTAL_SCHEMAS=" not in text
+
+
+class TestReplaceRecentBackups:
+    def _make(self, folder, name, age_minutes, stamp=None):
+        import os
+        import time
+
+        f = folder / name
+        f.write_bytes(b"x" * 10)
+        m = time.time() - age_minutes * 60
+        os.utime(f, (m, m))
+        if stamp:
+            (folder / f"manifest_{stamp}.txt").write_text("m", encoding="utf-8")
+        return f
+
+    def test_parse_duration(self):
+        from fuelrod_backup.config import parse_duration
+
+        assert parse_duration("15m") == 900 and parse_duration("90s") == 90 and parse_duration("2h") == 7200
+        assert parse_duration("15") == 900 and parse_duration("1d") == 86400 and parse_duration("9d") == 86400
+        for off in ("", "0", "off", "No", "false"):
+            assert parse_duration(off) == 0
+        for bad in ("soon", "15x", "-5m", "1.5h"):
+            with pytest.raises(ValueError):
+                parse_duration(bad)
+
+    def test_config_is_off_by_default_and_15m_when_enabled(self, tmp_path, clean_env, no_config_console):
+        from fuelrod_backup.config import load_config
+
+        def load(text):
+            f = tmp_path / ".backup"
+            f.write_text("DB_PASSWORD=x\n" + text, encoding="utf-8")
+            return load_config(f).replace_window
+
+        assert load("") == 0
+        assert load("BACKUP_REPLACE_WINDOW=1h\n") == 0, "the interval alone does not turn it on"
+        assert load("BACKUP_REPLACE=true\n") == 900
+        assert load("BACKUP_REPLACE=true\nBACKUP_REPLACE_WINDOW=30m\n") == 1800
+        assert load("BACKUP_REPLACE=true\nBACKUP_REPLACE_WINDOW=nonsense\n") == 0
+
+    def test_only_recent_full_backups_are_replaced(self, tmp_path):
+        from fuelrod_backup.backup import _replace_recent
+
+        new = self._make(tmp_path, "app_20261215_120500.dump", 0)
+        recent = self._make(tmp_path, "app_20261215_120000.dump.gz", 5, "20261215_120000")
+        old = self._make(tmp_path, "app_20261215_110000.dump", 65, "20261215_110000")
+        inc = self._make(tmp_path, "app_20261215_120200_inc.dump", 3)
+        removed = _replace_recent(tmp_path, new, 15 * 60, protect=set())
+        assert not recent.exists() and not (tmp_path / "manifest_20261215_120000.txt").exists()
+        assert new.exists() and old.exists() and inc.exists(), "outside the window, and increments, are kept"
+        assert (tmp_path / "manifest_20261215_110000.txt").exists()
+        assert {p.name for p in removed} == {recent.name, "manifest_20261215_120000.txt"}
+
+    def test_live_chain_files_and_zero_window_are_left_alone(self, tmp_path):
+        from fuelrod_backup.backup import _replace_recent
+
+        new = self._make(tmp_path, "app_20261215_120500.dump", 0)
+        base = self._make(tmp_path, "app_20261215_120000.dump", 5)
+        assert _replace_recent(tmp_path, new, 900, protect={base.name}) == [] and base.exists()
+        assert _replace_recent(tmp_path, new, 0, protect=set()) == [] and base.exists()
+
+    def test_cli_flags(self):
+        from types import SimpleNamespace
+
+        from fuelrod_backup.cli import _apply_replace_window
+
+        cfg = SimpleNamespace(replace_window=0)
+        _apply_replace_window(cfg, None, None)
+        assert cfg.replace_window == 0
+        _apply_replace_window(cfg, None, True)
+        assert cfg.replace_window == 900
+        _apply_replace_window(cfg, "2h", None)
+        assert cfg.replace_window == 7200
+        _apply_replace_window(cfg, "2h", False)
+        assert cfg.replace_window == 0, "--no-replace wins"
+        import typer
+
+        with pytest.raises(typer.Exit):
+            _apply_replace_window(cfg, "soon", None)
+
+    def test_backup_replaces_a_run_made_minutes_ago(self, tmp_path):
+        from unittest.mock import MagicMock
+
+        from fuelrod_backup.backup import _backup_one
+        from fuelrod_backup.config import Config, DbType
+
+        cfg = Config()
+        cfg.db_type = DbType.POSTGRES
+        cfg.base_dir = str(tmp_path)
+        cfg.replace_window = 900
+        a = MagicMock()
+        a.supports_incremental = False
+        a.dump_extension = ".dump"
+        a.dump_is_compressed.return_value = False
+        a.backup_db.side_effect = lambda db, out, **kw: out.write_text("x" * 50)
+        first = _backup_one("app", cfg, a)
+        import time as _t
+
+        _t.sleep(1.1)  # file names carry a one-second stamp
+        second = _backup_one("app", cfg, a)
+        files = sorted(p.name for p in (tmp_path / "app").glob("*.dump")) if (tmp_path / "app").exists() else []
+        folder = second.parent
+        assert second.exists() and not first.exists() and sorted(p.name for p in folder.glob("*.dump")) == [second.name]
+        cfg.replace_window = 0
+        _t.sleep(1.1)
+        third = _backup_one("app", cfg, a)
+        assert second.exists() and third.exists() and files is not None
