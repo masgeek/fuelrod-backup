@@ -60,7 +60,7 @@ fails when it is out of date; regenerate it with `python -m fuelrod_backup.setti
 | `PSQL_CMD` | `psql` | psql command | `init` |
 | `MYSQL_DUMP_CMD` | `mysqldump` | mysqldump / mariadb-dump command | `init` |
 | `MYSQL_CMD` | `mysql` | mysql client command | `init` |
-| `MYSQL_BINLOG_CMD` | `mysqlbinlog` | mysqlbinlog / mariadb-binlog command (MariaDB incremental backups) | `init` |
+| `MYSQL_BINLOG_CMD` | `mariadb-binlog` | Binary-log reader for MariaDB incremental backups (falls back to mysqlbinlog when mariadb-binlog is absent) (only when `INCREMENTAL` is set) | `init --section backup` |
 | `MSSQL_BACKUP_DIR` | `/var/opt/mssql/backups` | SQL Server backup directory inside the container | `init` |
 | `KEEP_LAST` | `0` | Keep only the newest N backups per database and delete the rest, synced or not (overrides KEEP_DAYS and RETENTION; 0 = off) | `init --section storage` |
 | `RETENTION` | — | GFS retention, e.g. daily=7,weekly=4,monthly=12 (overrides KEEP_DAYS; blank = use KEEP_DAYS) | `init --section storage` |
@@ -69,6 +69,7 @@ fails when it is out of date; regenerate it with `python -m fuelrod_backup.setti
 | `INCREMENTAL_KEEP` | `5` | Incremental dumps to keep per base (only when `INCREMENTAL` is set) | `init --section backup` |
 | `BACKUP_DATABASES` | — | DB_TYPE engine: databases to back up when --db is not given, a JSON list such as ["app","crm"] (blank = all; other engines use PG_/MY_/MS_BACKUP_DATABASES) | `init --section backup` |
 | `INCREMENTAL_DATABASES` | — | DB_TYPE engine: databases that use incremental backups, a JSON list such as ["app","crm"] (blank = all; other engines use PG_/MY_/MS_INCREMENTAL_DATABASES) (only when `INCREMENTAL` is set) | `init --section backup` |
+| `INCREMENTAL_SCHEMAS` | — | PostgreSQL: schemas whose tables are tracked for increments, a JSON list such as ["fuelrod"] (blank = all). Tables in other schemas are captured only by each full backup (only when `INCREMENTAL` is set) | `init --section backup` |
 | `SIZE_WARN_RATIO` | `0.5` | Warn when a dump is smaller than this fraction of the previous one (0 = off) | `init --section backup` |
 | `PRE_BACKUP_HOOK` | — | Command run before a backup; a non-zero exit aborts it | `init --section backup` |
 | `POST_BACKUP_HOOK` | — | Command run after a backup; failure only warns | `init --section backup` |
