@@ -66,8 +66,8 @@ fails when it is out of date; regenerate it with `python -m fuelrod_backup.setti
 | `MANIFEST` | `true` | Keep manifest.json, an index of all backups that pull reads | `init --section storage` |
 | `INCREMENTAL` | `false` | Incremental backups (PostgreSQL: changed tables; MSSQL: differential; MariaDB: binary log) | `init --section backup` |
 | `INCREMENTAL_KEEP` | `5` | Incremental dumps to keep per base (only when `INCREMENTAL` is set) | `init --section backup` |
-| `BACKUP_DATABASES` | — | Databases to back up when --db is not given, a JSON list such as ["app","crm"] (blank = all of them) | `init --section backup` |
-| `INCREMENTAL_DATABASES` | — | Databases that use incremental backups, a JSON list such as ["app","crm"] (blank = all of them) (only when `INCREMENTAL` is set) | `init --section backup` |
+| `BACKUP_DATABASES` | — | DB_TYPE engine: databases to back up when --db is not given, a JSON list such as ["app","crm"] (blank = all; other engines use PG_/MY_/MS_BACKUP_DATABASES) | `init --section backup` |
+| `INCREMENTAL_DATABASES` | — | DB_TYPE engine: databases that use incremental backups, a JSON list such as ["app","crm"] (blank = all; other engines use PG_/MY_/MS_INCREMENTAL_DATABASES) (only when `INCREMENTAL` is set) | `init --section backup` |
 | `SIZE_WARN_RATIO` | `0.5` | Warn when a dump is smaller than this fraction of the previous one (0 = off) | `init --section backup` |
 | `PRE_BACKUP_HOOK` | — | Command run before a backup; a non-zero exit aborts it | `init --section backup` |
 | `POST_BACKUP_HOOK` | — | Command run after a backup; failure only warns | `init --section backup` |
@@ -81,26 +81,34 @@ fails when it is out of date; regenerate it with `python -m fuelrod_backup.setti
 | `NOTIFY_TIMEOUT` | `15` | Notification timeout in seconds (only when `NOTIFY_ON` is set) | `init --section notifications` |
 | `NOTIFY_HOOK_SUCCESS` | — | Command run on success ({status} {command} {summary}) (only when `NOTIFY_ON` is set) | `init --section notifications` |
 | `NOTIFY_HOOK_FAILURE` | — | Command run on failure (only when `NOTIFY_ON` is set) | `init --section notifications` |
-| `PUSH_REMOTE` | — | Push destinations (rclone remotes / folders, | separated) | `push-init` |
+| `PUSH_REMOTE` | — | Push destinations (rclone remotes / folders, | separated) | `init push` |
+| `PG_BACKUP_DATABASES` | — | PostgreSQL: databases to back up when --db is not given, a JSON list (blank = all) | `init` |
+| `MY_BACKUP_DATABASES` | — | MariaDB: databases to back up when --db is not given, a JSON list (blank = all) | `init` |
+| `MS_BACKUP_DATABASES` | — | SQL Server: databases to back up when --db is not given, a JSON list (blank = all) | `init` |
+| `PG_INCREMENTAL_DATABASES` | — | PostgreSQL: databases that use incremental backups, a JSON list (blank = all) | `init` |
+| `MY_INCREMENTAL_DATABASES` | — | MariaDB: databases that use incremental backups, a JSON list (blank = all) | `init` |
+| `MS_INCREMENTAL_DATABASES` | — | SQL Server: databases that use incremental backups, a JSON list (blank = all) | `init` |
+| `PUSH_INCLUDE` | — | Globs of files push uploads, | separated, e.g. postgres/** *.dump.gz (blank = every backup) | `init --section push` |
 | `PUSH_LATEST` | `3` | Newest backups per database a push uploads (0 = all) | `init --section push` |
 | `PUSH_DELETE_LOCAL` | `true` | Delete local files after a successful push | `init --section push` |
 | `PUSH_QUOTA` | — | Remote size limit, e.g. 50G (blank = no quota) | `init --section quota` |
 | `PUSH_QUOTA_TARGET` | `90` | Prune down to this percent of the quota (only when `PUSH_QUOTA` is set) | `init --section quota` |
 | `PUSH_QUOTA_KEEP` | `1` | Newest backups per database never pruned (only when `PUSH_QUOTA` is set) | `init --section quota` |
-| `PULL_REMOTE` | — | rclone remote pull downloads from | `pull-init` |
+| `PULL_REMOTE` | — | rclone remote pull downloads from | `init pull` |
+| `PULL_INCLUDE` | — | Globs of files pull downloads, | separated (blank = everything) | `init --section pull` |
 | `PULL_EXCLUDE` | — | Globs of files pull never downloads, | separated | `init --section pull` |
 | `PULL_DELETE_REMOTE` | `false` | Delete server files after they are verified locally | `init --section pull` |
 | `PULL_KEEP_REMOTE` | `0` | Newest backups per database left on the server (only when `PULL_DELETE_REMOTE` is set) | `init --section pull` |
 | `RCLONE_CMD` | `rclone` | rclone executable (name on PATH or full path) | `init --section rclone` |
-| `REMOTE` | — | Generic rclone remote for sync | `sync-init` |
-| `S3_REMOTE` | — | rclone remote name for S3 | `sync-init` |
-| `S3_BUCKET` | — | S3 bucket | `sync-init` |
-| `S3_PREFIX` | — | S3 key prefix | `sync-init` |
-| `S3_PROVIDER` | — | S3 provider | `sync-init` |
-| `S3_REGION` | — | S3 region | `sync-init` |
-| `S3_ENDPOINT` | — | S3 endpoint | `sync-init` |
-| `S3_ACCESS_KEY_ID` | — | S3 access key id | `sync-init` |
-| `S3_SECRET_ACCESS_KEY` | — | S3 secret access key | `sync-init` |
+| `REMOTE` | — | Generic rclone remote for sync | `init sync` |
+| `S3_REMOTE` | — | rclone remote name for S3 | `init sync` |
+| `S3_BUCKET` | — | S3 bucket | `init sync` |
+| `S3_PREFIX` | — | S3 key prefix | `init sync` |
+| `S3_PROVIDER` | — | S3 provider | `init sync` |
+| `S3_REGION` | — | S3 region | `init sync` |
+| `S3_ENDPOINT` | — | S3 endpoint | `init sync` |
+| `S3_ACCESS_KEY_ID` | — | S3 access key id | `init sync` |
+| `S3_SECRET_ACCESS_KEY` | — | S3 secret access key | `init sync` |
 | `N8N_SERVICES` | `n8n` | Docker services to snapshot with n8n-backup (space separated) | `init --section n8n` |
 | `SKIP_SERVICES` | — | Services n8n-backup must skip (space separated) | `init --section n8n` |
 | `CRONITOR_API_KEY` | — | Cronitor telemetry API key (blank = no monitoring) | `init --section monitoring` |

@@ -17,7 +17,7 @@
 | `runner.py` | PostgreSQL native + subprocess operations (psycopg3) |
 | `drop.py` | Interactive database/schema drop |
 | `create.py` | Interactive database/schema creation |
-| `rclone_config.py` | Reads/writes `rclone.conf` remotes for the guided S3 setup in `sync-init` |
+| `rclone_config.py` | Reads/writes `rclone.conf` remotes for the guided S3 setup in `init sync` |
 | `n8n_backup.py` | Hot Docker volume snapshots for n8n |
 | `n8n_restore.py` | Volume archive restore for n8n |
 | `storage.py` | Push (`sync`): upload to one or several rclone remotes / local folders, `--latest`, prune, the rclone runner (`run_rclone_process`, verbose logging) |
@@ -32,6 +32,7 @@
 | `lock.py` | Per-engine run lock shared by backup and restore |
 | `retention.py` | GFS retention profiles (`RETENTION=daily=7,weekly=4,…`) |
 | `hooks.py` | `PRE_BACKUP_HOOK` / `POST_BACKUP_HOOK` |
+| `purge.py` | Local backup deletion plan for `purge` (age / keep-last / all, chain-aware) |
 | `remotes.py` | rclone remote listing (`remotes`): name, type and the settings that use each |
 | `catalog.py` | Backup listing (`list`) and the size-drop check |
 | `restoretest.py` | `verify --restore-test`: restore the newest backups into a throwaway database |
