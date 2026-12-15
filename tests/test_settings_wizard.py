@@ -44,7 +44,7 @@ class TestEveryKeyHasAWizard:
     def test_every_non_core_setting_names_the_command_that_sets_it(self):
         for s in st.SETTINGS:
             if s.group == "remote":
-                assert s.wizard in ("push-init", "pull-init", "sync-init"), s.key
+                assert s.wizard in ("init push", "init pull", "init sync"), s.key
             elif s.advanced:
                 assert s.wizard == "init"
 
@@ -239,7 +239,7 @@ class TestInitCommand:
         assert by_key["DB_PASSWORD"]["value"] == "***"  # never printed
         assert by_key["PUSH_QUOTA"]["value"] is None
         assert by_key["PUSH_QUOTA"]["configure_with"] == "init --section quota"
-        assert by_key["PULL_REMOTE"]["configure_with"] == "pull-init"
+        assert by_key["PULL_REMOTE"]["configure_with"] == "init pull"
 
     def test_unknown_section_is_a_usage_error(self, tmp_path):
         with pytest.raises((SystemExit, typer.Exit)):
