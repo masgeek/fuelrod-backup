@@ -86,7 +86,7 @@ fuelrod-backup init n8n           [OPTIONS]
 fuelrod-backup init rclone        [OPTIONS]
 fuelrod-backup list       [OPTIONS]
 fuelrod-backup test       [OPTIONS]
-fuelrod-backup backup     [OPTIONS]
+fuelrod-backup backup     [OPTIONS]   # alias: bk; also what bare `fuelrod-backup` / `fr-bkp` runs
 fuelrod-backup restore    [OPTIONS]
 fuelrod-backup drop       [OPTIONS]
 fuelrod-backup create     [OPTIONS]
