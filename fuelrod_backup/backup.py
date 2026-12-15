@@ -1113,119 +1113,72 @@ def _run_backup(
 #  Parallel multi-engine entry point
 # ──────────────────────────────────────────────────────────────────────────────
 
-def run_parallel_backup(
-        configs: list[Config],
+def _backup_engine(
+        cfg: Config,
+        progress: Progress,
+        task_id,
         *,
-        databases: list[str] | None = None,
-        compress: bool | None = None,
-        keep_days: int | None = None,
-        schemas: list[str] | None = None,
-) -> None:
-    """Run non-interactive backups for every engine in *configs* in parallel.
+        databases: list[str] | None,
+        compress: bool | None,
+        keep_days: int | None,
+        schemas: list[str] | None,
+) -> tuple[str, bool, str]:
+    """Back up every database of one engine for the parallel run; returns (engine, ok, error)."""
+    engine = cfg.db_type.value
+    lock_stack = ExitStack()
 
-    Each engine's output is prefixed with ``[engine]`` so interleaved lines
-    remain readable.  A final summary table shows pass/fail per engine.
-    """
-    if len(configs) == 1:
-        run_backup(
-            configs[0],
-            interactive=False,
-            databases=databases,
-            compress=compress,
-            keep_days=keep_days,
-            schemas=schemas,
-        )
-        return
+    def _phase(desc: str) -> None:
+        progress.update(task_id, description=desc)
 
-    def _backup_engine(
-            cfg: Config,
-            progress: Progress,
-            task_id,
-    ) -> tuple[str, bool, str]:
-        engine = cfg.db_type.value
-        lock_stack = ExitStack()
+    try:
+        if compress is not None:
+            cfg.compress = compress
+        if keep_days is not None:
+            cfg.days_to_keep = keep_days
 
-        def _phase(desc: str) -> None:
-            progress.update(task_id, description=desc)
+        if not cfg.password:
+            return engine, False, "password not set — check config"
 
+        adapter = get_adapter(cfg)
+        _phase(f"[cyan]{engine}[/]  connecting…")
         try:
-            if compress is not None:
-                cfg.compress = compress
-            if keep_days is not None:
-                cfg.days_to_keep = keep_days
-
-            if not cfg.password:
-                return engine, False, "password not set — check config"
-
-            adapter = get_adapter(cfg)
-            _phase(f"[cyan]{engine}[/]  connecting…")
-            try:
-                questionary.check_connection_with_countdown(adapter.check_connection, cfg.connection_timeout)
-            except TimeoutError as exc:
-                return engine, False, str(exc)
-
-            dbs_to_backup, problem = _resolve_databases(databases, cfg, adapter)
-            if problem:
-                return engine, False, problem
-
-            if not cfg.base_dir:
-                return engine, False, "BASE_DIR not set"
-
-            lock_stack.enter_context(run_lock(cfg.base_dir, engine, "backup"))
-            Path(cfg.backup_dir).mkdir(parents=True, exist_ok=True)
-
-            n_dbs = len(dbs_to_backup)
-            progress.update(task_id, total=n_dbs, completed=0)
-            for i, db in enumerate(dbs_to_backup, 1):
-                _phase(f"[cyan]{engine}[/]  [{i}/{n_dbs}] dumping {db}…")
-                _backup_one(db, cfg, adapter, schemas=schemas)
-                progress.advance(task_id)
-
-            _cleanup_cfg(cfg)
-            _write_manifest(cfg)
-            return engine, True, ""
-
-        except LockError as exc:
+            questionary.check_connection_with_countdown(adapter.check_connection, cfg.connection_timeout)
+        except TimeoutError as exc:
             return engine, False, str(exc)
-        except subprocess.CalledProcessError as exc:
-            return engine, False, f"subprocess exit {exc.returncode}"
-        except Exception as exc:
-            return engine, False, str(exc)
-        finally:
-            lock_stack.close()
 
-    console.print(Panel(
-        f"[bold cyan]Parallel backup — {len(configs)} engine(s): "
-        f"{', '.join(c.db_type.value for c in configs)}[/]",
-        expand=False,
-    ))
+        dbs_to_backup, problem = _resolve_databases(databases, cfg, adapter)
+        if problem:
+            return engine, False, problem
 
-    with Progress(
-        SpinnerColumn(),
-        TextColumn("{task.description}", table_column=Column(min_width=44)),
-        TimeElapsedColumn(),
-        console=console,
-    ) as progress:
-        with ThreadPoolExecutor(max_workers=len(configs)) as pool:
-            task_ids = {
-                cfg: progress.add_task(f"[dim]{cfg.db_type.value}[/]  starting…", total=None)
-                for cfg in configs
-            }
-            futures = {
-                pool.submit(_backup_engine, cfg, progress, task_ids[cfg]): cfg
-                for cfg in configs
-            }
-            results: list[tuple[str, bool, str]] = []
-            for fut in as_completed(futures):
-                engine, ok, err = fut.result()
-                cfg_done = futures[fut]
-                tid = task_ids[cfg_done]
-                if ok:
-                    progress.update(tid, description=f"[green]✓ {engine}[/]")
-                else:
-                    progress.update(tid, description=f"[red]✗ {engine}  {err}[/]", total=1, completed=1)
-                results.append((engine, ok, err))
+        if not cfg.base_dir:
+            return engine, False, "BASE_DIR not set"
 
+        lock_stack.enter_context(run_lock(cfg.base_dir, engine, "backup"))
+        Path(cfg.backup_dir).mkdir(parents=True, exist_ok=True)
+
+        n_dbs = len(dbs_to_backup)
+        progress.update(task_id, total=n_dbs, completed=0)
+        for i, db in enumerate(dbs_to_backup, 1):
+            _phase(f"[cyan]{engine}[/]  [{i}/{n_dbs}] dumping {db}…")
+            _backup_one(db, cfg, adapter, schemas=schemas)
+            progress.advance(task_id)
+
+        _cleanup_cfg(cfg)
+        _write_manifest(cfg)
+        return engine, True, ""
+
+    except LockError as exc:
+        return engine, False, str(exc)
+    except subprocess.CalledProcessError as exc:
+        return engine, False, f"subprocess exit {exc.returncode}"
+    except Exception as exc:
+        return engine, False, str(exc)
+    finally:
+        lock_stack.close()
+
+
+def _report_parallel(results: list[tuple[str, bool, str]]) -> None:
+    """Print (or emit) the per-engine outcome and exit 1 when any engine failed."""
     all_ok = all(ok for _, ok, _ in results)
     console.print()
     for engine, ok, err in sorted(results):
@@ -1255,3 +1208,65 @@ def run_parallel_backup(
     else:
         console.print(Panel("[bold red]SOME ENGINES FAILED — see output above[/]", expand=False))
         sys.exit(1)
+
+
+def run_parallel_backup(
+        configs: list[Config],
+        *,
+        databases: list[str] | None = None,
+        compress: bool | None = None,
+        keep_days: int | None = None,
+        schemas: list[str] | None = None,
+) -> None:
+    """Run non-interactive backups for every engine in *configs* in parallel.
+
+    Each engine's output is prefixed with ``[engine]`` so interleaved lines
+    remain readable.  A final summary table shows pass/fail per engine.
+    """
+    if len(configs) == 1:
+        run_backup(
+            configs[0],
+            interactive=False,
+            databases=databases,
+            compress=compress,
+            keep_days=keep_days,
+            schemas=schemas,
+        )
+        return
+
+    console.print(Panel(
+        f"[bold cyan]Parallel backup — {len(configs)} engine(s): "
+        f"{', '.join(c.db_type.value for c in configs)}[/]",
+        expand=False,
+    ))
+
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("{task.description}", table_column=Column(min_width=44)),
+        TimeElapsedColumn(),
+        console=console,
+    ) as progress:
+        with ThreadPoolExecutor(max_workers=len(configs)) as pool:
+            task_ids = {
+                cfg: progress.add_task(f"[dim]{cfg.db_type.value}[/]  starting…", total=None)
+                for cfg in configs
+            }
+            futures = {
+                pool.submit(
+                    _backup_engine, cfg, progress, task_ids[cfg],
+                    databases=databases, compress=compress, keep_days=keep_days, schemas=schemas,
+                ): cfg
+                for cfg in configs
+            }
+            results: list[tuple[str, bool, str]] = []
+            for fut in as_completed(futures):
+                engine, ok, err = fut.result()
+                cfg_done = futures[fut]
+                tid = task_ids[cfg_done]
+                if ok:
+                    progress.update(tid, description=f"[green]✓ {engine}[/]")
+                else:
+                    progress.update(tid, description=f"[red]✗ {engine}  {err}[/]", total=1, completed=1)
+                results.append((engine, ok, err))
+
+    _report_parallel(results)
