@@ -65,6 +65,9 @@ fails when it is out of date; regenerate it with `python -m fuelrod_backup.setti
 | `MYSQL_CMD` | `mysql` | mysql client command | `init` |
 | `MYSQL_BINLOG_CMD` | `mariadb-binlog` | Binary-log reader for MariaDB incremental backups (falls back to mysqlbinlog when mariadb-binlog is absent) (only when `INCREMENTAL` is set) | `init --section backup` |
 | `MSSQL_BACKUP_DIR` | `/var/opt/mssql/backups` | SQL Server backup directory inside the container | `init` |
+| `WAL_PRUNE` | `true` | PostgreSQL: after each backup, delete old WAL segments from WAL_ARCHIVE_DIR (does nothing while it is blank) | `init --section storage` |
+| `WAL_ARCHIVE_DIR` | — | PostgreSQL: local folder archive_command copies WAL segments into; pruned after backups, never the server's pg_wal (only when `WAL_PRUNE` is set) | `init --section storage` |
+| `WAL_KEEP_DAYS` | `7` | Keep WAL segments newer than this many days (the newest of each timeline is always kept; 0 = keep all) (only when `WAL_PRUNE` is set) | `init --section storage` |
 | `BACKUP_REPLACE` | `false` | Replace a database's earlier full backup when a new one is made within BACKUP_REPLACE_WINDOW of it (off by default). Never touches incremental chains; the old file goes only after the new one is complete | `init --section storage` |
 | `BACKUP_REPLACE_WINDOW` | `15m` | How recent an earlier full backup must be to be replaced: 15m, 90s, 2h or 1d (max 1d) (only when `BACKUP_REPLACE` is set) | `init --section storage` |
 | `KEEP_LAST` | `0` | Keep only the newest N backups per database and delete the rest, synced or not (overrides KEEP_DAYS and RETENTION; 0 = off) | `init --section storage` |

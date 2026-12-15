@@ -2130,3 +2130,131 @@ class TestInitReplaceStep:
         f.write_text("BACKUP_REPLACE=true\nBACKUP_REPLACE_WINDOW=20m\n", encoding="utf-8")
         self.cli._init_replace_window(self.Q(False, ""), f)
         assert "BACKUP_REPLACE=false" in f.read_text(encoding="utf-8")
+
+
+class TestWalPrune:
+    SEG = "0000000100000000000000{:02X}"
+
+    def _archive(self, tmp_path, ages_days):
+        import os
+        import time
+
+        folder = tmp_path / "wal"
+        folder.mkdir()
+        for i, age in enumerate(ages_days, start=1):
+            f = folder / self.SEG.format(i)
+            f.write_bytes(b"w" * 100)
+            t = time.time() - age * 86400
+            os.utime(f, (t, t))
+        return folder
+
+    def test_segments_before_the_oldest_wanted_one_go(self, tmp_path):
+        from fuelrod_backup.wal import prune
+
+        folder = self._archive(tmp_path, [30, 20, 10, 3, 1])
+        plan = prune(folder, 7)
+        assert sorted(p.name for p in plan.remove) == [self.SEG.format(1), self.SEG.format(2), self.SEG.format(3)]
+        assert sorted(p.name for p in folder.iterdir()) == [self.SEG.format(4), self.SEG.format(5)]
+        assert plan.kept == 2 and plan.freed == 300
+
+    def test_the_newest_segment_is_never_removed(self, tmp_path):
+        from fuelrod_backup.wal import prune
+
+        folder = self._archive(tmp_path, [50, 40, 30])
+        prune(folder, 7)
+        assert [p.name for p in folder.iterdir()] == [self.SEG.format(3)]
+
+    def test_dry_run_removes_nothing_and_zero_days_keeps_everything(self, tmp_path):
+        from fuelrod_backup.wal import prune
+
+        folder = self._archive(tmp_path, [30, 20, 1])
+        assert len(prune(folder, 7, dry_run=True).remove) == 2 and len(list(folder.iterdir())) == 3
+        assert prune(folder, 0).remove == [] and len(list(folder.iterdir())) == 3
+
+    def test_only_wal_names_are_touched_and_labels_follow_their_segment(self, tmp_path):
+        import os
+        import time
+
+        from fuelrod_backup.wal import prune
+
+        folder = self._archive(tmp_path, [30, 20, 1])
+        old = time.time() - 40 * 86400
+        for name in (
+            self.SEG.format(1) + ".00000028.backup", "00000002.history", self.SEG.format(2) + ".partial",
+            "notes.txt", "base.dump",
+        ):
+            (folder / name).write_text("x")
+            os.utime(folder / name, (old, old))
+        (folder / (self.SEG.format(1) + ".gz")).write_bytes(b"z")
+        os.utime(folder / (self.SEG.format(1) + ".gz"), (old, old))
+        (folder / "sub").mkdir()
+        prune(folder, 7)
+        left = sorted(p.name for p in folder.iterdir())
+        assert self.SEG.format(1) not in left and self.SEG.format(1) + ".gz" not in left
+        assert self.SEG.format(1) + ".00000028.backup" not in left
+        for kept in ("00000002.history", self.SEG.format(2) + ".partial", "notes.txt", "base.dump", "sub"):
+            assert kept in left
+
+    def test_timelines_are_pruned_independently(self, tmp_path):
+        import os
+        import time
+
+        from fuelrod_backup.wal import prune
+
+        folder = tmp_path / "wal"
+        folder.mkdir()
+        for name, age in (("0000000100000000000000AA", 30), ("0000000100000000000000AB", 1),
+                          ("0000000200000000000000AC", 30)):
+            f = folder / name
+            f.write_bytes(b"w")
+            t = time.time() - age * 86400
+            os.utime(f, (t, t))
+        prune(folder, 7)
+        assert sorted(p.name for p in folder.iterdir()) == ["0000000100000000000000AB", "0000000200000000000000AC"]
+
+    def test_unsafe_folders_are_refused(self, tmp_path):
+        from fuelrod_backup.wal import WalError, check_directory
+
+        (tmp_path / "bk").mkdir()
+        with pytest.raises(WalError):
+            check_directory("", None)
+        with pytest.raises(WalError):
+            check_directory(tmp_path / "missing", None)
+        with pytest.raises(WalError):
+            check_directory("s3:bucket/wal", None)
+        with pytest.raises(WalError):
+            check_directory(tmp_path / "bk", tmp_path / "bk")
+        with pytest.raises(WalError):
+            check_directory(tmp_path, tmp_path / "bk")  # contains the backup folder
+        assert check_directory(tmp_path / "bk", tmp_path / "elsewhere")
+
+    def test_backup_prunes_by_default_only_for_postgres_with_a_folder(self, tmp_path):
+        from fuelrod_backup.wal import prune_after_backup
+
+        folder = self._archive(tmp_path, [30, 20, 1])
+        cfg = _cfg(tmp_path / "bk", DbType.POSTGRES)
+        cfg.wal_archive_dir = str(folder)
+        assert prune_after_backup(cfg) is not None and len(list(folder.iterdir())) == 1
+        cfg.wal_archive_dir = ""
+        assert prune_after_backup(cfg) is None
+        cfg.wal_archive_dir = str(folder)
+        cfg.wal_prune = False
+        assert prune_after_backup(cfg) is None
+        cfg.wal_prune = True
+        cfg.db_type = DbType.MARIADB
+        assert prune_after_backup(cfg) is None
+
+    def test_the_command_reports_and_dry_run_deletes_nothing(self, tmp_path, monkeypatch):
+        from typer.testing import CliRunner
+
+        from fuelrod_backup import cli
+
+        folder = self._archive(tmp_path, [30, 20, 1])
+        cfg = _cfg(tmp_path / "bk", DbType.POSTGRES)
+        cfg.wal_archive_dir = str(folder)
+        monkeypatch.setattr(cli, "load_config", lambda *a, **k: cfg)
+        result = CliRunner().invoke(cli.app, ["wal-prune", "--dry-run"])
+        assert result.exit_code == 0, result.output
+        assert "Would remove" in result.output and len(list(folder.iterdir())) == 3
+        result = CliRunner().invoke(cli.app, ["wal-prune"])
+        assert "Removed" in result.output and len(list(folder.iterdir())) == 1

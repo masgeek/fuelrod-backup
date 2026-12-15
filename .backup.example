@@ -148,6 +148,11 @@ MSSQL_BACKUP_DIR=/var/opt/mssql/backups
 # PUSH_INCLUDE=
 # PUSH_LATEST=1
 # Delete local files after a successful push? Set false if you also pull into this folder
+# PostgreSQL: after every backup, delete old WAL segments from the folder archive_command writes to
+# (does nothing while WAL_ARCHIVE_DIR is blank; never touches the server's pg_wal)
+# WAL_PRUNE=true
+# WAL_ARCHIVE_DIR=D:/pg-wal-archive
+# WAL_KEEP_DAYS=7
 # PUSH_SKIP_UPLOADED=true
 # PUSH_SKIP_EXISTING=true
 # PUSH_DELETE_LOCAL=true

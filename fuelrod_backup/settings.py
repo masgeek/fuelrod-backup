@@ -141,6 +141,14 @@ SETTINGS: tuple[Setting, ...] = (
     S("MSSQL_BACKUP_DIR", "core", "text", "/var/opt/mssql/backups", "SQL Server backup directory inside the container"),
 
     # ── storage ──
+    S("WAL_PRUNE", "storage", "bool", "true",
+      "PostgreSQL: after each backup, delete old WAL segments from WAL_ARCHIVE_DIR (does nothing while it is blank)"),
+    S("WAL_ARCHIVE_DIR", "storage", "path", "",
+      "PostgreSQL: local folder archive_command copies WAL segments into; pruned after backups, never the "
+      "server's pg_wal", depends_on=("WAL_PRUNE", "true")),
+    S("WAL_KEEP_DAYS", "storage", "int", "7",
+      "Keep WAL segments newer than this many days (the newest of each timeline is always kept; 0 = keep all)",
+      minimum=0, maximum=3650, depends_on=("WAL_PRUNE", "true")),
     S("BACKUP_REPLACE", "storage", "bool", "false",
       "Replace a database's earlier full backup when a new one is made within BACKUP_REPLACE_WINDOW of it "
       "(off by default). Never touches incremental chains; the old file goes only after the new one is complete"),
@@ -322,7 +330,7 @@ INIT_COMMANDS: dict[str, tuple[str, tuple[str, ...]]] = {
     )),
     "storage": ("Backup folder, compression and retention", (
         "BASE_DIR", "COMPRESS_FILE", "MANIFEST", "KEEP_DAYS", "KEEP_LAST", "RETENTION",
-        "BACKUP_REPLACE", "BACKUP_REPLACE_WINDOW",
+        "BACKUP_REPLACE", "BACKUP_REPLACE_WINDOW", "WAL_PRUNE", "WAL_ARCHIVE_DIR", "WAL_KEEP_DAYS",
     )),
     "backup": ("Backup hooks and size warning", ("SIZE_WARN_RATIO", "PRE_BACKUP_HOOK", "POST_BACKUP_HOOK")),
     "encryption": ("Encryption at rest", tuple(s.key for s in SETTINGS if s.group == "encryption")),
