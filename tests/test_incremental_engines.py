@@ -1513,8 +1513,8 @@ class TestIncrementalCheck:
         from fuelrod_backup.incremental_check import check_engine
 
         payload = check_engine(cfg, adapter, ["app"])  # what --json emits per engine
-        assert set(payload) == {"engine", "supported", "enabled", "prerequisites", "databases"}
-        row_keys = {"database", "status", "next_run", "detail", "base", "chain_depth", "hints"}
+        assert set(payload) == {"engine", "supported", "enabled", "listed", "prerequisites", "databases"}
+        row_keys = {"database", "applied", "status", "next_run", "detail", "base", "chain_depth", "hints"}
         assert set(payload["databases"][0]) == row_keys
 
 
@@ -2276,3 +2276,27 @@ class TestBareCommandRunsBackup:
         assert len(calls) == 1, "--help and --version never start a backup"
         runner.invoke(cli_mod.app, ["list", "--help"])
         assert len(calls) == 1, "naming another command never starts a backup"
+
+
+class TestCheckShowsWhatIsApplied:
+    def test_rows_say_whether_incremental_is_applied(self, tmp_path):
+        from fuelrod_backup.incremental_check import check_engine
+
+        cfg = _cfg(tmp_path, DbType.POSTGRES)
+        cfg.incremental_databases = ["app"]
+        adapter = type("A", (), {
+            "supports_incremental": True, "incremental_kind": "tables",
+            "incremental_prerequisites": lambda s: [("ok", "track_counts is on", "")],
+            "incremental_blocker": lambda s, db: None,
+        })()
+        out = check_engine(cfg, adapter, ["app", "crm"])
+        rows = {d["database"]: d for d in out["databases"]}
+        assert rows["app"]["applied"] is True and rows["crm"]["applied"] is False
+        assert rows["crm"]["status"] == "excluded" and out["listed"] == ["app"]
+
+    def test_off_means_nothing_is_applied(self, tmp_path):
+        from fuelrod_backup.incremental_check import check_database
+
+        cfg = _cfg(tmp_path, DbType.POSTGRES)
+        cfg.incremental = False
+        assert check_database(cfg, object(), "app", True).as_dict()["applied"] is False
