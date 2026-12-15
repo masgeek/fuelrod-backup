@@ -11,18 +11,6 @@ on:
   push:
     branches:
         - '**'
-    # Only run when something the package or its tests depend on changed.
-    paths:
-      - "fuelrod_backup/**"
-      - "tests/**"
-      - "pyproject.toml"
-      - "poetry.lock"
-      - "poetry.toml"
-      # Doc tests compare README, docs/ and .backup.example with the code, so edits there must run CI too.
-      - "README.md"
-      - "docs/**"
-      - ".backup.example"
-      - ".github/workflows/ci.yml"
   workflow_dispatch:
 
 concurrency:
