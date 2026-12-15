@@ -1052,3 +1052,234 @@ class TestInitRestore:
         f.parent.mkdir()
         assert self._run(f, "--add", str(tmp_path)).exit_code == 0
         assert _parse_env_file(f)["RESTORE_DIRS"] == str(tmp_path)
+
+
+class TestRemoteRestoreRoots:
+    def test_looks_remote_tells_remotes_from_folders(self):
+        from fuelrod_backup.config import looks_remote
+
+        for spec in ("s3:bucket/dir", "akilimo-bkp:db-backup", "gdrive:"):
+            assert looks_remote(spec), spec
+        for spec in ("D:\\backups", "D:/backups", "./a:b", "/mnt/usb", "relative/dir", "C:\\x\\y"):
+            assert not looks_remote(spec), spec
+
+    def test_roots_keep_remotes_untouched_and_dedupe_them(self, tmp_path):
+        from fuelrod_backup.config import Config
+
+        cfg = Config()
+        cfg.base_dir = str(tmp_path)
+        cfg.restore_dirs = ["s3:Bucket/db", "s3:bucket/db/", str(tmp_path / "x")]
+        assert cfg.restore_roots() == [str(tmp_path), "s3:Bucket/db", str(tmp_path / "x")]
+
+    def test_from_dir_accepts_a_remote_without_checking_the_disk(self, tmp_path):
+        from fuelrod_backup.config import Config
+        from fuelrod_backup.restore import choose_restore_root
+
+        cfg = Config()
+        cfg.base_dir = str(tmp_path)
+        assert choose_restore_root(cfg, "s3:bucket/db-backup", interactive=False) == "s3:bucket/db-backup"
+        assert cfg.restore_root() == "s3:bucket/db-backup"
+
+    def test_remote_is_offered_in_the_prompt_and_marked(self, tmp_path, monkeypatch):
+        import fuelrod_backup.restore as restore_mod
+        from fuelrod_backup.config import Config
+
+        cfg = Config()
+        (tmp_path / "postgres").mkdir()
+        cfg.base_dir = str(tmp_path)
+        cfg.restore_dirs = ["s3:bucket/db-backup"]
+        seen = {}
+
+        class Ask:
+            def ask(self):
+                return "s3:bucket/db-backup"
+
+        def select(message, choices, default=None):
+            seen["titles"] = [c.title for c in choices]
+            return Ask()
+
+        monkeypatch.setattr(restore_mod.questionary, "select", select)
+        monkeypatch.setattr(restore_mod.sys.stdin, "isatty", lambda: True, raising=False)
+        monkeypatch.setattr("fuelrod_backup.restore_source.rclone_available", lambda: False)  # no engine probing
+        assert restore_mod.choose_restore_root(cfg, None, interactive=True) == "s3:bucket/db-backup"
+        assert "(remote)" in seen["titles"][1]
+
+    def test_staging_downloads_only_the_newest_per_database(self, tmp_path, monkeypatch):
+        import fuelrod_backup.restore_source as rs
+        from fuelrod_backup.config import Config, DbType
+        from fuelrod_backup.quota import RemoteFile
+
+        files = [RemoteFile(f"app/app_{i}.dump", 10, float(i)) for i in range(1, 6)]
+        files += [RemoteFile("app/manifest_5.txt", 1, 5.0), RemoteFile("crm/crm_1.dump", 5, 1.0),
+                  RemoteFile("../evil.dump", 1, 9.0)]
+        monkeypatch.setattr(rs, "rclone_available", lambda: True)
+        monkeypatch.setattr(rs, "list_remote", lambda path, extra: (seen.update(source=path), files)[1])
+        seen = {}
+
+        class Done:
+            returncode = 0
+            stderr = b""
+
+        def fake_rclone(args, timeout, label=""):
+            listing = Path(args[args.index("--files-from-raw") + 1]).read_text(encoding="utf-8").split("\n")
+            seen["args"], seen["listing"] = args, sorted(listing)
+            for rel in listing:
+                target = Path(args[2]) / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("x")
+            return Done()
+
+        monkeypatch.setattr(rs, "run_rclone_process", fake_rclone)
+        cfg = Config()
+        cfg.db_type = DbType.POSTGRES
+        cfg.restore_dir = "s3:bucket/db-backup"
+        staging = rs.stage_remote_root(cfg, latest=2)
+        try:
+            assert seen["source"] == "s3:bucket/db-backup/postgres"
+            assert seen["listing"] == [
+                "app/app_4.dump", "app/app_5.dump", "app/manifest_5.txt", "crm/crm_1.dump",
+            ]
+            assert (staging / "postgres" / "app" / "app_5.dump").is_file()
+            assert not (staging.parent / "evil.dump").exists()
+        finally:
+            rs.cleanup_stages()
+        assert not staging.exists()
+
+    def test_keep_leaves_the_download_in_place(self, tmp_path, monkeypatch):
+        import shutil
+
+        import fuelrod_backup.restore_source as rs
+        from fuelrod_backup.config import Config, DbType
+        from fuelrod_backup.quota import RemoteFile
+
+        monkeypatch.setattr(rs, "rclone_available", lambda: True)
+        monkeypatch.setattr(rs, "list_remote", lambda p, e: [RemoteFile("app/a.dump", 1, 1.0)])
+
+        class Done:
+            returncode = 0
+            stderr = b""
+
+        monkeypatch.setattr(rs, "run_rclone_process", lambda *a, **k: Done())
+        cfg = Config()
+        cfg.db_type = DbType.POSTGRES
+        cfg.restore_dir = "s3:b/x"
+        staging = rs.stage_remote_root(cfg, latest=1, keep=True)
+        rs.cleanup_stages()
+        assert staging.exists()
+        shutil.rmtree(staging)
+
+    def test_an_empty_remote_is_a_clear_error(self, monkeypatch):
+        import fuelrod_backup.restore_source as rs
+        from fuelrod_backup.config import Config
+
+        monkeypatch.setattr(rs, "rclone_available", lambda: True)
+        monkeypatch.setattr(rs, "list_remote", lambda p, e: [])
+        cfg = Config()
+        cfg.restore_dir = "s3:b/x"
+        with pytest.raises(SystemExit):
+            rs.stage_remote_root(cfg)
+
+    def test_init_restore_accepts_remotes(self, tmp_path, monkeypatch):
+        from typer.testing import CliRunner
+
+        import fuelrod_backup.cli as cli_mod
+        from fuelrod_backup.config import _parse_env_file
+
+        monkeypatch.setattr("fuelrod_backup.storage.list_remotes", lambda: ["s3-backup"])
+        f = tmp_path / ".backup"
+        res = CliRunner().invoke(cli_mod.app, [
+            "init", "restore", "-o", str(f), "--add", "s3-backup:db-backup", "--add", "ghost:x",
+            "--add", "S3-BACKUP:db-backup/",
+        ])
+        assert res.exit_code == 0, res.output
+        assert _parse_env_file(f)["RESTORE_DIRS"] == "s3-backup:db-backup | ghost:x"
+        assert "no remote named 'ghost'" in res.output.replace("\n", " ")
+
+
+class TestInitRestorePicker:
+    class Q:
+        """Scripted prompts: select/text pop from queues; confirm answers a fixed value."""
+
+        class Choice:
+            def __init__(self, title, value=None, disabled=None, checked=False):
+                self.title, self.value, self.disabled = title, value, disabled
+
+        def __init__(self, selects, texts=(), confirm=False):
+            self.selects, self.texts, self._confirm = list(selects), list(texts), confirm
+            self.menus = []
+
+        def _a(self, v):
+            class A:
+                def ask(_s):
+                    return v
+            return A()
+
+        def select(self, message, choices, default=None):
+            self.menus.append((message, [c.title for c in choices], [c.value for c in choices]))
+            pick = self.selects.pop(0)
+            return self._a(pick(choices) if callable(pick) else pick)
+
+        def text(self, message, default=""):
+            return self._a(self.texts.pop(0))
+
+        def confirm(self, message, default=False):
+            return self._a(self._confirm)
+
+    def _cfg(self, tmp_path):
+        f = tmp_path / ".backup"
+        f.write_text(
+            f"BASE_DIR={tmp_path}/db\nPUSH_REMOTE=s3-backup:db-backup | D:/OneDrive/Backups\n"
+            "PULL_REMOTE=akilimo-bkp:in\n",
+            encoding="utf-8",
+        )
+        return f
+
+    def test_suggests_push_and_pull_places_and_skips_taken_ones(self, tmp_path, monkeypatch):
+        from fuelrod_backup.cli import _ask_restore_root
+
+        monkeypatch.setattr("fuelrod_backup.storage.rclone_available", lambda: False)
+        q = self.Q(["use:s3-backup:db-backup"])
+        taken = lambda s: s == "D:/OneDrive/Backups"  # noqa: E731
+        assert _ask_restore_root(q, self._cfg(tmp_path), taken) == "s3-backup:db-backup"
+        titles = q.menus[0][1]
+        assert "s3-backup:db-backup  (push destination)" in titles
+        assert "akilimo-bkp:in  (pull source)" in titles
+        assert not any("OneDrive" in t for t in titles)  # already a root
+        assert any("none configured" in t for t in titles)  # rclone missing: remote option is disabled
+
+    def test_rclone_remote_flow_builds_name_path(self, tmp_path, monkeypatch):
+        from fuelrod_backup.cli import _ask_restore_root
+
+        monkeypatch.setattr("fuelrod_backup.storage.rclone_available", lambda: True)
+        monkeypatch.setattr("fuelrod_backup.storage.list_remotes", lambda: ["s3-backup", "akilimo-bkp"])
+        q = self.Q(["remote", "akilimo-bkp"], texts=["/archive/db/"])
+        assert _ask_restore_root(q, self._cfg(tmp_path), lambda s: False) == "akilimo-bkp:archive/db"
+        assert set(q.menus[1][1]) == {"akilimo-bkp:", "s3-backup:"}
+
+    def test_local_manual_and_cancel(self, tmp_path, monkeypatch):
+        from fuelrod_backup.cli import _ask_restore_root
+
+        monkeypatch.setattr("fuelrod_backup.storage.rclone_available", lambda: False)
+        cfg = self._cfg(tmp_path)
+        assert _ask_restore_root(self.Q(["local"], texts=["E:/usb/db"]), cfg, lambda s: False) == "E:/usb/db"
+        assert _ask_restore_root(self.Q(["manual"], texts=["gdrive:x"]), cfg, lambda s: False) == "gdrive:x"
+        assert _ask_restore_root(self.Q(["cancel"]), cfg, lambda s: False) == ""
+        assert _ask_restore_root(self.Q([None]), cfg, lambda s: False) == ""
+
+    def test_menu_adds_a_suggested_remote_and_saves(self, tmp_path, monkeypatch):
+        from typer.testing import CliRunner
+
+        import fuelrod_backup.cli as cli_mod
+        import fuelrod_backup.prompt as prompt_mod
+        from fuelrod_backup.config import _parse_env_file
+
+        monkeypatch.setattr("fuelrod_backup.storage.rclone_available", lambda: False)
+        cfg = self._cfg(tmp_path)
+        q = self.Q(["add", "use:s3-backup:db-backup", "done"], confirm=True)
+        monkeypatch.setattr(prompt_mod, "select", q.select, raising=False)
+        monkeypatch.setattr(prompt_mod, "text", q.text, raising=False)
+        monkeypatch.setattr(prompt_mod, "confirm", q.confirm, raising=False)
+        monkeypatch.setattr(prompt_mod, "Choice", q.Choice, raising=False)
+        res = CliRunner().invoke(cli_mod.app, ["init", "restore", "-o", str(cfg)])
+        assert res.exit_code == 0, res.output
+        assert _parse_env_file(cfg)["RESTORE_DIRS"] == "s3-backup:db-backup"

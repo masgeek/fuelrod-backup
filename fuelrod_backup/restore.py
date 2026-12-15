@@ -199,30 +199,38 @@ def choose_restore_root(cfg: Config, source_dir: str | None = None, interactive:
     ``--from-dir`` wins. Otherwise BASE_DIR plus RESTORE_DIRS are the candidates; when more than one
     exists and the run is interactive the user picks one. Non-interactive runs use BASE_DIR.
     """
+    from .config import looks_remote
+
+    if source_dir and looks_remote(source_dir):
+        cfg.restore_dir = source_dir.strip()  # an rclone remote: its backups are downloaded once the engine is known
+        return cfg.restore_dir
     if source_dir:
         path = Path(source_dir).expanduser()
         if not path.is_dir():
             _die(f"--from-dir is not a directory: {path}")
         cfg.restore_dir = str(path.resolve())
         return cfg.restore_dir
-    existing = [r for r in cfg.restore_roots() if Path(r).is_dir()]
+    existing = [r for r in cfg.restore_roots() if looks_remote(r) or Path(r).is_dir()]
     if len(existing) > 1 and interactive and sys.stdin.isatty():
         from .engine_select import available_engines
 
         choices = []
         for root in cfg.restore_roots():
-            found = ", ".join(available_engines(root)) if Path(root).is_dir() else ""
-            note = f"[{found}]" if found else ("[no engine folders]" if Path(root).is_dir() else "[not found]")
-            tag = "  (BASE_DIR)" if root == cfg.base_dir else ""
+            remote = looks_remote(root)
+            usable = remote or Path(root).is_dir()
+            found = ", ".join(available_engines(root)) if usable else ""
+            note = f"[{found}]" if found else ("[no engine folders]" if usable else "[not found]")
+            tag = "  (BASE_DIR)" if root == cfg.base_dir else ("  (remote)" if remote else "")
             choices.append(questionary.Choice(title=f"{root}{tag}  {note}", value=root, disabled=(
-                None if Path(root).is_dir() else "directory not found"
+                None if usable else "directory not found"
             )))
         picked = questionary.select("Restore from which backup folder?", choices=choices, default=existing[0]).ask()
         if not picked:
             _die("No backup folder selected.")
-        cfg.restore_dir = str(Path(picked).resolve())
+        cfg.restore_dir = picked if looks_remote(picked) else str(Path(picked).resolve())
     elif len(existing) == 1 and existing[0] != cfg.base_dir:
-        cfg.restore_dir = str(Path(existing[0]).resolve())  # BASE_DIR is missing; the one root that exists
+        only = existing[0]  # BASE_DIR is missing; the one root that exists
+        cfg.restore_dir = only if looks_remote(only) else str(Path(only).resolve())
     return cfg.restore_root()
 
 

@@ -6,11 +6,15 @@ import sys
 from pathlib import Path
 
 from . import prompt as questionary
-from .config import Config, DbType, load_all_configs, load_config
+from .config import Config, DbType, load_all_configs, load_config, looks_remote
 
 
 def available_engines(base_dir: str | Path) -> list[str]:
-    """Engine folders (postgres / mariadb / mssql) that exist directly under *base_dir*."""
+    """Engine folders (postgres / mariadb / mssql) directly under *base_dir* (a folder or an rclone remote)."""
+    if looks_remote(str(base_dir)):
+        from .restore_source import remote_engines
+
+        return remote_engines(str(base_dir))
     base = Path(base_dir)
     return [e.value for e in DbType if (base / e.value).is_dir() and not (base / e.value).is_symlink()]
 

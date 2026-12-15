@@ -123,7 +123,7 @@ class Config:
         return self.restore_dir or self.base_dir
 
     def restore_roots(self) -> list[str]:
-        """BASE_DIR first, then RESTORE_DIRS, without duplicates (compared case-insensitively on Windows)."""
+        """BASE_DIR first, then RESTORE_DIRS (folders or rclone remotes), without duplicates."""
         import os
 
         seen: set[str] = set()
@@ -131,7 +131,10 @@ class Config:
         for root in [self.base_dir, *self.restore_dirs]:
             if not root:
                 continue
-            key = os.path.normcase(os.path.abspath(os.path.expanduser(root)))
+            key = (
+                root.strip().rstrip("/").lower() if looks_remote(root)
+                else os.path.normcase(os.path.abspath(os.path.expanduser(root)))
+            )
             if key not in seen:
                 seen.add(key)
                 roots.append(root)
@@ -170,6 +173,13 @@ def _parse_env_file(path: Path) -> dict[str, str]:
 
         result[key] = val
     return result
+
+
+def looks_remote(spec: str) -> bool:
+    """True for an rclone remote (``s3:bucket/dir``); False for a folder, including ``D:\\x`` and ``./x:y``."""
+    head, sep, tail = (spec or "").strip().partition(":")
+    drive_letter = len(head) == 1 and head.isalpha() and tail[:1] in ("/", chr(92))
+    return bool(sep) and "/" not in head and chr(92) not in head and not drive_letter
 
 
 def split_paths(text: str) -> list[str]:
