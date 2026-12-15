@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Python 3.13+ (CI covers 3.13–3.15), Poetry-managed CLI (`fuelrod-backup`, short alias `fr-bkp`).
+Python 3.13+ (CI covers 3.13–3.15), Poetry-managed CLI (`fuelrod-backup`, short aliases `fr-bkp`, `fbkp`).
 
 ## Commands
 

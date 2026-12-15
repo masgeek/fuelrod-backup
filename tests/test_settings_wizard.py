@@ -255,13 +255,17 @@ class TestDocsStayInSync:
 
     def test_every_command_is_in_the_readme_command_list(self):
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
-        names = {c.name or c.callback.__name__.replace("_", "-") for c in cli_mod.app.registered_commands}
+        names = {
+            c.name or c.callback.__name__.replace("_", "-")
+            for c in cli_mod.app.registered_commands if not c.hidden  # hidden = short aliases (bk, rs, ls)
+        }
         missing = sorted(n for n in names if f"fuelrod-backup {n}" not in readme)
         assert not missing, f"add {missing} to the CLI Commands list in README.md"
 
     def test_every_module_is_in_the_architecture_doc(self):
         doc = (ROOT / "docs" / "ARCHITECTURE.md").read_text(encoding="utf-8")
-        modules = sorted(p.stem for p in (ROOT / "fuelrod_backup").glob("*.py") if p.stem != "__init__")
+        skip = ("__init__", "__main__")
+        modules = sorted(p.stem for p in (ROOT / "fuelrod_backup").glob("*.py") if p.stem not in skip)
         missing = [m for m in modules if f"`{m}.py`" not in doc]
         assert not missing, f"add {missing} to the module table in docs/ARCHITECTURE.md"
 

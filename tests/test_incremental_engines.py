@@ -893,3 +893,27 @@ class TestPerEngineLists:
         text = cfg_file.read_text(encoding="utf-8")
         assert 'PG_BACKUP_DATABASES=["pgdb"]' in text and 'MY_BACKUP_DATABASES=["crm"]' in text
         assert seen == ["postgres", "mariadb"]
+
+
+class TestCommandAliases:
+    def test_aliases_are_hidden_and_resolve_to_their_target(self):
+        from fuelrod_backup import cli as cli_mod
+
+        by_name = {c.name: c for c in cli_mod.app.registered_commands}
+        for alias, target in cli_mod.COMMAND_ALIASES.items():
+            assert by_name[alias].hidden is True
+            real = next(c for c in cli_mod.app.registered_commands if c.callback is cli_mod._ALIAS_TARGETS[target])
+            assert real.name in (target, None) and by_name[alias].callback is real.callback
+
+    def test_alias_runs_like_the_command(self):
+        from typer.testing import CliRunner
+
+        from fuelrod_backup import cli as cli_mod
+
+        runner = CliRunner()
+        for alias, target in cli_mod.COMMAND_ALIASES.items():
+            res = runner.invoke(cli_mod.app, [alias, "--help"])
+            assert res.exit_code == 0, (alias, res.output)
+            assert "Usage" in res.output
+        listing = runner.invoke(cli_mod.app, ["--help"]).output
+        assert not any(f" {alias} " in listing for alias in cli_mod.COMMAND_ALIASES)

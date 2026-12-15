@@ -27,7 +27,8 @@ def _version_callback(value: bool) -> None:
 
 app = typer.Typer(
     name="fuelrod-backup",
-    help="Interactive database backup and restore tool (PostgreSQL, MariaDB, MSSQL).",
+    help="Interactive database backup and restore tool (PostgreSQL, MariaDB, MSSQL).\n\n"
+         "Aliases: fr-bkp, fbkp (commands) \u2022 bk = backup, rs = restore, ls = list.",
     add_completion=False,
 )
 
@@ -166,7 +167,7 @@ def backup(
         as_json: Annotated[bool, _JSON_OPT] = False,
         config_file: Annotated[Path | None, _CONFIG_OPT] = None,
 ) -> None:
-    """Back up one or more databases (postgres | mariadb | mssql).
+    """Back up one or more databases (postgres | mariadb | mssql). Alias: bk.
 
     Use --all-engines to back up every engine whose PG_/MY_/MS_ credentials
     are configured, running all engines in parallel.
@@ -287,7 +288,7 @@ def restore(
         as_json: Annotated[bool, _JSON_OPT] = False,
         config_file: Annotated[Path | None, _CONFIG_OPT] = None,
 ) -> None:
-    """Restore a database from a dump file (postgres | mariadb | mssql).
+    """Restore a database from a dump file (postgres | mariadb | mssql). Alias: rs.
 
     Interactive by default. With --no-interactive every prompt is replaced by
     an explicit option: --db is required (--project only for a project-folder layout),
@@ -541,7 +542,7 @@ def list_cmd(
         as_json: Annotated[bool, _JSON_OPT] = False,
         config_file: Annotated[Path | None, _CONFIG_OPT] = None,
 ) -> None:
-    """List backups under BASE_DIR per engine and database (size, age, encrypted, incremental)."""
+    """List backups under BASE_DIR per engine and database (size, age, encrypted, incremental). Alias: ls."""
     from .catalog import list_backups
     from .fileutil import human_size
 
@@ -2367,8 +2368,8 @@ def pull_init(
     if output is None:
         output = user_config_dir() / ".backup"
     _save_pull_source(q, output.resolve())
-
     _run_extras(q, output.resolve(), "pull", "Pull behaviour")
+
 
 @init_app.command("push")
 def push_init(
@@ -2384,7 +2385,6 @@ def push_init(
     if output is None:
         output = user_config_dir() / ".backup"
     _save_remote_target(q, output.resolve(), "PUSH")
-
     _run_extras(q, output.resolve(), "push", "Push behaviour")
 
 
@@ -2433,6 +2433,7 @@ def _register_init_features() -> None:
 
 
 _register_init_features()
+
 
 @app.command("n8n-backup")
 def n8n_backup_cmd(
@@ -2888,6 +2889,12 @@ def sync_cmd(
 
 
 app.command("push", help="Upload backups to an rclone remote (alias of sync).")(sync_cmd)
+
+# Short command aliases (hidden from --help; same function, same options).
+COMMAND_ALIASES: dict[str, str] = {"bk": "backup", "rs": "restore", "ls": "list"}
+_ALIAS_TARGETS = {"backup": backup, "restore": restore, "list": list_cmd}
+for _alias, _target in COMMAND_ALIASES.items():
+    app.command(_alias, hidden=True, help=f"Alias of `{_target}`.")(_ALIAS_TARGETS[_target])
 
 
 @app.command("migrate")

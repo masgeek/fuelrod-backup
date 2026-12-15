@@ -44,6 +44,7 @@ dependencies = [
 [project.scripts]
 fuelrod-backup = "fuelrod_backup.cli:app"
 fr-bkp = "fuelrod_backup.cli:app"
+fbkp = "fuelrod_backup.cli:app"
 
 [dependency-groups]
 dev = [
