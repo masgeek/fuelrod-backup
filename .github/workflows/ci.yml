@@ -1,9 +1,11 @@
 name: CI
 
-# Stages:  lint → (test ‖ integration)
+# Every job uses the shared ./.github/actions/setup-poetry action (pinned Poetry, one venv cache key).
+# Stages:  lint → (test ‖ integration) → build
 #   lint         ruff, the gate for everything below
 #   test         unit tests on every supported Python
 #   integration  real PostgreSQL + MariaDB service containers
+#   build        package builds (sdist + wheel), kept as a 7-day artifact; runs only when tests pass
 
 on:
   push:
@@ -37,23 +39,9 @@ jobs:
         with:
           fetch-depth: 1
 
-      - uses: actions/setup-python@v7
+      - uses: ./.github/actions/setup-poetry
         with:
           python-version: "3.15"
-
-      - name: Install Poetry
-        uses: snok/install-poetry@v1
-        with:
-          virtualenvs-in-project: true
-
-      - name: Cache virtualenv
-        uses: actions/cache@v6
-        with:
-          path: .venv
-          key: venv-lint-${{ runner.os }}-${{ hashFiles('poetry.lock') }}
-
-      - name: Install dependencies
-        run: poetry install
 
       - name: Lint with ruff
         run: poetry run ruff check .
@@ -66,32 +54,15 @@ jobs:
       fail-fast: false
       matrix:
         python-version: [ "3.13", "3.14", "3.15" ]
-    concurrency:
-      group: test-py${{ matrix.python-version }}-${{ github.head_ref || github.ref_name }}
-      cancel-in-progress: true
 
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 1
 
-      - uses: actions/setup-python@v7
+      - uses: ./.github/actions/setup-poetry
         with:
           python-version: ${{ matrix.python-version }}
-
-      - name: Install Poetry
-        uses: snok/install-poetry@v1
-        with:
-          virtualenvs-in-project: true
-
-      - name: Cache virtualenv
-        uses: actions/cache@v6
-        with:
-          path: .venv
-          key: venv-${{ matrix.python-version }}-${{ runner.os }}-${{ hashFiles('poetry.lock') }}
-
-      - name: Install dependencies
-        run: poetry install
 
       - name: Run tests
         run: poetry run pytest -v --tb=short --junitxml=test-results.xml
@@ -111,9 +82,6 @@ jobs:
     name: Integration (real databases)
     needs: [ lint ]
     runs-on: ubuntu-latest
-    concurrency:
-      group: integration-${{ github.head_ref || github.ref_name }}
-      cancel-in-progress: true
 
     services:
       postgres:
@@ -154,10 +122,6 @@ jobs:
         with:
           fetch-depth: 1
 
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.13"
-
       - name: Install database client tools
         run: |
           sudo apt-get update
@@ -165,19 +129,9 @@ jobs:
           pg_dump --version
           mariadb-dump --version
 
-      - name: Install Poetry
-        uses: snok/install-poetry@v1
+      - uses: ./.github/actions/setup-poetry
         with:
-          virtualenvs-in-project: true
-
-      - name: Cache virtualenv
-        uses: actions/cache@v6
-        with:
-          path: .venv
-          key: venv-it-${{ runner.os }}-${{ hashFiles('poetry.lock') }}
-
-      - name: Install dependencies
-        run: poetry install
+          python-version: "3.13"
 
       - name: Run integration tests
         run: poetry run pytest tests/integration -v --tb=short --junitxml=integration-results.xml
@@ -189,3 +143,27 @@ jobs:
           name: integration-results
           path: integration-results.xml
           retention-days: 1
+
+  build:
+    name: Build package
+    needs: [ test, integration ]
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - uses: ./.github/actions/setup-poetry
+        with:
+          python-version: "3.15"
+
+      - name: Build package
+        run: poetry build
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist/
+          retention-days: 7
