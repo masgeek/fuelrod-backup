@@ -1419,20 +1419,35 @@ def _print_incremental_scan(results: list[dict]) -> None:
             mark = "[green]✓[/]" if p["status"] == "ok" else "[red]✗[/]"
             console.print(f"  {mark} {p['message']}" + (f"  [dim]{p['hint']}[/]" if p["hint"] else ""))
         table = Table(show_header=True, header_style="bold")
-        for column in ("Database", "Schema", "Size", "Verdict"):
+        for column in ("Database", "Schema", "Size", "Incremental", "Verdict"):
             table.add_column(column)
         for d in result["databases"]:
             color = style.get(d["status"], "white")
+            on = "[green]● applied[/]" if d.get("applied") else "[dim]○ not applied[/]"
+            tracked = d.get("tracked_schemas") or []
             if not d["schemas"]:
-                table.add_row(d["database"], "-", "-", f"[{color}]{d['status']}[/]  {'; '.join(d['problems'])}")
+                table.add_row(
+                    d["database"], "-", "-", on, f"[{color}]{d['status']}[/]  {'; '.join(d['problems'])}",
+                )
             for i, s in enumerate(d["schemas"]):
                 verdict = ""
                 if s["candidate"]:
                     verdict = f"[{color}]{d['status']}[/]" + (f"  {'; '.join(d['problems'])}" if d["problems"] else "")
                 label = d["database"] if i == 0 else ""
-                name = "(whole database)" if d.get("unit") == "database" else s["schema"]
-                table.add_row(label, name, s["size"], verdict or "[dim]below threshold[/]")
+                if d.get("unit") == "database":
+                    name, mark = "(whole database)", on
+                elif d.get("applied"):
+                    name = s["schema"]
+                    mark = "[green]● tracked[/]" if not tracked or s["schema"] in tracked else "[dim]○ not tracked[/]"
+                else:
+                    name, mark = s["schema"], on if i == 0 else ""
+                table.add_row(label, name, s["size"], mark, verdict or "[dim]below threshold[/]")
         console.print(table)
+        applied = [d["database"] for d in result["databases"] if d.get("applied")]
+        console.print(
+            f"  Incremental is already applied to {len(applied)} of {len(result['databases'])} database(s)"
+            + (f": {', '.join(applied)}" if applied else "") + "."
+        )
 
 
 def _print_incremental_check(results: list[dict]) -> None:
@@ -3610,6 +3625,170 @@ def pull_cmd(
     )
     if code:
         raise typer.Exit(code=code)
+
+
+@app.command("move-schema")
+def move_schema_cmd(
+        schema: Annotated[str, typer.Argument(help="Schema to move, e.g. workflow.")],
+        source: Annotated[
+            str | None,
+            typer.Option("--from-db", "--from", help="Database the schema is in (asked when omitted)."),
+        ] = None,
+        target: Annotated[
+            str | None,
+            typer.Option("--to-db", "--to", help="Database to move it to (asked when omitted)."),
+        ] = None,
+        create_db: Annotated[
+            bool,
+            typer.Option("--create-db", help="Create the target database when it does not exist."),
+        ] = False,
+        drop_source: Annotated[
+            bool,
+            typer.Option(
+                "--drop-source",
+                help="After the copy is verified, drop the schema from the source database (refused while objects "
+                     "outside the schema depend on it). Default: keep it.",
+            ),
+        ] = False,
+        resume: Annotated[
+            bool,
+            typer.Option(
+                "--resume",
+                help="The copy is already in the target database: verify it against the source instead of copying "
+                     "again (use with --drop-source to finish a move).",
+            ),
+        ] = False,
+        keep_owner: Annotated[
+            bool,
+            typer.Option("--keep-owner", help="Keep owners and privileges (the roles must exist in the target)."),
+        ] = False,
+        yes: Annotated[bool, typer.Option("--yes", "-y", help="Do not ask for confirmation.")] = False,
+        dry_run: Annotated[
+            bool,
+            typer.Option("--dry-run", "-d", help="Run the checks and show the plan; change nothing."),
+        ] = False,
+        as_json: Annotated[bool, _JSON_OPT] = False,
+        config_file: Annotated[Path | None, _CONFIG_OPT] = None,
+) -> None:
+    """Move a PostgreSQL schema to another database on the same server (copy, verify, then optionally drop).
+
+    A safety dump of the schema is written first; the source is only dropped after every table's row count matches
+    the copy, and only with --drop-source (or by typing the schema name when asked).
+    """
+    from .adapters import get_adapter
+    from .lock import LockError, run_lock
+    from .move_schema import MoveAborted, MoveError, Ops, move_schema
+
+    _enable_json(as_json)
+    cfg = load_config(config_file, db_type_override="postgres")
+    adapter = get_adapter(cfg)
+    interactive = not yes and not as_json and _stdin_is_tty()
+    try:
+        adapter.check_connection()
+        databases = adapter.list_databases()
+    except Exception as exc:  # noqa: BLE001
+        _fail(f"Cannot reach PostgreSQL: {exc}", EXIT_FAILURE)
+    if (source is None or target is None) and not interactive:
+        _fail("Give --from-db and --to-db (they are only asked for on a terminal).", EXIT_USAGE)
+    if drop_source and not (yes or interactive):
+        _fail("--drop-source needs --yes when there is no terminal.", EXIT_USAGE)
+    if interactive:
+        from . import prompt as q
+
+        if source is None:
+            source = q.select(f"Move {schema} out of which database?", choices=databases).ask()
+        if target is None and source:
+            others = [d for d in databases if d != source]
+            picked = q.select(
+                "Move it to which database?",
+                choices=[*others, q.Choice("(a new database…)", value="")],
+            ).ask()
+            if picked == "":
+                picked = q.text("Name of the new database:").ask()
+                create_db = bool(picked)
+            target = picked
+        if not source or not target:
+            console.print("[yellow]Aborted: nothing was changed.[/]")
+            raise typer.Exit(code=EXIT_ABORTED)
+
+    def say(message: str) -> None:
+        if not json_enabled():
+            console.print(f"  [dim]{message}[/]")
+
+    def confirm_copy(rep) -> bool:
+        if not json_enabled():
+            _print_move_plan(rep)
+        note = f" ({target} will be created)" if target not in databases else ""
+        return yes or not interactive or typer.confirm(f"Copy {source}.{schema} into {target}?{note}", default=False)
+
+    def confirm_drop(rep) -> bool:
+        if yes or not interactive:
+            return True
+        answer = typer.prompt(
+            f"Verified. Type the schema name to DROP {source}.{schema} now, or press Enter to keep it",
+            default="", show_default=False,
+        )
+        return answer.strip() == schema
+
+    try:
+        with run_lock(cfg.base_dir, "postgres", "move-schema"):
+            rep = move_schema(
+                cfg, adapter, Ops(adapter._runner), schema, source, target,
+                create_db=create_db, drop_source=drop_source or interactive, keep_owner=keep_owner, dry_run=dry_run,
+                resume=resume,
+                confirm_copy=confirm_copy, confirm_drop=confirm_drop if (interactive or drop_source) else None, say=say,
+            )
+    except LockError as exc:
+        _fail(str(exc), EXIT_FAILURE)
+    except MoveAborted:
+        console.print("[yellow]Aborted: nothing was changed.[/]")
+        raise typer.Exit(code=EXIT_ABORTED) from None
+    except MoveError as exc:
+        _fail(str(exc), EXIT_FAILURE)
+    if json_enabled():
+        emit(rep.to_dict())
+        if rep.problems:
+            raise typer.Exit(code=EXIT_FAILURE)
+        return
+    if rep.problems:
+        _print_move_plan(rep)
+        raise typer.Exit(code=EXIT_FAILURE)
+    if dry_run:
+        _print_move_plan(rep)
+        console.print("  [dim]Dry run: nothing was changed.[/]")
+        return
+    console.print(
+        f"\n[green]✓[/] {schema}: {len(rep.tables)} table(s), {sum(rep.tables.values())} row(s) copied from "
+        f"{source} to {target} and verified."
+    )
+    console.print(f"  Safety dump: {rep.safety_dump}")
+    console.print(
+        f"  [green]{source}.{schema} was dropped.[/]" if rep.dropped_source
+        else f"  [yellow]{source}.{schema} was kept.[/] Remove it later with: fuelrod-backup move-schema {schema} "
+        f"--from-db {source} --to-db {target} --resume --drop-source"
+    )
+    for w in rep.warnings:
+        console.print(f"  [yellow]![/] {w}")
+    console.print(
+        "  Point the application at the new database (for n8n: DB_POSTGRESDB_DATABASE and DB_POSTGRESDB_SCHEMA)."
+    )
+
+
+def _print_move_plan(rep) -> None:
+    from rich.table import Table
+
+    console.print(f"\n[bold]Move schema[/] {rep.schema}:  {rep.source} → {rep.target}")
+    if rep.tables:
+        table = Table(show_header=True, header_style="bold")
+        table.add_column("Table")
+        table.add_column("Rows", justify="right")
+        for name, rows in rep.tables.items():
+            table.add_row(name, str(rows))
+        console.print(table)
+    for p in rep.problems:
+        console.print(f"  [red]✗[/] {p}")
+    for w in rep.warnings:
+        console.print(f"  [yellow]![/] {w}")
 
 
 @app.command("wal-prune")
