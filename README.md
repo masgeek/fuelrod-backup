@@ -71,7 +71,7 @@ fuelrod-backup restore
 ## CLI Commands
 
 ```text
-fuelrod-backup init       [OPTIONS]
+fuelrod-backup init [OPTIONS]
 fuelrod-backup init incremental [OPTIONS]
 fuelrod-backup init databases [OPTIONS]
 fuelrod-backup list       [OPTIONS]
@@ -86,13 +86,13 @@ fuelrod-backup migrate    [OPTIONS]
 fuelrod-backup n8n-backup  [OPTIONS]
 fuelrod-backup n8n-restore [OPTIONS]
 fuelrod-backup sync        [OPTIONS]
-fuelrod-backup init sync   [OPTIONS]
+fuelrod-backup init sync [OPTIONS]
 fuelrod-backup remotes     [OPTIONS]
 fuelrod-backup purge       [OPTIONS]
 fuelrod-backup pull        [OPTIONS]
-fuelrod-backup init pull   [OPTIONS]
+fuelrod-backup init pull [OPTIONS]
 fuelrod-backup push        [OPTIONS]   (alias of sync)
-fuelrod-backup init push   [OPTIONS]
+fuelrod-backup init push [OPTIONS]
 fuelrod-backup quota       [OPTIONS]
 fuelrod-backup schedule    [OPTIONS]
 fuelrod-backup exec        KEY -- COMMAND
