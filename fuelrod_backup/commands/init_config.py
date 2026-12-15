@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated
 
@@ -418,7 +419,26 @@ def _init_multi_engine(q, output: Path, updating: bool, existing_raw: dict[str, 
     _write_config(output, lines, updating, remove=dropped)
 
 
-def _init_single_engine(q, output: Path, updating: bool, existing_cfg, existing_raw: dict[str, str]) -> None:
+@dataclass
+class _SingleEngineAnswers:
+    """Everything the single-engine wizard asks for."""
+
+    db_type: str
+    use_docker: bool
+    service: str
+    host: str
+    port: str
+    username: str
+    password: str
+    base_dir: str
+    compress: bool
+    keep_days: int
+    conn_timeout: int
+    binaries: dict[str, str]  # engine-specific settings, in file order
+
+
+def _ask_single_engine(q, output: Path, updating: bool, existing_cfg) -> _SingleEngineAnswers:
+    """Run the prompts (engine, connection, credentials, storage, advanced) with the existing values as defaults."""
     # ── Engine ─────────────────────────────────────────────────────
     console.rule("[bold cyan]Database engine[/]")
     existing_db_type = existing_cfg.db_type.value if existing_cfg else "postgres"
@@ -523,34 +543,49 @@ def _init_single_engine(q, output: Path, updating: bool, existing_cfg, existing_
     if db_type == "postgres":
         pg_dump_cmd    = q.text("pg_dump command (PG_DUMP_CMD)",       default=ex_pg_dump).ask()    or ex_pg_dump
         pg_restore_cmd = q.text("pg_restore command (PG_RESTORE_CMD)", default=ex_pg_restore).ask() or ex_pg_restore
+        binaries = {"PG_DUMP_CMD": pg_dump_cmd, "PG_RESTORE_CMD": pg_restore_cmd}
     elif db_type == "mariadb":
         mysql_dump_cmd = q.text("Dump command (MYSQL_DUMP_CMD)",   default=ex_mysql_dump).ask() or ex_mysql_dump
         mysql_cmd      = q.text("Client command (MYSQL_CMD)",       default=ex_mysql_cmd).ask()  or ex_mysql_cmd
+        binaries = {"MYSQL_DUMP_CMD": mysql_dump_cmd, "MYSQL_CMD": mysql_cmd}
     else:
         mssql_backup_dir = q.text(
             "Backup directory inside container (MSSQL_BACKUP_DIR)",
             default=ex_mssql_dir,
         ).ask() or ex_mssql_dir
+        binaries = {"MSSQL_BACKUP_DIR": mssql_backup_dir}
 
-    # ── Summary ────────────────────────────────────────────────────
+    return _SingleEngineAnswers(
+        db_type=db_type, use_docker=use_docker, service=service, host=host, port=port, username=username,
+        password=password, base_dir=base_dir, compress=compress, keep_days=keep_days, conn_timeout=conn_timeout,
+        binaries=binaries,
+    )
+
+
+def _print_single_engine_summary(output: Path, a: _SingleEngineAnswers) -> None:
     console.print()
     console.print(Panel("[bold]Config summary[/]", expand=False))
     console.print(f"  Output file   : [bold]{output}[/]")
-    console.print(f"  Engine        : [cyan]{db_type}[/]")
-    console.print(f"  Mode          : {'Docker — ' + service if use_docker else f'Direct — {host}:{port}'}")
-    console.print(f"  User          : {username}")
-    console.print(f"  Password      : {'(set)' if password else '[red]NOT SET[/]'}")
-    console.print(f"  Backup dir    : {base_dir}/{db_type}/")
-    console.print(f"  Compress      : {compress}")
-    console.print(f"  Retain        : {keep_days} days")
-    console.print(f"  Timeout       : {conn_timeout}s")
+    console.print(f"  Engine        : [cyan]{a.db_type}[/]")
+    console.print(f"  Mode          : {'Docker — ' + a.service if a.use_docker else f'Direct — {a.host}:{a.port}'}")
+    console.print(f"  User          : {a.username}")
+    console.print(f"  Password      : {'(set)' if a.password else '[red]NOT SET[/]'}")
+    console.print(f"  Backup dir    : {a.base_dir}/{a.db_type}/")
+    console.print(f"  Compress      : {a.compress}")
+    console.print(f"  Retain        : {a.keep_days} days")
+    console.print(f"  Timeout       : {a.conn_timeout}s")
     console.print()
 
-    action = "Update" if updating else "Write"
-    if not q.confirm(f"{action} config file?", default=True).ask():
-        console.print("[yellow]Aborted.[/]")
-        raise typer.Exit(0)
 
+_BINARIES_HEADER = {
+    "postgres": "# ── PostgreSQL binaries (on PATH or inside container) ───────────",
+    "mariadb": "# ── MariaDB / MySQL binaries ────────────────────────────────────",
+    "mssql": "# ── MSSQL ───────────────────────────────────────────────────────",
+}
+
+
+def _single_engine_lines(updating: bool, a: _SingleEngineAnswers) -> list[str]:
+    """The .backup file content for the single-engine wizard."""
     lines: list[str] = [
         "# fuelrod-backup configuration",
         f"# {'Updated' if updating else 'Generated'} by: fuelrod-backup init",
@@ -558,48 +593,43 @@ def _init_single_engine(q, output: Path, updating: bool, existing_cfg, existing_
         "# Place this file in the directory you run fuelrod-backup from,",
         "# or pass it explicitly with: fuelrod-backup --config /path/to/.backup",
         "",
-        f"DB_TYPE={db_type}",
+        f"DB_TYPE={a.db_type}",
         "",
         "# ── Connection ──────────────────────────────────────────────────",
-        f"DB_USERNAME={username}",
-        f"DB_PASSWORD={password}",
-        f"DB_HOST={host}",
-        f"DB_PORT={port}",
+        f"DB_USERNAME={a.username}",
+        f"DB_PASSWORD={a.password}",
+        f"DB_HOST={a.host}",
+        f"DB_PORT={a.port}",
         "",
         "# ── Docker ──────────────────────────────────────────────────────",
-        f"USE_DOCKER={'true' if use_docker else 'false'}",
-        f"SERVICE={service}",
+        f"USE_DOCKER={'true' if a.use_docker else 'false'}",
+        f"SERVICE={a.service}",
         "",
         "# ── Backup storage ──────────────────────────────────────────────",
-        f"BASE_DIR={base_dir}",
-        f"COMPRESS_FILE={'true' if compress else 'false'}",
-        f"KEEP_DAYS={keep_days}",
+        f"BASE_DIR={a.base_dir}",
+        f"COMPRESS_FILE={'true' if a.compress else 'false'}",
+        f"KEEP_DAYS={a.keep_days}",
         "",
         "# ── Timeouts ────────────────────────────────────────────────────",
-        f"CONNECTION_TIMEOUT={conn_timeout}",
+        f"CONNECTION_TIMEOUT={a.conn_timeout}",
+        "",
+        _BINARIES_HEADER[a.db_type if a.db_type in _BINARIES_HEADER else "mssql"],
+        *(f"{key}={value}" for key, value in a.binaries.items()),
         "",
     ]
+    return lines
 
-    if db_type == "postgres":
-        lines += [
-            "# ── PostgreSQL binaries (on PATH or inside container) ───────────",
-            f"PG_DUMP_CMD={pg_dump_cmd}",
-            f"PG_RESTORE_CMD={pg_restore_cmd}",
-            "",
-        ]
-    elif db_type == "mariadb":
-        lines += [
-            "# ── MariaDB / MySQL binaries ────────────────────────────────────",
-            f"MYSQL_DUMP_CMD={mysql_dump_cmd}",
-            f"MYSQL_CMD={mysql_cmd}",
-            "",
-        ]
-    else:
-        lines += [
-            "# ── MSSQL ───────────────────────────────────────────────────────",
-            f"MSSQL_BACKUP_DIR={mssql_backup_dir}",
-            "",
-        ]
+
+def _init_single_engine(q, output: Path, updating: bool, existing_cfg, existing_raw: dict[str, str]) -> None:
+    answers = _ask_single_engine(q, output, updating, existing_cfg)
+    _print_single_engine_summary(output, answers)
+
+    action = "Update" if updating else "Write"
+    if not q.confirm(f"{action} config file?", default=True).ask():
+        console.print("[yellow]Aborted.[/]")
+        raise typer.Exit(0)
+
+    lines = _single_engine_lines(updating, answers)
 
     # Off-site sync
     if q.confirm("\nConfigure an off-site sync remote now?", default=False).ask():
