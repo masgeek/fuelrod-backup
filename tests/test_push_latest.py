@@ -165,7 +165,7 @@ class TestDeleteLocalDefault:
         seen = {}
         monkeypatch.setattr("fuelrod_backup.storage.run_sync", lambda cfg, **kw: seen.update(kw) or 0)
         cfg = Config()
-        monkeypatch.setattr(cli_mod, "load_config", lambda *a, **k: cfg)
+        monkeypatch.setattr("fuelrod_backup.commands.transfer.load_config", lambda *a, **k: cfg)
 
         def run(keep):
             seen.clear()
