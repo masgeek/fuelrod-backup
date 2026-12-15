@@ -8,6 +8,9 @@ inputs:
   poetry-version:
     description: Poetry version (pinned in one place so CI and release always agree)
     default: "2.5.3"
+  dynamic-versioning:
+    description: Install the poetry-dynamic-versioning plugin (needed to build a package with its Git-derived version)
+    default: "false"
   install:
     description: Run `poetry install` (set to "false" when only the poetry binary is needed)
     default: "true"
@@ -24,6 +27,11 @@ runs:
       with:
         virtualenvs-in-project: true
         version: ${{ inputs.poetry-version }}
+
+    - name: Install poetry-dynamic-versioning
+      if: inputs.dynamic-versioning == 'true'
+      shell: bash
+      run: poetry self add "poetry-dynamic-versioning[plugin]>=1.8.0,<2.0.0"
 
     # One key per Python version + lock file, shared by every job and workflow that uses it.
     - name: Cache virtualenv

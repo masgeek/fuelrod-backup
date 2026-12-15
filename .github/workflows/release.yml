@@ -3,8 +3,8 @@ name: Release
 # Stages:  prepare → verify → version → build → publish
 #   prepare  decide whether there is anything to release
 #   verify   lint + unit tests on main's tip
-#   version  compute the next tag, sync pyproject.toml and push the bump commit
-#   build    build the sdist/wheel from the bump commit
+#   version  compute the next tag and create it on main's tip (nothing is committed back)
+#   build    stamp the tag into pyproject.toml in the CI workspace only, then build the sdist/wheel
 #   publish  GitHub Release + PyPI (the only stage behind the `pypi` environment)
 
 on:
@@ -88,14 +88,14 @@ jobs:
 
   # ── Stage 3: version ─────────────────────────────────────────────────────────
   version:
-    name: Version (tag + bump)
+    name: Version (tag)
     needs: [ prepare, verify ]
     if: needs.prepare.outputs.release == 'true'
     runs-on: ubuntu-latest
     outputs:
       new_tag: ${{ steps.tag_version.outputs.new_tag }}
       changelog: ${{ steps.tag_version.outputs.changelog }}
-      sha: ${{ steps.bump.outputs.sha }}
+      sha: ${{ steps.head.outputs.sha }}
     steps:
       - name: Generate GitHub App token
         id: app-token
@@ -109,16 +109,14 @@ jobs:
           ref: main
           # The tag action needs full history and all existing tags to compute the next semver bump.
           fetch-depth: 0
-          # The app token lets the version-bump commit push to main without violating branch
-          # protection. Requires the app to be allowed to bypass it under Settings → Branches.
-          token: ${{ steps.app-token.outputs.token }}
 
       - name: Fetch tags
         run: git fetch --tags
 
-      - uses: ./.github/actions/setup-poetry
-        with:
-          install: "false"
+      - name: Pin the commit to release
+        id: head
+        # Tag exactly this commit (main's tip right now), not whatever commit the PR event carried.
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Generate tag
         id: tag_version
@@ -127,30 +125,7 @@ jobs:
           github_token: ${{ steps.app-token.outputs.token }}
           tag_prefix: ""
           create_annotated_tag: true
-
-      - name: Sync pyproject.toml version to tag
-        # Keeps pyproject.toml consistent with the Git tag so the published wheel and sdist carry
-        # the correct version string.
-        run: poetry version ${{ steps.tag_version.outputs.new_tag }}
-
-      - name: Commit and push version bump
-        id: bump
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add pyproject.toml
-          if git diff --cached --quiet; then
-            # pyproject.toml already carries this version (e.g. it was bumped by hand or by an
-            # earlier run), so there is nothing to commit; building from main's tip is correct.
-            echo "pyproject.toml already at ${{ steps.tag_version.outputs.new_tag }}; no bump commit needed."
-          else
-            git commit -m "chore: release ${{ steps.tag_version.outputs.new_tag }}"
-            # main was checked out at its tip and releases are serialised, so this is a fast-forward;
-            # the rebase only guards against someone pushing to main while this run was working.
-            git pull --rebase origin main
-            git push origin HEAD:main
-          fi
-          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          commit_sha: ${{ steps.head.outputs.sha }}
 
   # ── Stage 4: build ───────────────────────────────────────────────────────────
   build:
@@ -160,13 +135,19 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          # The bump commit, so the artifacts carry the released version.
+          # The tagged commit; the version is stamped into pyproject.toml below.
           ref: ${{ needs.version.outputs.sha }}
           fetch-depth: 1
 
       - uses: ./.github/actions/setup-poetry
+        with:
+          dynamic-versioning: "true"
 
       - name: Build
+        # The version is derived by poetry-dynamic-versioning, forced to the tag just created so the
+        # published package always matches it. Nothing is written back to the repository.
+        env:
+          POETRY_DYNAMIC_VERSIONING_BYPASS: ${{ needs.version.outputs.new_tag }}
         run: poetry build
 
       - name: Upload dist

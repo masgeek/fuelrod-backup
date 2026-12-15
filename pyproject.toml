@@ -1,6 +1,6 @@
 [project]
 name = "fuelrod-backup"
-version = "6.2.0"
+dynamic = ["version"]  # derived from the Git tag by poetry-dynamic-versioning (see [tool.poetry-dynamic-versioning])
 description = "Interactive backup and restore CLI for PostgreSQL, MariaDB, and MSSQL."
 authors = [
     { name = "masgeek", email = "barsamms@gmail.com" }
@@ -56,6 +56,7 @@ dev = [
 
 [tool.poetry]
 packages = [{ include = "fuelrod_backup" }]
+version = "0.0.0"  # placeholder only: poetry-dynamic-versioning replaces it at build time, nothing reads it
 
 [tool.pytest.ini_options]
 markers = ["integration: needs real database servers (see tests/integration/conftest.py)"]
@@ -83,5 +84,16 @@ ignore = [
 "tests/**" = ["S101", "S105", "S106"]
 
 [build-system]
-requires = ["poetry-core>=2.0.0,<3.0.0"]
-build-backend = "poetry.core.masonry.api"
+requires = ["poetry-core>=2.0.0,<3.0.0", "poetry-dynamic-versioning>=1.8.0,<2.0.0"]
+build-backend = "poetry_dynamic_versioning.backend"
+
+# The version comes from Git tags, never from this file, so CI has nothing to commit back.
+#   on tag 6.1.0           -> 6.1.0
+#   2 commits after it     -> 6.1.1.dev2+g<sha>
+#   forced (any version)   -> POETRY_DYNAMIC_VERSIONING_BYPASS=1.2.3 poetry build
+[tool.poetry-dynamic-versioning]
+enable = true
+vcs = "git"
+pattern = "default-unprefixed"  # tags are 6.1.0, not v6.1.0
+style = "pep440"
+bump = true
