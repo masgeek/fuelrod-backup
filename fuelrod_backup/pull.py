@@ -27,7 +27,7 @@ from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn, TimeEl
 
 from .config import Config, DbType
 from .fileutil import human_size
-from .manifest import MANIFEST_NAME, read_remote, refresh_remote
+from .manifest import MANIFEST_NAME, read_remote_full, refresh_remote
 from .notify import EXIT_FAILURE, EXIT_OK
 from .output import emit, error, json_enabled, register, warn
 from .pullhistory import PullHistory, history_key
@@ -94,6 +94,7 @@ class PullContext:
     verify: bool = False
     dry_run: bool = False
     latest: int = 0  # newest backups per database to download (0 = all)
+    chains: dict[str, dict] = field(default_factory=dict)  # engine/database -> chain recorded in the manifest
     only: set[str] | None = None  # exact ``engine/database/file`` paths picked by hand
 
 
@@ -196,7 +197,7 @@ def _wanted(files: list[RemoteFile], ctx: PullContext, prefix: str = "") -> tupl
         chosen.append(f)
     if ctx.latest > 0 and ctx.only is None:
         # Newest N per database; its manifest and an incremental's full base come along (storage.select_latest).
-        chosen = select_latest(chosen, ctx.latest)
+        chosen = select_latest(chosen, ctx.latest, ctx.chains.get(prefix))
     return chosen, excluded
 
 
@@ -548,7 +549,9 @@ def run_pull(
 
     jobs: list[PullJob] | None = None
     manifest_fp: str | None = None
-    found = read_remote(remote_path, extra) if use_manifest and not overwrite else None
+    full = read_remote_full(remote_path, extra) if use_manifest and not overwrite else None
+    found = (full[0], full[1]) if full is not None else None
+    chains = full[2] if full is not None else {}
     if pick:
         engines, databases, latest, only = _pick(remote_path, extra, found, engines, databases, latest)
     # "Unfiltered" still allows --latest: the saved fingerprint is then kept per selection (see fp_key below).
@@ -596,6 +599,7 @@ def run_pull(
         dry_run=dry_run,
         latest=latest,
         only=only,
+        chains=chains,
     )
 
     workers = min(workers, len(jobs))

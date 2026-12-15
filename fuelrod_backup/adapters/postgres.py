@@ -29,6 +29,7 @@ class PostgresAdapter(DbAdapter):
     supports_schema_drop: bool = True
     supports_schema_create: bool = True
     supports_incremental: bool = True
+    supports_schema_sizes: bool = True
     incremental_kind: str = "tables"
     dump_extension: str = ".dump"
 
@@ -215,6 +216,9 @@ class PostgresAdapter(DbAdapter):
 
     def get_user_schemas(self, dbname: str) -> list[str]:
         return self._runner.get_user_schemas(dbname)
+
+    def schema_sizes(self, dbname: str) -> dict[str, int]:
+        return self._runner.schema_sizes(dbname)
 
     def db_exists(self, dbname: str) -> bool:
         return self._runner.db_exists(dbname)

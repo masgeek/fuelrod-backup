@@ -112,6 +112,11 @@ MSSQL_BACKUP_DIR=/var/opt/mssql/backups
 # GFS retention profile (overrides KEEP_DAYS): newest backup of each of the last N periods
 # Keep only the newest N backups per database; older ones are deleted even if never synced (0 = off).
 # Overrides KEEP_DAYS and RETENTION.
+# A new full backup replaces this database's earlier full backups made less than this interval before it
+# (BACKUP_REPLACE_WINDOW: 15m, 90s, 2h, 1d; incremental chains are never touched; `backup --replace`,
+# `--replace-within 30m` or `--no-replace` for one run):
+# BACKUP_REPLACE=true
+# BACKUP_REPLACE_WINDOW=15m
 # KEEP_LAST=2
 # RETENTION=daily=7,weekly=4,monthly=12
 # Lifecycle hooks: PRE_BACKUP_HOOK aborts the backup on non-zero exit; POST_BACKUP_HOOK only warns
@@ -167,6 +172,8 @@ MSSQL_BACKUP_DIR=/var/opt/mssql/backups
 # MY_INCREMENTAL_DATABASES=["crm"]
 # MS_INCREMENTAL_DATABASES=["erp"]
 # INCREMENTAL=false
+# Schemas this big are suggested for incremental backups by `incremental scan` (PostgreSQL):
+# INCREMENTAL_MIN_SIZE=400M
 # INCREMENTAL_KEEP=5
 # Limit incremental backups to these databases (JSON list; blank = every database).
 # Other databases get a full dump each run. `fuelrod-backup init --section backup` maintains it.
