@@ -66,10 +66,39 @@ class FakeOps(ms.Ops):
         self.schemas.get(db, set()).discard(schema)
         self.data.pop((db, schema), None)
 
+    # rename / extension support
+    def schema_is_empty(self, db, schema):
+        return not self.data.get((db, schema))
+
+    def functions_naming(self, db, schema):
+        return getattr(self, "naming", [])
+
+    def drop_restrict(self, db, schema):
+        self.dropped.append((db, schema))
+        self.schemas.get(db, set()).discard(schema)
+
+    def create_schema(self, db, schema):
+        self.schemas.setdefault(db, set()).add(schema)
+        self.created = getattr(self, "created", []) + [("schema", db, schema)]
+
+    def create_extension(self, db, extension, schema):
+        self.created = getattr(self, "created", []) + [("ext", db, extension, schema)]
+
+    def restore_into_existing_schema(self, cfg, db, dump, schema, no_owner):
+        self.restored_in_place = (db, schema)
+        self.schemas.setdefault(db, set()).add(schema)
+        self.data[(db, schema)] = dict(self.data[("fuelrod", "workflow")])
+
+    def rename_schema(self, db, old, new):
+        self.schemas[db].discard(old)
+        self.schemas[db].add(new)
+        self.data[(db, new)] = self.data.pop((db, old))
+
 
 def _cfg(tmp_path):
     c = Config()
     c.db_type = DbType.POSTGRES
+    c.use_docker = False
     c.base_dir = str(tmp_path)
     return c
 
@@ -107,7 +136,8 @@ class TestPreflight:
     def test_problems_are_reported_and_nothing_runs(self, tmp_path):
         ops = _world(fk_out=["x -> other.t"], ext=["pgcrypto"])
         rep, ops, adapter = _run(tmp_path, ops=ops, adapter=FakeAdapter(["fuelrod"]))
-        assert len(rep.problems) == 2 and ops.dumped == [] and adapter.restored == []
+        assert len(rep.problems) == 1 and any("pgcrypto" in w for w in rep.warnings)
+        assert ops.dumped == [] and adapter.restored == []
 
     def test_unknown_schema_and_missing_target_database(self, tmp_path):
         rep = ms.preflight(_world(), FakeAdapter(["fuelrod"]), "nope", "fuelrod", "n8n", create_db=True)
@@ -116,7 +146,10 @@ class TestPreflight:
         assert "--create-db" in rep.problems[0]
 
     def test_an_existing_target_schema_is_refused_unless_resuming(self, tmp_path):
-        ops = FakeOps({"fuelrod": {"workflow"}, "n8n": {"workflow"}}, {("fuelrod", "workflow"): {"wf": 1}})
+        ops = FakeOps(
+            {"fuelrod": {"workflow"}, "n8n": {"workflow"}},
+            {("fuelrod", "workflow"): {"wf": 1}, ("n8n", "workflow"): {"wf": 1}},
+        )
         adapter = FakeAdapter(["fuelrod", "n8n"])
         assert "already exists" in ms.preflight(ops, adapter, "workflow", "fuelrod", "n8n", create_db=False).problems[0]
         rep = ms.preflight(ops, adapter, "workflow", "fuelrod", "n8n", create_db=False, resume=True)
@@ -207,6 +240,62 @@ class TestTheMove:
             ms.move_schema(cfg, FakeAdapter([]), _world(), "workflow", "a", "b")
 
 
+class TestRenameAndExtensions:
+    def test_the_schema_arrives_under_the_new_name(self, tmp_path):
+        rep, ops, _ = _run(tmp_path, new_name="public")
+        assert rep.verified and rep.target_schema == "public"
+        assert ops.schemas["n8n"] == {"public"} and ("n8n", "public") in ops.data
+
+    def test_an_empty_schema_of_the_final_name_is_replaced(self, tmp_path):
+        ops = FakeOps({"fuelrod": {"workflow"}, "n8n": {"public"}}, {("fuelrod", "workflow"): {"wf": 5}})
+        adapter = FakeAdapter(["fuelrod", "n8n"])
+        rep, ops, _ = _run(tmp_path, ops=ops, adapter=adapter, create_db=False, new_name="public")
+        assert rep.verified and ("n8n", "public") in ops.dropped and ops.schemas["n8n"] == {"public"}
+
+    def test_a_non_empty_schema_of_the_final_name_is_refused(self, tmp_path):
+        ops = FakeOps(
+            {"fuelrod": {"workflow"}, "n8n": {"public"}},
+            {("fuelrod", "workflow"): {"wf": 5}, ("n8n", "public"): {"keep": 1}},
+        )
+        rep = ms.preflight(ops, FakeAdapter(["fuelrod", "n8n"]), "workflow", "fuelrod", "n8n", create_db=False,
+                           new_name="public")
+        assert any("not empty" in p for p in rep.problems)
+
+    def test_the_restore_name_must_be_free_in_the_target(self, tmp_path):
+        ops = FakeOps(
+            {"fuelrod": {"workflow"}, "n8n": {"workflow"}},
+            {("fuelrod", "workflow"): {"wf": 5}, ("n8n", "workflow"): {"x": 1}},
+        )
+        rep = ms.preflight(ops, FakeAdapter(["fuelrod", "n8n"]), "workflow", "fuelrod", "n8n", create_db=False,
+                           new_name="public")
+        assert any("needs that name" in p for p in rep.problems)
+
+    def test_rename_warnings(self, tmp_path):
+        ops = _world()
+        ops.naming = ["do_thing"]
+        rep = ms.preflight(
+            ops, FakeAdapter(["fuelrod"]), "workflow", "fuelrod", "n8n", create_db=True, new_name="public")
+        assert any("do_thing" in w for w in rep.warnings) and any("GRANT USAGE" in w for w in rep.warnings)
+
+    def test_a_bad_new_name_is_rejected(self, tmp_path):
+        with pytest.raises(ms.MoveError):
+            _run(tmp_path, new_name="a b;")
+
+    def test_an_extension_in_the_schema_is_created_in_the_copy_first(self, tmp_path):
+        ops = _world(ext=["uuid-ossp"])
+        rep, ops, adapter = _run(tmp_path, ops=ops)
+        assert rep.verified and ops.restored_in_place == ("n8n", "workflow") and adapter.restored == []
+        assert ("ext", "n8n", "uuid-ossp", "workflow") in ops.created
+
+    def test_in_docker_mode_an_extension_in_the_schema_blocks(self, tmp_path):
+        ops = _world(ext=["uuid-ossp"])
+        cfg = _cfg(tmp_path)
+        cfg.use_docker = True
+        rep = ms.preflight(ops, FakeAdapter(["fuelrod"]), "workflow", "fuelrod", "n8n", create_db=True,
+                           can_recreate_extensions=not cfg.use_docker)
+        assert any("host-mode" in p for p in rep.problems)
+
+
 class TestCommand:
     def test_it_is_registered_and_needs_both_databases_without_a_terminal(self):
         from typer.testing import CliRunner
@@ -215,3 +304,99 @@ class TestCommand:
 
         result = CliRunner().invoke(cli.app, ["move-schema", "--help"])
         assert result.exit_code == 0 and "--from-db" in result.output and "--resume" in result.output
+
+
+class TestInteractive:
+    """On a terminal everything not given is asked for, in order: database, schema, target, keep/drop, confirm."""
+
+    def _run(self, monkeypatch, tmp_path, answers, args=(), text=""):
+        from typer.testing import CliRunner
+
+        from fuelrod_backup import cli, prompt
+        from fuelrod_backup import move_schema as mod
+        from fuelrod_backup.adapters import postgres
+
+        asked, calls = [], {}
+
+        class Runner:
+            def schema_sizes(self, db):
+                return {"workflow": 5_000_000, "public": 100}
+
+        class Adapter:
+            _runner = Runner()
+
+            def __init__(self, cfg):
+                pass
+
+            def check_connection(self):
+                pass
+
+            def list_databases(self):
+                return ["fuelrod", "n8n"]
+
+        class Question:
+            def __init__(self, value):
+                self.value = value
+
+            def ask(self):
+                return self.value
+
+        def fake_select(message, choices=None, **kw):
+            asked.append(message)
+            return Question(answers.pop(0))
+
+        def fake_move(cfg, adapter, ops, schema, source, target, **kw):
+            calls.update(schema=schema, source=source, target=target, **kw)
+            return mod.MoveReport(schema, source, target)
+
+        cfg = _cfg(tmp_path)
+        monkeypatch.setattr(cli, "load_config", lambda *a, **k: cfg)
+        monkeypatch.setattr("fuelrod_backup.adapters.get_adapter", lambda c: Adapter(c))
+        monkeypatch.setattr(cli, "_stdin_is_tty", lambda: True)
+        monkeypatch.setattr(prompt, "select", fake_select)
+        monkeypatch.setattr(prompt, "text", lambda message, **kw: Question(text))
+        monkeypatch.setattr(mod, "move_schema", fake_move)
+        monkeypatch.setattr(mod, "Ops", lambda runner: None)
+        monkeypatch.setattr("typer.confirm", lambda *a, **k: True)
+        del postgres
+        result = CliRunner().invoke(cli.app, ["move-schema", *args])
+        return result, asked, calls
+
+    def test_nothing_given_asks_for_database_schema_target_and_what_to_do_with_the_source(self, monkeypatch, tmp_path):
+        result, asked, calls = self._run(monkeypatch, tmp_path, ["fuelrod", "workflow", "n8n", True], text="public")
+        assert result.exit_code == 0, result.output
+        assert len(asked) == 4 and "which schema" in asked[1].lower() and calls["new_name"] == "public"
+        assert (calls["source"], calls["schema"], calls["target"], calls["drop_source"]) == (
+            "fuelrod", "workflow", "n8n", True)
+        assert calls["create_db"] is False
+
+    def test_only_the_missing_answers_are_asked(self, monkeypatch, tmp_path):
+        result, asked, calls = self._run(
+            monkeypatch, tmp_path, [False], ["workflow", "--from-db", "fuelrod", "--to-db", "n8n"])
+        assert result.exit_code == 0 and len(asked) == 1 and calls["drop_source"] is False
+
+    def test_cancelling_a_prompt_changes_nothing(self, monkeypatch, tmp_path):
+        result, _, calls = self._run(monkeypatch, tmp_path, [None])
+        assert result.exit_code == 4 and calls == {}
+
+    def test_without_a_terminal_the_schema_is_required(self, monkeypatch, tmp_path):
+        from typer.testing import CliRunner
+
+        from fuelrod_backup import cli
+
+        monkeypatch.setattr(cli, "load_config", lambda *a, **k: _cfg(tmp_path))
+        monkeypatch.setattr(cli, "_stdin_is_tty", lambda: False)
+
+        class Adapter:
+            def __init__(self, cfg):
+                pass
+
+            def check_connection(self):
+                pass
+
+            def list_databases(self):
+                return ["fuelrod"]
+
+        monkeypatch.setattr("fuelrod_backup.adapters.get_adapter", Adapter)
+        result = CliRunner().invoke(cli.app, ["move-schema", "--from-db", "fuelrod", "--to-db", "n8n"])
+        assert result.exit_code == 2
