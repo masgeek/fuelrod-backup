@@ -64,10 +64,13 @@ fails when it is out of date; regenerate it with `python -m fuelrod_backup.setti
 | `MYSQL_CMD` | `mysql` | mysql client command | `init` |
 | `MYSQL_BINLOG_CMD` | `mariadb-binlog` | Binary-log reader for MariaDB incremental backups (falls back to mysqlbinlog when mariadb-binlog is absent) (only when `INCREMENTAL` is set) | `init --section backup` |
 | `MSSQL_BACKUP_DIR` | `/var/opt/mssql/backups` | SQL Server backup directory inside the container | `init` |
+| `BACKUP_REPLACE` | `false` | Replace a database's earlier full backup when a new one is made within BACKUP_REPLACE_WINDOW of it (off by default). Never touches incremental chains; the old file goes only after the new one is complete | `init --section storage` |
+| `BACKUP_REPLACE_WINDOW` | `15m` | How recent an earlier full backup must be to be replaced: 15m, 90s, 2h or 1d (max 1d) (only when `BACKUP_REPLACE` is set) | `init --section storage` |
 | `KEEP_LAST` | `0` | Keep only the newest N backups per database and delete the rest, synced or not (overrides KEEP_DAYS and RETENTION; 0 = off) | `init --section storage` |
 | `RETENTION` | — | GFS retention, e.g. daily=7,weekly=4,monthly=12 (overrides KEEP_DAYS; blank = use KEEP_DAYS) | `init --section storage` |
 | `MANIFEST` | `true` | Keep manifest.json, an index of all backups that pull reads | `init --section storage` |
 | `INCREMENTAL` | `false` | Incremental backups (PostgreSQL: changed tables; MSSQL: differential; MariaDB: binary log) | `init --section backup` |
+| `INCREMENTAL_MIN_SIZE` | `400M` | PostgreSQL schemas at least this big are suggested for incremental backups by `incremental scan` (e.g. 400M, 2G) (only when `INCREMENTAL` is set) | `init --section backup` |
 | `INCREMENTAL_KEEP` | `5` | Incremental dumps to keep per base (only when `INCREMENTAL` is set) | `init --section backup` |
 | `BACKUP_EXCLUDE_DATABASES` | — | DB_TYPE engine: databases that are never backed up, a JSON list such as ["scratch","test"]; they are skipped when no --db is given, whatever BACKUP_DATABASES says (other engines use PG_/MY_/MS_ forms) | `init --section backup` |
 | `BACKUP_DATABASES` | — | DB_TYPE engine: databases to back up when --db is not given, a JSON list such as ["app","crm"] (blank = all; other engines use PG_/MY_/MS_BACKUP_DATABASES) | `init --section backup` |

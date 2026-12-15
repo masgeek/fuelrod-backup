@@ -23,6 +23,8 @@
 | `storage.py` | Push (`sync`): upload to one or several rclone remotes / local folders, `--latest`, prune, the rclone runner (`run_rclone_process`, verbose logging) |
 | `pull.py` | Parallel download from an rclone remote, history, exclude, delete-after-pull |
 | `pullhistory.py` | What was already pulled (path + size) and the last manifest fingerprint, kept in the user config folder |
+| `chains.py` | Incremental chain state beside the backups: pushes each database's `.incremental_state.json` to the destination, restores it when the local copy is gone, and builds the `chains` section of `manifest.json` |
+| `pushed.py` | `BASE_DIR/.pushed.json`, the local ledger of which files reached which destination; local cleanup after a push deletes only files it lists |
 | `manifest.py` | `BASE_DIR/manifest.json`, a global index of every backup, read by `pull` instead of listing folders |
 | `quota.py` | Remote size monitoring and pruning of the oldest backups |
 | `cronitor.py` | Cronitor telemetry pings (`exec`, `schedule --cronitor`) |
@@ -38,6 +40,7 @@
 | `restoretest.py` | `verify --restore-test`: restore the newest backups into a throwaway database |
 | `fileutil.py` | gunzip helper, human-readable sizes, empty-folder removal |
 | `procenv.py` | Minimal subprocess environments |
+| `incremental_scan.py` | Finds big schemas (`INCREMENTAL_MIN_SIZE`), verifies they can be backed up incrementally and plans the config changes `incremental scan --apply` writes |
 | `incremental_check.py` | Readiness of databases for incremental backups: engine prerequisites (adapter hooks) plus the state of each backup chain |
 | `pull_select.py` | Interactive choice for `pull --pick`: which databases and which of their backups to download |
 | `pgdump_dir.py` | Packs a parallel (`pg_dump -F d -j N`) dump folder into one tar file and unpacks it again for `pg_restore` / TOC reads |

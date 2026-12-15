@@ -92,7 +92,8 @@ fuelrod-backup drop       [OPTIONS]
 fuelrod-backup create     [OPTIONS]
 fuelrod-backup verify    [OPTIONS]
 fuelrod-backup doctor     [OPTIONS]
-fuelrod-backup incremental-check [OPTIONS]
+fuelrod-backup incremental check [OPTIONS]   # alias: inc check
+fuelrod-backup incremental scan  [OPTIONS]   # alias: inc scan
 fuelrod-backup migrate    [OPTIONS]
 fuelrod-backup n8n-backup  [OPTIONS]
 fuelrod-backup n8n-restore [OPTIONS]
@@ -271,7 +272,7 @@ Also worth doing: run the backup on the database host or the same LAN (a dump ov
 use host mode rather than `docker exec`, and use `INCREMENTAL=true` so only the chain's first backup is a full dump.
 Restore reads parallel dumps transparently, and the restore wizard's job count (`pg_restore -j`) applies to them too.
 
-### `incremental-check`
+### `incremental check`
 
 Is a database ready for incremental backups? Per engine it checks the server prerequisites — PostgreSQL `track_counts`,
 MariaDB binary logging (`log_bin`) and `mysqlbinlog`, SQL Server (the `master` database cannot take differentials) — and
@@ -436,6 +437,50 @@ before anything is created.
 - `--docker / --no-docker`
 - `--db-type, -t` — engine; asked when several are available
 - `--config, -c PATH`
+
+### Finding what to back up incrementally (`incremental scan`)
+
+`fuelrod-backup incremental scan` sizes (short form `inc scan`; the old `incremental-scan` still works) every PostgreSQL schema (tables, materialized views, indexes and TOAST) and
+marks those at or above `INCREMENTAL_MIN_SIZE` (default `400M`, or `--min-size 2G`) as candidates. Each candidate
+database is then verified: `track_counts` is on, nothing blocks incremental backups, and the big schemas have tables
+with change counters. Without `--apply` it only reports.
+
+With `--apply` the verified candidates are written to the config file: `INCREMENTAL=true`, the database added to
+`INCREMENTAL_DATABASES` (the `PG_` form in a multi-engine file) and its big schemas to `INCREMENTAL_DB_SCHEMAS`.
+Existing entries are kept, a `.bak` of the file is left, and re-running changes nothing. It asks first, or use `--yes`
+to run unattended. Exit 3 means there were candidates but none could be verified (nothing is written); 4 means the
+confirmation was declined. The first backup after applying is a full dump. `init incremental` asks for
+`INCREMENTAL_MIN_SIZE`.
+
+### Incremental chains and `PUSH_DELETE_LOCAL`
+
+An increment needs the chain's *state* (`.incremental_state.json`: table counters, binlog position or LSN, the list of
+increments), not the base file itself. So with `PUSH_DELETE_LOCAL=true` the chain keeps going after the local files
+are deleted, as long as the base reached a destination:
+
+- **State beside the backups:** every push also uploads each database's `.incremental_state.json` next to its dumps.
+  A backup with no usable local state (a replaced machine, a wiped folder) adopts the newest one from a push
+  destination, provided the base file is still there, and carries on with the chain instead of taking a full dump.
+- **Push ledger:** `BASE_DIR/.pushed.json` (local only) records which files reached which destination. Local cleanup
+  after a push deletes only files the ledger confirms (same size, every destination), and a chain whose base is
+  recorded there counts as live for retention, `purge` and `incremental check`.
+- **`chains` in `manifest.json`:** the manifest published to the destination lists each chain's base and files, so
+  `pull` fetches exactly the chain (base plus increments) of the newest backup instead of guessing from modification
+  times. Older readers ignore the extra field.
+
+Restoring still needs the base and increments on disk: `pull` them first.
+
+### Replacing repeated backups
+
+Off by default. With `BACKUP_REPLACE=true`, a new **full** backup replaces the database's earlier full backups (and their
+manifests) made less than `BACKUP_REPLACE_WINDOW` before it: `15m` by default, or any of `90s`, `30m`, `2h`, `1d`.
+So running `backup` several times within 15 minutes leaves only the last one. The window is sliding (measured from the
+new backup, not a fixed clock slot), file names are unchanged, and the old file is deleted only after the new one is
+complete, so a failed run never costs you the previous backup. Increments and the files of a live incremental chain are
+never replaced.
+
+`backup --replace` turns it on for one run (using the configured window, else 15m), `--replace-within 30m` sets the
+window, `--no-replace` turns it off. `init storage` asks for both settings.
 
 ### `purge`
 
