@@ -293,20 +293,22 @@ def _human_interval(seconds: int) -> str:
     return f"{seconds}s"
 
 
-def _replace_recent(db_dir: Path, new_file: Path, window_seconds: int, protect: set[str]) -> list[Path]:
+def _replaceable(
+    db_dir: Path, reference_mtime: float, window_seconds: int, protect: set[str], keep: Path | None = None,
+) -> list[Path]:
     """
-    Delete the earlier *full* backups of this database made less than *window_seconds* before *new_file*,
-    with their manifests. Increments and files of a live chain (*protect*) are never touched.
+    The earlier *full* backups of a database (and their manifests) made less than *window_seconds* before
+    *reference_mtime*. Increments and files of a live chain (*protect*) are never included.
     """
-    if window_seconds <= 0 or not new_file.exists():
+    if window_seconds <= 0 or not db_dir.is_dir():
         return []
     from .purge import _stamp
 
-    cutoff = new_file.stat().st_mtime - window_seconds
-    removed: list[Path] = []
+    cutoff = reference_mtime - window_seconds
+    found: list[Path] = []
     for old in db_dir.iterdir():
         if (
-            old == new_file or not old.is_file() or old.name in protect or "_inc." in old.name
+            old == keep or not old.is_file() or old.name in protect or "_inc." in old.name
             or not old.name.endswith(_DUMP_PATTERNS_SUFFIXES) or old.name.startswith("manifest_")
         ):
             continue
@@ -314,9 +316,21 @@ def _replace_recent(db_dir: Path, new_file: Path, window_seconds: int, protect: 
             continue
         stamp = _stamp(old)
         for f in (old, *(db_dir.glob(f"manifest_{stamp}.txt") if stamp else [])):
-            if f != new_file and f.exists():
-                f.unlink()
-                removed.append(f)
+            if f != keep and f.exists() and f not in found:
+                found.append(f)
+    return found
+
+
+def _replace_recent(db_dir: Path, new_file: Path, window_seconds: int, protect: set[str]) -> list[Path]:
+    """
+    Delete the earlier *full* backups of this database made less than *window_seconds* before *new_file*,
+    with their manifests. Increments and files of a live chain (*protect*) are never touched.
+    """
+    if window_seconds <= 0 or not new_file.exists():
+        return []
+    removed = _replaceable(db_dir, new_file.stat().st_mtime, window_seconds, protect, keep=new_file)
+    for f in removed:
+        f.unlink()
     return removed
 
 

@@ -115,11 +115,11 @@ def base_exists(remote_path: str, extra: list[str], key: str, base: str) -> bool
     return code == 0 and bool(out.strip())
 
 
-def adopt_remote_state(cfg, db_dir: Path) -> dict | None:
+def find_remote_state(cfg, db_dir: Path) -> dict | None:
     """
-    No usable local chain state: take the one a push destination holds, provided its base file is still there.
+    The chain state a push destination holds for *db_dir*'s database, provided its base file is still there.
 
-    Returns the adopted state (also written to *db_dir*) or None. The newest generation across destinations wins.
+    Read-only: nothing is written locally. The newest generation across destinations wins.
     """
     from .storage import parse_remote, provider_args, resolve_destinations
 
@@ -136,10 +136,15 @@ def adopt_remote_state(cfg, db_dir: Path) -> dict | None:
         generation = int(state.get("generation", 0) or 0)
         if best is None or generation > best[0]:
             best = (generation, state)
-    if best is None:
-        return None
-    write_state(db_dir, best[1])
-    return best[1]
+    return best[1] if best else None
+
+
+def adopt_remote_state(cfg, db_dir: Path) -> dict | None:
+    """No usable local chain state: take the destination's (see ``find_remote_state``) and write it to *db_dir*."""
+    state = find_remote_state(cfg, db_dir)
+    if state is not None:
+        write_state(db_dir, state)
+    return state
 
 
 def write_state(db_dir: Path, state: dict) -> None:
