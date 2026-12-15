@@ -720,3 +720,176 @@ class TestRemotesListing:
         monkeypatch.setattr(rem, "remote_types", lambda: {"gd": "drive"})
         remotes, source = rem.collect(_cfg(tmp_path, DbType.POSTGRES), None)
         assert [r.name for r in remotes] == ["gd"] and source.startswith("config file")
+
+
+class TestPurge:
+    @staticmethod
+    def _entries(tmp_path, ages_days, db="app", engine="postgres"):
+        import os
+        import time
+
+        from fuelrod_backup.catalog import CatalogEntry
+
+        folder = tmp_path / engine / db
+        folder.mkdir(parents=True, exist_ok=True)
+        now = time.time()
+        out = []
+        for i, age in enumerate(ages_days):
+            f = folder / f"{db}_20261201_00000{i}.dump"
+            f.write_bytes(b"x" * 10)
+            m = now - age * 86400
+            os.utime(f, (m, m))
+            (folder / f"manifest_20261201_00000{i}.txt").write_text("m", encoding="utf-8")
+            out.append(CatalogEntry(engine, db, str(f), 10, m, False, False, False))
+        return out
+
+    def test_needs_both_old_and_outside_newest_n(self, tmp_path):
+        from fuelrod_backup.purge import build_plan
+
+        entries = self._entries(tmp_path, [1, 5, 20, 40])
+        plan = build_plan(entries, older_than_days=10, keep_last=1)
+        assert sorted(Path(e.file).name[-11:] for e in plan.doomed) == ["000002.dump", "000003.dump"]
+        plan = build_plan(entries, keep_last=2)
+        assert len(plan.doomed) == 2
+        assert len(build_plan(entries, older_than_days=100).doomed) == 0
+
+    def test_live_chain_is_protected_unless_all(self, tmp_path):
+        from fuelrod_backup.purge import build_plan
+
+        entries = self._entries(tmp_path, [30, 40])
+        chain = {Path(entries[1].file).name}
+        plan = build_plan(entries, older_than_days=10, chain_files=chain)
+        assert [Path(e.file).name for e in plan.protected] == list(chain) and len(plan.doomed) == 1
+        assert len(build_plan(entries, everything=True, chain_files=chain).doomed) == 2
+
+    def test_delete_removes_dumps_manifests_and_state_with_all(self, tmp_path):
+        from fuelrod_backup.purge import build_plan, delete_plan
+
+        entries = self._entries(tmp_path, [1, 2])
+        state = tmp_path / "postgres" / "app" / ".incremental_state.json"
+        state.write_text("{}", encoding="utf-8")
+        plan = build_plan(entries, everything=True)
+        delete_plan(plan, tmp_path, everything=True)
+        left = sorted(p.name for p in (tmp_path / "postgres" / "app").iterdir())
+        assert left == []
+
+    def test_cli_requires_criteria_and_confirmation(self, tmp_path, monkeypatch):
+        from typer.testing import CliRunner
+
+        import fuelrod_backup.cli as cli_mod
+
+        self._entries(tmp_path, [50])
+        cfg_file = tmp_path / ".backup"
+        cfg_file.write_text(f"BASE_DIR={tmp_path.as_posix()}\nDB_TYPE=postgres\n", encoding="utf-8")
+        run = CliRunner().invoke
+        assert run(cli_mod.app, ["purge", "-c", str(cfg_file)]).exit_code == 2
+        assert run(cli_mod.app, ["purge", "--older-than", "10", "-c", str(cfg_file)]).exit_code == 2  # no --yes
+        dry = run(cli_mod.app, ["purge", "--older-than", "10", "--dry-run", "-c", str(cfg_file)])
+        assert dry.exit_code == 0 and list((tmp_path / "postgres" / "app").glob("*.dump"))
+        done = run(cli_mod.app, ["purge", "--older-than", "10", "--yes", "-c", str(cfg_file)])
+        assert done.exit_code == 0, done.output
+        assert not list((tmp_path / "postgres").glob("**/*.dump"))
+
+
+class TestIncludeGlobs:
+    def test_split_globs(self):
+        from fuelrod_backup.config import split_globs
+
+        assert split_globs("postgres/** | *.dump.gz") == ["postgres/**", "*.dump.gz"]
+        assert split_globs("") == []
+
+    def test_config_keys_load(self, tmp_path, clean_env):
+        from fuelrod_backup.config import load_config
+
+        f = tmp_path / ".backup"
+        f.write_text("PUSH_INCLUDE=postgres/** | *.gz\nPULL_INCLUDE=mariadb/**\n", encoding="utf-8")
+        cfg = load_config(f)
+        assert cfg.push_include == ["postgres/**", "*.gz"] and cfg.pull_include == ["mariadb/**"]
+
+
+class TestPerEngineLists:
+    def _file(self, tmp_path, body):
+        f = tmp_path / ".backup"
+        f.write_text(body, encoding="utf-8")
+        return f
+
+    def test_plain_key_belongs_to_db_type_only(self, tmp_path, clean_env):
+        from fuelrod_backup.config import load_config
+
+        f = self._file(tmp_path, 'DB_TYPE=postgres\nBACKUP_DATABASES=["app"]\nINCREMENTAL_DATABASES=["app"]\n')
+        pg = load_config(f)
+        assert pg.backup_databases == ["app"] and pg.incremental_databases == ["app"]
+        my = load_config(f, db_type_override="mariadb")
+        assert my.backup_databases == [] and my.incremental_databases == []
+
+    def test_each_engine_reads_its_own_prefixed_list(self, tmp_path, clean_env):
+        from fuelrod_backup.config import load_all_configs, load_config
+
+        f = self._file(tmp_path, (
+            "DB_TYPE=postgres\nPG_HOST=h\nMY_HOST=h\nMS_HOST=h\n"
+            'PG_BACKUP_DATABASES=["pgdb"]\nMY_BACKUP_DATABASES=["crm","shop"]\nMS_INCREMENTAL_DATABASES=["erp"]\n'
+        ))
+        by = {c.db_type.value: c for c in load_all_configs(f)}
+        assert by["postgres"].backup_databases == ["pgdb"]
+        assert by["mariadb"].backup_databases == ["crm", "shop"]
+        assert by["mssql"].backup_databases == [] and by["mssql"].incremental_databases == ["erp"]
+        assert by["postgres"].incremental_databases == []
+        # single-engine commands honour the same prefixed key
+        assert load_config(f, db_type_override="mariadb").backup_databases == ["crm", "shop"]
+
+    def test_prefixed_key_beats_the_plain_one(self, tmp_path, clean_env):
+        from fuelrod_backup.config import load_config
+
+        f = self._file(tmp_path, 'DB_TYPE=postgres\nBACKUP_DATABASES=["old"]\nPG_BACKUP_DATABASES=["new"]\n')
+        assert load_config(f).backup_databases == ["new"]
+
+    def test_list_key_for_picks_the_right_form(self):
+        from fuelrod_backup.cli import _list_key_for
+
+        assert _list_key_for("postgres", "BACKUP_DATABASES", {"DB_TYPE": "postgres"}) == "BACKUP_DATABASES"
+        assert _list_key_for("mariadb", "BACKUP_DATABASES", {"DB_TYPE": "postgres"}) == "MY_BACKUP_DATABASES"
+        assert _list_key_for("postgres", "BACKUP_DATABASES", {"DB_TYPE": "postgres", "PG_HOST": "h"}) == (
+            "PG_BACKUP_DATABASES"
+        )
+
+    def test_init_databases_writes_one_key_per_engine(self, tmp_path, clean_env, monkeypatch):
+        from typer.testing import CliRunner
+
+        import fuelrod_backup.cli as cli_mod
+        import fuelrod_backup.prompt as prompt_mod
+
+        class _Ask:
+            def __init__(self, value):
+                self.value = value
+
+            def ask(self):
+                return self.value
+
+        cfg_file = self._file(tmp_path, "DB_TYPE=postgres\nPG_HOST=h\nMY_HOST=h\n")
+        picks = {"postgres": ["pgdb"], "mariadb": ["crm"]}
+        seen = []
+
+        def checkbox(message, choices):
+            if "Which engines" in message:
+                return _Ask(["postgres", "mariadb"])
+            engine = message.split(":")[0]
+            seen.append(engine)
+            return _Ask(picks[engine])
+
+        monkeypatch.setattr(
+            prompt_mod, "Choice", lambda title, checked=False, value=None: (title, checked), raising=False,
+        )
+        monkeypatch.setattr(prompt_mod, "checkbox", checkbox, raising=False)
+        monkeypatch.setattr(prompt_mod, "confirm", lambda *a, **k: _Ask(True), raising=False)
+        monkeypatch.setattr(
+            "fuelrod_backup.adapters.get_adapter",
+            lambda c: type("A", (), {
+                "check_connection": lambda s: None,
+                "list_databases": lambda s, e=c.db_type.value: {"postgres": ["pgdb", "x"], "mariadb": ["crm", "y"]}[e],
+            })(),
+        )
+        result = CliRunner().invoke(cli_mod.app, ["init", "databases", "--output", str(cfg_file)])
+        assert result.exit_code == 0, result.output
+        text = cfg_file.read_text(encoding="utf-8")
+        assert 'PG_BACKUP_DATABASES=["pgdb"]' in text and 'MY_BACKUP_DATABASES=["crm"]' in text
+        assert seen == ["postgres", "mariadb"]
