@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from fuelrod_backup import pull, pullhistory
+from fuelrod_backup.commands import init_prompts
 from fuelrod_backup.config import Config
 from fuelrod_backup.pull import build_args, discover_jobs, run_pull
 
@@ -200,30 +201,27 @@ class TestPullInit:
         return Q()
 
     def test_picks_a_configured_remote_and_saves_it(self, tmp_path, monkeypatch):
-        import fuelrod_backup.cli as cli_mod
 
         monkeypatch.setattr("fuelrod_backup.storage.rclone_available", lambda: True)
         monkeypatch.setattr("fuelrod_backup.storage.list_remotes", lambda: ["akilimo-bkp", "other"])
         out = tmp_path / "cfg" / ".backup"
-        cli_mod._save_remote_target(self._q({"Path inside the remote": "/db-backup/"}), out, "PULL")
+        init_prompts._save_remote_target(self._q({"Path inside the remote": "/db-backup/"}), out, "PULL")
         assert "PULL_REMOTE=akilimo-bkp:db-backup" in out.read_text()
 
     def test_without_remotes_falls_back_to_typed_spec(self, tmp_path, monkeypatch):
-        import fuelrod_backup.cli as cli_mod
 
         monkeypatch.setattr("fuelrod_backup.storage.rclone_available", lambda: False)
         out = tmp_path / ".backup"
         out.write_text("BASE_DIR=/x\n")
-        cli_mod._save_remote_target(self._q({"rclone remote spec": "r:backups"}), out, "PULL")
+        init_prompts._save_remote_target(self._q({"rclone remote spec": "r:backups"}), out, "PULL")
         text = out.read_text()
         assert "PULL_REMOTE=r:backups" in text and "BASE_DIR=/x" in text
 
     def test_blank_spec_cancels_without_touching_config(self, tmp_path, monkeypatch):
-        import fuelrod_backup.cli as cli_mod
 
         monkeypatch.setattr("fuelrod_backup.storage.rclone_available", lambda: False)
         out = tmp_path / ".backup"
-        cli_mod._save_remote_target(self._q({"rclone remote spec": ""}), out, "PULL")
+        init_prompts._save_remote_target(self._q({"rclone remote spec": ""}), out, "PULL")
         assert not out.exists()
 
 

@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 
 from fuelrod_backup import storage
+from fuelrod_backup.commands import transfer
 from fuelrod_backup.config import Config, _load_pull
 from fuelrod_backup.storage import run_sync, select_latest
 from tests.conftest import patch_rclone
@@ -160,7 +161,6 @@ class TestDeleteLocalDefault:
         assert cfg.push_delete_local is True
 
     def test_keep_local_flag_and_config_decide(self, tmp_path, monkeypatch):
-        import fuelrod_backup.cli as cli_mod
 
         seen = {}
         monkeypatch.setattr("fuelrod_backup.storage.run_sync", lambda cfg, **kw: seen.update(kw) or 0)
@@ -169,7 +169,7 @@ class TestDeleteLocalDefault:
 
         def run(keep):
             seen.clear()
-            cli_mod.sync_cmd(
+            transfer.sync_cmd(
                 remote=[], dry_run=False, days=None, include=[], keep_local=keep, list_remotes=False,
                 no_interactive=True, transfers=None, checkers=None, since=None, until=None, schema=[],
                 latest=None, quota=None, rclone=None, as_json=False, config_file=None,

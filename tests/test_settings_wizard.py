@@ -11,6 +11,7 @@ import typer
 
 import fuelrod_backup.cli as cli_mod
 from fuelrod_backup import settings as st
+from fuelrod_backup.commands import init_prompts
 from fuelrod_backup.config import Config, _load_ops, _load_pull, _parse_env_file
 
 SECRETISH = "placeholder-" + "value"
@@ -161,7 +162,7 @@ class TestAdvancedWizard:
         cfg.write_text("# mine\nDB_TYPE=postgres\nDB_PASSWORD=secret\nPULL_REMOTE=akilimo-bkp:db\n")
         q = FakeQ({"RETENTION": "daily=7,weekly=4", "PUSH_QUOTA": "50G", "NOTIFY_ON": "failure",
                    "NOTIFY_URL": "https://hooks.example.com/x"})
-        cli_mod._run_advanced(q, cfg, ["storage", "quota", "notifications"])
+        init_prompts._run_advanced(q, cfg, ["storage", "quota", "notifications"])
         raw = _parse_env_file(cfg)
         assert raw["RETENTION"] == "daily=7,weekly=4" and raw["PUSH_QUOTA"] == "50G"
         assert raw["NOTIFY_ON"] == "failure" and raw["NOTIFY_URL"] == "https://hooks.example.com/x"
@@ -171,16 +172,16 @@ class TestAdvancedWizard:
     def test_defaults_are_not_written_to_the_file(self, tmp_path):
         cfg = tmp_path / ".backup"
         cfg.write_text("DB_TYPE=postgres\n")
-        cli_mod._run_advanced(FakeQ({}), cfg, ["push", "pull", "storage"])
+        init_prompts._run_advanced(FakeQ({}), cfg, ["push", "pull", "storage"])
         assert cfg.read_text() == "DB_TYPE=postgres\n"  # nothing changed: all answers were the defaults
 
     def test_only_applicable_settings_are_asked(self, tmp_path):
         cfg = tmp_path / ".backup"
         q = FakeQ({"ENCRYPT": False})
-        cli_mod._run_advanced(q, cfg, ["encryption"])
+        init_prompts._run_advanced(q, cfg, ["encryption"])
         assert q.asked == ["ENCRYPT"]  # tool / recipient / files are skipped while encryption is off
         q = FakeQ({"ENCRYPT": True, "ENCRYPT_TOOL": "gpg", "ENCRYPT_RECIPIENT": "me@example.com"})
-        cli_mod._run_advanced(q, cfg, ["encryption"])
+        init_prompts._run_advanced(q, cfg, ["encryption"])
         raw = _parse_env_file(cfg)
         assert (raw["ENCRYPT"], raw["ENCRYPT_TOOL"]) == ("true", "gpg")
         assert raw["ENCRYPT_RECIPIENT"] == "me@example.com"
@@ -188,41 +189,41 @@ class TestAdvancedWizard:
     def test_invalid_answers_are_asked_again(self, tmp_path):
         cfg = tmp_path / ".backup"
         q = FakeQ({"PUSH_QUOTA": ["lots", "50G"]})
-        cli_mod._run_advanced(q, cfg, ["quota"])
+        init_prompts._run_advanced(q, cfg, ["quota"])
         assert _parse_env_file(cfg)["PUSH_QUOTA"] == "50G"
 
     def test_clearing_an_existing_value_removes_the_key(self, tmp_path):
         cfg = tmp_path / ".backup"
         cfg.write_text("RETENTION=daily=3\nBASE_DIR=/x\n")
-        cli_mod._run_advanced(FakeQ({"RETENTION": ""}), cfg, ["storage"])
+        init_prompts._run_advanced(FakeQ({"RETENTION": ""}), cfg, ["storage"])
         raw = _parse_env_file(cfg)
         assert "RETENTION" not in raw and raw["BASE_DIR"] == "/x"
 
     def test_secret_blank_keeps_the_current_value(self, tmp_path):
         setting = st.BY_KEY["DB_PASSWORD"]
-        assert cli_mod._ask_setting(FakeQ({}), setting, "old") is None
+        assert init_prompts._ask_setting(FakeQ({}), setting, "old") is None
 
     def test_declining_the_save_changes_nothing(self, tmp_path):
         cfg = tmp_path / ".backup"
         cfg.write_text("A=1\n")
         with pytest.raises(Exception):  # noqa: B017 — typer.Exit
-            cli_mod._run_advanced(FakeQ({"PUSH_LATEST": "9"}, save=False), cfg, ["push"])
+            init_prompts._run_advanced(FakeQ({"PUSH_LATEST": "9"}, save=False), cfg, ["push"])
         assert cfg.read_text() == "A=1\n"
 
     def test_picker_when_no_section_is_given(self, tmp_path):
         cfg = tmp_path / ".backup"
         q = FakeQ({"PUSH_LATEST": "9"}, sections=["push"])
-        cli_mod._run_advanced(q, cfg, None)
+        init_prompts._run_advanced(q, cfg, None)
         assert _parse_env_file(cfg)["PUSH_LATEST"] == "9"
 
     def test_no_selection_is_a_no_op(self, tmp_path):
         cfg = tmp_path / ".backup"
-        cli_mod._run_advanced(FakeQ({}, sections=[]), cfg, None)
+        init_prompts._run_advanced(FakeQ({}, sections=[]), cfg, None)
         assert not cfg.exists()
 
     def test_bool_values_are_stored_as_true_false(self, tmp_path):
         cfg = tmp_path / ".backup"
-        cli_mod._run_advanced(FakeQ({"PUSH_DELETE_LOCAL": False, "MANIFEST": False}), cfg, ["push", "storage"])
+        init_prompts._run_advanced(FakeQ({"PUSH_DELETE_LOCAL": False, "MANIFEST": False}), cfg, ["push", "storage"])
         raw = _parse_env_file(cfg)
         assert raw["PUSH_DELETE_LOCAL"] == "false" and raw["MANIFEST"] == "false"
 
@@ -312,6 +313,6 @@ class TestFocusedInitCommands:
         cfg = tmp_path / ".backup"
         q = FakeQ({"KEEP_LAST": "2", "BASE_DIR": str(tmp_path)})
         keys = set(st.INIT_COMMANDS["storage"][1])
-        cli_mod._run_advanced(q, cfg, ["core", "storage"], only_keys=keys, title="Backup folder")
+        init_prompts._run_advanced(q, cfg, ["core", "storage"], only_keys=keys, title="Backup folder")
         assert set(filter(None, q.asked)) <= keys
         assert _parse_env_file(cfg)["KEEP_LAST"] == "2"

@@ -11,6 +11,7 @@ import pytest
 import fuelrod_backup.cli as cli_mod
 from fuelrod_backup import cronitor
 from fuelrod_backup import schedule as sched
+from fuelrod_backup.commands import maintenance, schedule
 from tests.test_schedule import FakeCrontab
 
 
@@ -160,7 +161,7 @@ class TestExecCommand:
         def invoke(*command, code=0, key="mon-1"):
             state["code"] = code
             ctx = SimpleNamespace(args=list(command))
-            cli_mod.exec_cmd(ctx, key, None)
+            maintenance.exec_cmd(ctx, key, None)
 
         return SimpleNamespace(invoke=invoke, pings=pings, ran=ran, cfg=cfg)
 
@@ -259,7 +260,7 @@ def _schedule(q, monkeypatch, **kw):
     monkeypatch.setattr(prompt_mod, "Choice", q.Choice, raising=False)
     defaults = dict(job="backup", cron=None, log_file=None, extra=[], interactive=True, cronitor=False,
                     cronitor_key=None, apply=False, list_jobs=False, remove=False, db_type=None, config_file=None)
-    cli_mod.schedule_cmd(**{**defaults, **kw})
+    schedule.schedule_cmd(**{**defaults, **kw})
 
 
 class TestInteractiveWizard:

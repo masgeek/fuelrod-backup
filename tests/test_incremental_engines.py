@@ -555,7 +555,7 @@ class TestIncrementalDatabaseCli:
 
     def test_init_checkbox_stores_a_json_list(self):
         from fuelrod_backup import settings as st
-        from fuelrod_backup.cli import _pick_databases
+        from fuelrod_backup.commands.init_prompts import _pick_databases
 
         class _Q:
             @staticmethod
@@ -2096,7 +2096,7 @@ class TestDisabledEngines:
 
 
 class TestInitReplaceStep:
-    cli = __import__("fuelrod_backup.cli", fromlist=["x"])
+    cli = __import__("fuelrod_backup.commands.init_prompts", fromlist=["x"])
 
     class Q:
         def __init__(self, confirm, text):
