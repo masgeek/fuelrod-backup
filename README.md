@@ -254,6 +254,23 @@ fuelrod-backup restore -n -p fuelrod -d app --target-db app_restored --dry-run
 fuelrod-backup restore -n -p fuelrod -d app --target-db app_restored --yes
 ```
 
+### Making PostgreSQL backups faster
+
+`backup` runs `pg_dump -F c`, which is single-threaded and already compresses. Three settings change that
+(`init connection` asks for them); the measured numbers are from a 50 MB, 8-table test database:
+
+| Setting | Effect |
+|---|---|
+| `PG_DUMP_JOBS=4` | tables are dumped in parallel (`pg_dump -F d -j 4`) into a temporary folder next to the backup, then packed into a single `.dump` file, so retention, push, encryption and `restore` work unchanged. Host mode only (Docker falls back to one process); needs temporary space about the size of the dump. 3.0 s → 1.4 s |
+| `PG_DUMP_LEVEL=1` | `pg_dump -Z 1`: much less CPU for a file only slightly larger. 3.0 s → 1.2 s; both together 0.7 s |
+| `COMPRESS_FILE=true` | no longer gzips a PostgreSQL dump (it is compressed already, so gzip cost a lot of time for a few percent). It still applies with `PG_DUMP_LEVEL=0`, and to MariaDB dumps (now at gzip level 6, not 9) |
+
+`init connection` asks for `PG_DUMP_JOBS` and `PG_DUMP_LEVEL` only for PostgreSQL (jobs only in host mode) and suggests values for the machine: half its CPU cores for jobs (at most 8), level 1 for compression.
+
+Also worth doing: run the backup on the database host or the same LAN (a dump over a slow link is bandwidth-bound),
+use host mode rather than `docker exec`, and use `INCREMENTAL=true` so only the chain's first backup is a full dump.
+Restore reads parallel dumps transparently, and the restore wizard's job count (`pg_restore -j`) applies to them too.
+
 ### `incremental-check`
 
 Is a database ready for incremental backups? Per engine it checks the server prerequisites — PostgreSQL `track_counts`,
@@ -627,6 +644,9 @@ folder (`pull-history.json`). So if `push` (or you) removes the local copy, the 
   whole database). `PULL_EXCLUDE` in config holds a default list, separated by `|`. Excluded files are also never deleted
   on the server by `--delete-remote`
 - `--since INT` — only files modified in the last N days
+- `--latest N` — only the newest N backups of each database (its manifest and an incremental's full base come along); `PULL_LATEST` sets the default. The quickest way to fetch just what you need
+- `--pick` — choose interactively: all databases or some, then the newest 1 / 3 / all backups or individual files, with the total size shown before anything downloads
+- `--transfers N` / `--streams N` — files downloaded at once per folder (`PULL_TRANSFERS`, 4) and connections used for each large file (`PULL_STREAMS`, 8); raise them on a fast link, lower them if the server throttles
 - `--parallel, -j INT` — folder jobs at the same time (default 4)
 - `--transfers INT` / `--checkers INT` — parallelism inside each job (default 4 / 8)
 - `--bwlimit TEXT` — bandwidth limit per job, e.g. `10M`
@@ -701,6 +721,12 @@ Upload backups to any rclone remote and prune old files there.
 Works with every backend rclone supports: Google Drive, S3, S3-compatible
 (MinIO, Wasabi), Backblaze B2, SFTP, Azure Blob, WebDAV. Local files are
 deleted only after a successful upload.
+
+Speed: by default `push` sends only the newest backup per database (`PUSH_LATEST`, `--latest N`) and, to be gentle on
+providers, caps the upload at **2 MB/s** with 10 API calls per second. On a fast link that cap is almost always the
+reason a push is slow: set `PUSH_BWLIMIT=0` (or `--bwlimit 0`) for unlimited, or a figure such as `10M`. Also
+`PUSH_TRANSFERS` / `--transfers` (files at once, 4), `PUSH_STREAMS` (connections per large file, 4; S3 multipart) and
+`PUSH_TPSLIMIT` (keep it low for Google Drive). `init push` asks for all of these.
 
 ## Manifest
 

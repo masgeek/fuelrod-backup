@@ -53,6 +53,18 @@ TRANSFER_ARGS = [
 ]
 
 
+def _speed_args(cfg: Config, provider: str, bwlimit: str | None) -> list[str]:
+    """Upload speed flags from PUSH_BWLIMIT / PUSH_TPSLIMIT / PUSH_STREAMS; later flags win over TRANSFER_ARGS."""
+    limit = (bwlimit if bwlimit is not None else cfg.push_bwlimit).strip()
+    args = ["--bwlimit", "off" if limit.lower() in ("0", "off", "none", "unlimited") else limit]
+    args += ["--tpslimit", str(cfg.push_tpslimit)]  # 0 = unlimited in rclone
+    streams = max(1, cfg.push_streams)
+    args += ["--multi-thread-streams", str(streams), "--buffer-size", "32M"]
+    if provider in ("s3", "s3compliant"):
+        args += ["--s3-upload-concurrency", str(streams), "--s3-chunk-size", "16M"]
+    return args
+
+
 @dataclass(frozen=True)
 class Remote:
     """A parsed rclone remote: ``provider:path``."""
@@ -472,6 +484,7 @@ def _sync_one(
         show_remotes: bool = False,
         transfers: int | None = None,
         checkers: int | None = None,
+        bwlimit: str | None = None,
         since: int | None = None,
         until: int | None = None,
         schemas: list[str] = [],
@@ -648,9 +661,11 @@ def _sync_one(
         console.print(f"  Total: [bold]{len(files)}[/] file(s)")
 
     transfer_args = list(TRANSFER_ARGS) + provider_args(target.provider, cfg)
+    transfers = cfg.push_transfers if transfers is None else transfers
+    transfer_args += _speed_args(cfg, target.provider, bwlimit)
     if target.provider == "local":  # the bandwidth/rate limits are for network uploads
         for flag in ("--bwlimit", "--tpslimit"):
-            if flag in transfer_args:
+            while flag in transfer_args:
                 i = transfer_args.index(flag)
                 del transfer_args[i:i + 2]
     if transfers is not None:

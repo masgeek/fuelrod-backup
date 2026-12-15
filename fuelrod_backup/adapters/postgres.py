@@ -60,17 +60,48 @@ class PostgresAdapter(DbAdapter):
         restoring sequences, constraints, indexes, and ACLs.
         Schema selection is handled at restore time via pg_restore -n.
         """
-        base_args = [
+        connect = [
             "-U", self._cfg.user,
             "-h", self._cfg.host,
             "-p", str(self._cfg.port),
-            "-F", "c",
-            "-b",
-            dbname,
         ]
+        level = self._level_args()
+
+        jobs = self._cfg.pg_dump_jobs
+        if jobs > 1 and self._cfg.use_docker:
+            from ..output import warn
+
+            warn("PG_DUMP_JOBS needs host mode (a folder dump cannot stream out of `docker exec`); using one process.")
+            jobs = 1
+        if jobs > 1:
+            self._dump_parallel(dbname, out_file, connect + level, jobs)
+            return
 
         with out_file.open("wb") as f_out:
-            self._runner.pg_dump(*base_args, stdout=f_out.fileno())
+            self._runner.pg_dump(*connect, "-F", "c", "-b", *level, dbname, stdout=f_out.fileno())
+
+    def _level_args(self) -> list[str]:
+        level = self._cfg.pg_dump_level
+        return [] if level is None else ["-Z", str(level)]
+
+    def dump_is_compressed(self) -> bool:
+        """pg_dump compresses its own output unless told not to (-Z 0)."""
+        return self._cfg.pg_dump_level != 0
+
+    def _dump_parallel(self, dbname: str, out_file: Path, args: list[str], jobs: int) -> None:
+        """``pg_dump -F d -j N`` into a temporary folder next to *out_file*, then pack it into one file."""
+        import shutil
+        import tempfile
+
+        from ..pgdump_dir import pack
+
+        work = Path(tempfile.mkdtemp(prefix=f"{out_file.stem}_", suffix=".dumpdir", dir=out_file.parent))
+        try:
+            folder = work / "dump"  # pg_dump creates this itself and refuses an existing, non-empty one
+            self._runner.pg_dump(*args, "-F", "d", "-j", str(jobs), "-b", "-f", str(folder), dbname)
+            pack(folder, out_file)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
 
     def incremental_prerequisites(self) -> list[tuple[str, str, str]]:
         """Changed-table detection reads pg_stat_user_tables, which only moves while track_counts is on."""
@@ -117,6 +148,7 @@ class PostgresAdapter(DbAdapter):
             "-b",
             dbname,
         ]
+        args += self._level_args()
         for table in tables:
             args += ["-t", _table_pattern(table)]
 
@@ -153,20 +185,28 @@ class PostgresAdapter(DbAdapter):
             "-v",
         ] + extra
 
+        from ..pgdump_dir import unpacked
+
+        def run(source: Path) -> None:
+            with unpacked(source) as readable:
+                if readable.is_dir():  # a parallel (directory-format) dump cannot be streamed through stdin
+                    self._runner.pg_restore(*base_args, str(readable))
+                else:
+                    with readable.open("rb") as f_in:
+                        self._runner.pg_restore(*base_args, stdin=f_in.fileno())
+
         if dump_file.suffix == ".gz":
             with tempfile.NamedTemporaryFile(suffix=".dump", delete=False) as tmp_file:
                 tmp = Path(tmp_file.name)
             try:
                 with gzip.open(dump_file, "rb") as gz_in, tmp.open("wb") as f_out:
                     shutil.copyfileobj(gz_in, f_out)
-                with tmp.open("rb") as f_in:
-                    self._runner.pg_restore(*base_args, stdin=f_in.fileno())
+                run(tmp)
             finally:
                 if tmp.exists():
                     tmp.unlink()
         else:
-            with dump_file.open("rb") as f_in:
-                self._runner.pg_restore(*base_args, stdin=f_in.fileno())
+            run(dump_file)
 
     # ── optional ───────────────────────────────────────────────────
 

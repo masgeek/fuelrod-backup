@@ -39,6 +39,8 @@
 | `fileutil.py` | gunzip helper, human-readable sizes, empty-folder removal |
 | `procenv.py` | Minimal subprocess environments |
 | `incremental_check.py` | Readiness of databases for incremental backups: engine prerequisites (adapter hooks) plus the state of each backup chain |
+| `pull_select.py` | Interactive choice for `pull --pick`: which databases and which of their backups to download |
+| `pgdump_dir.py` | Packs a parallel (`pg_dump -F d -j N`) dump folder into one tar file and unpacks it again for `pg_restore` / TOC reads |
 | `restore_source.py` | Restore from a remote (rclone / S3) backup root: lists it, downloads the newest backups per database into a temporary folder, cleans up on exit |
 | `migrate/` | MariaDB → PostgreSQL migration subsystem (`report.to_dict()` feeds both `--report` and `--json`) |
 | `prompt.py` | questionary wrapper with safe Ctrl+C handling |

@@ -56,6 +56,10 @@ class DbAdapter(ABC):
     ) -> None:
         """Dump *dbname* to *out_file*."""
 
+    def dump_is_compressed(self) -> bool:
+        """True when the engine's own dump is already compressed, so gzip on top would only cost time."""
+        return False
+
     def table_change_signature(self, dbname: str) -> dict[str, int]:
         """Return {table: change_counter} for *dbname* (empty if unsupported)."""
         return {}

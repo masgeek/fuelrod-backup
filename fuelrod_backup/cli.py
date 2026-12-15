@@ -1483,8 +1483,14 @@ def _ask_setting(q, setting, current: str | None, db_lookup=None) -> str | None:
     if setting.kind == "jsonlist":
         return _pick_databases(q, setting, current, db_lookup)
 
+    from .settings import suggestion
+
     label = f"{setting.help} ({setting.key})"
     shown = current if current is not None else setting.default
+    hint = suggestion(setting) if current is None else None
+    if hint:  # nothing set yet: offer the value this machine suits as the default
+        shown = hint[0]
+        console.print(f"  [dim]Suggested for this machine: {hint[0]} — {hint[1]}.[/]")
     if setting.kind == "bool":
         is_on = shown.strip().lower() in ("true", "1", "yes", "on")
         return "true" if q.confirm(label, default=is_on).ask() else "false"
@@ -2770,7 +2776,9 @@ def _run_extras(q, output: Path, name: str, title: str) -> None:
     """After choosing a destination, offer that feature's tuning settings (include globs, latest, ...)."""
     from . import settings as st
 
-    if not q.confirm(f"Also review the {name} tuning settings?", default=False).ask():
+    keys = st.INIT_EXTRAS[name]
+    console.print(f"\n  [dim]{name.capitalize()} tuning: {', '.join(keys)}[/]")
+    if not q.confirm(f"Review the {name} speed and selection settings now?", default=True).ask():
         return
     _run_advanced(q, output, [name], only_keys=set(st.INIT_EXTRAS[name]), title=title)
 
@@ -3029,9 +3037,18 @@ def pull_cmd(
             typer.Option("--parallel", "-j", help="Engine/database folders to download at the same time."),
         ] = 4,
         transfers: Annotated[
-            int,
-            typer.Option("--transfers", help="Parallel file transfers inside each folder job."),
-        ] = 4,
+            int | None,
+            typer.Option(
+                "--transfers", help="Parallel file transfers inside each folder job (default: PULL_TRANSFERS, 4).",
+            ),
+        ] = None,
+        streams: Annotated[
+            int | None,
+            typer.Option(
+                "--streams",
+                help="Connections used to download one large file (default: PULL_STREAMS, 8). Raise it on a fast link.",
+            ),
+        ] = None,
         checkers: Annotated[
             int,
             typer.Option("--checkers", help="Parallel checkers inside each folder job."),
@@ -3040,6 +3057,18 @@ def pull_cmd(
             str | None,
             typer.Option("--bwlimit", help="Bandwidth limit per job, e.g. 10M (rclone syntax)."),
         ] = None,
+        latest: Annotated[
+            int | None,
+            typer.Option(
+                "--latest",
+                help="Only the newest N backups of each database (manifest and an incremental's base come along). "
+                     "0 = all (default: PULL_LATEST).",
+            ),
+        ] = None,
+        pick: Annotated[
+            bool,
+            typer.Option("--pick", help="Choose interactively which databases and which backups to download."),
+        ] = False,
         overwrite: Annotated[
             bool,
             typer.Option("--overwrite", help="Download everything again, replacing local files (ignores history)."),
@@ -3131,7 +3160,7 @@ def pull_cmd(
         include_patterns=list(include) or None,
         since=since,
         workers=parallel,
-        transfers=transfers,
+        transfers=transfers if transfers is not None else cfg.pull_transfers,
         checkers=checkers,
         bwlimit=bwlimit,
         dry_run=dry_run,
@@ -3143,6 +3172,9 @@ def pull_cmd(
         yes=yes,
         use_manifest=not no_manifest,
         exclude_patterns=list(exclude) or None,
+        latest=latest,
+        streams=streams,
+        pick=pick,
     )
     if code:
         raise typer.Exit(code=code)
@@ -3196,6 +3228,12 @@ def sync_cmd(
         checkers: Annotated[
             int | None,
             typer.Option("--checkers", help="Number of parallel checkers. Default: 8."),
+        ] = None,
+        bwlimit: Annotated[
+            str | None,
+            typer.Option(
+                "--bwlimit", help="Upload bandwidth cap, e.g. 10M, or 0 for unlimited (default: PUSH_BWLIMIT).",
+            ),
         ] = None,
         since: Annotated[
             int | None,
@@ -3255,6 +3293,7 @@ def sync_cmd(
         show_remotes=list_remotes,
         transfers=transfers,
         checkers=checkers,
+        bwlimit=bwlimit,
         since=since,
         until=until,
         schemas=list(schema),

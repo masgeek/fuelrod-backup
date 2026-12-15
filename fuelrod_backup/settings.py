@@ -37,6 +37,7 @@ class Setting:
     minimum: int | None = None
     maximum: int | None = None
     depends_on: tuple[str, ...] = ()  # (key, "true") / (key, "*") = only ask when that key is set
+    also: tuple[tuple[str, str], ...] = ()  # further (key, expected) conditions that must all hold
     wizard: str = "init"  # the command that asks for it
     validate: Callable[[str], None] | None = field(default=None, compare=False)
 
@@ -65,6 +66,11 @@ def _check_url(value: str) -> None:
 def _check_ratio(value: str) -> None:
     if float(value) < 0:
         raise ValueError("must be 0 or more")
+
+
+def _check_dump_level(value: str) -> None:
+    if value.strip() and not (value.strip().isdigit() and 0 <= int(value.strip()) <= 9):
+        raise ValueError("expected a number from 0 to 9, or blank")
 
 
 def _check_db_list(value: str) -> None:
@@ -97,6 +103,14 @@ SETTINGS: tuple[Setting, ...] = (
     S("COMPRESS_FILE", "core", "bool", "false", "Compress backups with gzip"),
     S("KEEP_DAYS", "core", "int", "7", "Keep backups for N days (0 = forever)", minimum=0),
     S("CONNECTION_TIMEOUT", "core", "int", "30", "Connection timeout in seconds", minimum=1),
+    S("PG_DUMP_JOBS", "core", "int", "1",
+      "PostgreSQL: tables dumped in parallel (pg_dump -j). 1 = a single process; above 1 the dump is built in a "
+      "temporary folder and packed into one file (host mode; Docker falls back to 1)", minimum=1, maximum=64,
+      depends_on=("DB_TYPE", "postgres"), also=(("USE_DOCKER", "false"),)),
+    S("PG_DUMP_LEVEL", "core", "text", "",
+      "PostgreSQL: pg_dump compression level 0-9 (blank = pg_dump default, 6). Lower is faster; "
+      "0 stores uncompressed data so COMPRESS_FILE can compress it", validate=_check_dump_level,
+      depends_on=("DB_TYPE", "postgres")),
     S("RESTORE_DIRS", "core", "list", "",
       "Extra folders or rclone remotes (s3:b/dir) `restore` can read from, | separated; BASE_DIR is always offered",
       wizard="init restore"),
@@ -185,6 +199,16 @@ SETTINGS: tuple[Setting, ...] = (
     S("PUSH_INCLUDE", "push", "list", "",
       "Globs of files push uploads, | separated, e.g. postgres/** *.dump.gz (blank = every backup)"),
     S("PUSH_LATEST", "push", "int", "1", "Newest backups per database a push uploads (0 = all)", minimum=0),
+    S("PUSH_BWLIMIT", "push", "text", "2M",
+      "Upload bandwidth cap, e.g. 2M or 10M (rclone syntax); 0 or off = unlimited. The 2M default is the main "
+      "reason a push is slow on a fast link"),
+    S("PUSH_TPSLIMIT", "push", "int", "10",
+      "Remote API calls per second (0 = unlimited); a low value keeps providers such as Google Drive from "
+      "flagging the account", minimum=0, maximum=1000),
+    S("PUSH_TRANSFERS", "push", "int", "4", "Files uploaded in parallel", minimum=1, maximum=64),
+    S("PUSH_STREAMS", "push", "int", "4",
+      "Connections used to upload one large file (S3 multipart concurrency); raise it on a fast link",
+      minimum=1, maximum=64),
     S("PUSH_DELETE_LOCAL", "push", "bool", "true", "Delete local files after a successful push"),
 
     # ── quota ──
@@ -198,6 +222,14 @@ SETTINGS: tuple[Setting, ...] = (
     S("PULL_REMOTE", "remote", "text", "", "rclone remote pull downloads from", wizard="init pull"),
     S("PULL_INCLUDE", "pull", "list", "", "Globs of files pull downloads, | separated (blank = everything)"),
     S("PULL_EXCLUDE", "pull", "list", "", "Globs of files pull never downloads, | separated"),
+    S("PULL_LATEST", "pull", "int", "0",
+      "Newest backups of each database pull downloads (0 = all; its manifest and an incremental's base come along)",
+      minimum=0),
+    S("PULL_TRANSFERS", "pull", "int", "4", "Files downloaded in parallel inside each database folder", minimum=1,
+      maximum=64),
+    S("PULL_STREAMS", "pull", "int", "8",
+      "Connections used to download one large file (rclone --multi-thread-streams); raise it on a fast link",
+      minimum=1, maximum=64),
     S("PULL_DELETE_REMOTE", "pull", "bool", "false", "Delete server files after they are verified locally"),
     S("PULL_KEEP_REMOTE", "pull", "int", "0", "Newest backups per database left on the server", minimum=0,
       depends_on=("PULL_DELETE_REMOTE", "true")),
@@ -236,7 +268,7 @@ def in_section(name: str) -> list[Setting]:
 INIT_COMMANDS: dict[str, tuple[str, tuple[str, ...]]] = {
     "connection": ("Database connection and client tools", (
         "DB_TYPE", "DB_USERNAME", "DB_PASSWORD", "DB_HOST", "DB_PORT", "USE_DOCKER", "SERVICE",
-        "CONNECTION_TIMEOUT", "MSSQL_BACKUP_DIR",
+        "CONNECTION_TIMEOUT", "MSSQL_BACKUP_DIR", "PG_DUMP_JOBS", "PG_DUMP_LEVEL",
         "PG_DUMP_CMD", "PG_RESTORE_CMD", "PSQL_CMD", "MYSQL_DUMP_CMD", "MYSQL_CMD",
     )),
     "storage": ("Backup folder, compression and retention", (
@@ -260,17 +292,37 @@ INIT_EXTRAS: dict[str, tuple[str, ...]] = {
 def _is_set(value: str | None, expected: str) -> bool:
     if expected == "*":
         return bool((value or "").strip())
-    return (value or "").strip().lower() in ("true", "1", "yes", "on") if expected == "true" else value == expected
+    text = (value or "").strip().lower()
+    if expected == "true":
+        return text in ("true", "1", "yes", "on")
+    if expected == "false":
+        return text not in ("true", "1", "yes", "on")
+    return text == expected
 
 
 def applies(setting: Setting, values: dict[str, str]) -> bool:
     """False when the setting only matters if another one is switched on and it is not."""
     if not setting.depends_on:
         return True
-    dep_key, expected = setting.depends_on
-    dep = BY_KEY.get(dep_key)
-    current = values.get(dep_key, dep.default if dep else "")
-    return _is_set(current, expected)
+    for dep_key, expected in (setting.depends_on, *setting.also):
+        dep = BY_KEY.get(dep_key)
+        if not _is_set(values.get(dep_key, dep.default if dep else ""), expected):
+            return False
+    return True
+
+
+def suggestion(setting: Setting) -> tuple[str, str] | None:
+    """A recommended value for this machine and a short reason, or None when the default is fine."""
+    if setting.key == "PG_DUMP_JOBS":
+        import os
+
+        cores = os.cpu_count() or 1
+        if cores < 2:
+            return None
+        return str(min(8, max(2, cores // 2))), f"this machine has {cores} CPU cores; half of them, at most 8"
+    if setting.key == "PG_DUMP_LEVEL":
+        return "1", "level 1 is much faster than pg_dump's default 6 for a file only slightly larger"
+    return None
 
 
 def normalise(setting: Setting, raw: str) -> str:

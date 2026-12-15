@@ -147,3 +147,76 @@ class TestPushRemote:
         cli_mod._save_remote_target(Q(), out, "PUSH")
         text = out.read_text()
         assert "PUSH_REMOTE=offsite:incoming" in text and "PULL_REMOTE=src:out" in text
+
+
+class TestPushSpeedFlags:
+    def _args(self, provider="s3", **cfg_kw):
+        from fuelrod_backup.config import Config
+        from fuelrod_backup.storage import _speed_args
+
+        cfg = Config()
+        for k, v in cfg_kw.items():
+            setattr(cfg, k, v)
+        return _speed_args(cfg, provider, cfg_kw.pop("bwlimit", None))
+
+    def test_defaults_keep_the_conservative_cap(self):
+        args = self._args()
+        assert args[args.index("--bwlimit") + 1] == "2M" and args[args.index("--tpslimit") + 1] == "10"
+
+    def test_zero_means_unlimited(self):
+        assert self._args(push_bwlimit="0")[1] == "off"
+        assert self._args(push_bwlimit="Off")[1] == "off"
+        assert self._args(push_bwlimit="10M")[1] == "10M"
+
+    def test_streams_drive_s3_multipart_concurrency(self):
+        args = self._args(push_streams=8)
+        assert args[args.index("--multi-thread-streams") + 1] == "8"
+        assert args[args.index("--s3-upload-concurrency") + 1] == "8"
+        assert "--s3-upload-concurrency" not in self._args(provider="sftp", push_streams=8)
+
+    def test_config_parsing_is_clamped(self, tmp_path, clean_env, no_config_console):
+        from fuelrod_backup.config import load_config
+
+        f = tmp_path / ".backup"
+        f.write_text(
+            "DB_PASSWORD=x\nPUSH_BWLIMIT=0\nPUSH_TRANSFERS=0\nPUSH_STREAMS=abc\nPUSH_TPSLIMIT=0\n", encoding="utf-8",
+        )
+        cfg = load_config(f)
+        assert (cfg.push_bwlimit, cfg.push_transfers, cfg.push_streams, cfg.push_tpslimit) == ("0", 1, 4, 0)
+
+
+class TestInitPushAsksSpeedSettings:
+    def test_push_and_pull_extras_include_the_speed_keys(self):
+        from fuelrod_backup import settings as st
+
+        push_keys = {"PUSH_BWLIMIT", "PUSH_TPSLIMIT", "PUSH_TRANSFERS", "PUSH_STREAMS", "PUSH_LATEST"}
+        assert push_keys <= set(st.INIT_EXTRAS["push"])
+        assert {"PULL_LATEST", "PULL_TRANSFERS", "PULL_STREAMS"} <= set(st.INIT_EXTRAS["pull"])
+
+    def test_init_push_prompts_for_them_and_writes_the_answers(self, tmp_path, monkeypatch):
+        from types import SimpleNamespace
+
+        from fuelrod_backup import cli as cli_mod
+
+        class Ask:
+            def __init__(self, v):
+                self.v = v
+
+            def ask(self):
+                return self.v
+
+        asked: list[str] = []
+
+        def text(label, default=""):
+            asked.append(label)
+            return Ask({"PUSH_BWLIMIT": "0", "PUSH_STREAMS": "8"}.get(label.rsplit("(", 1)[-1].rstrip(")"), default))
+
+        q = SimpleNamespace(
+            confirm=lambda *a, **k: Ask(True), text=text, select=lambda *a, **k: Ask(None),
+            password=lambda *a, **k: Ask(None), checkbox=lambda *a, **k: Ask([]), Choice=lambda *a, **k: None,
+        )
+        out = tmp_path / ".backup"
+        cli_mod._run_extras(q, out, "push", "Push behaviour")
+        text_out = out.read_text(encoding="utf-8")
+        assert "PUSH_BWLIMIT=0" in text_out and "PUSH_STREAMS=8" in text_out
+        assert any("PUSH_TRANSFERS" in a for a in asked) and any("PUSH_TPSLIMIT" in a for a in asked)
