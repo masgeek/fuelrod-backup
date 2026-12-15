@@ -42,6 +42,7 @@ class MssqlAdapter(DbAdapter):
     supports_roles: bool = False
     supports_toc: bool = False
     supports_incremental: bool = True
+    supports_schema_sizes: bool = True
     incremental_kind: str = "differential"
     dump_extension: str = ".bak"
 
@@ -336,6 +337,19 @@ class MssqlAdapter(DbAdapter):
                 )
 
     # ── optional ───────────────────────────────────────────────────
+
+    def schema_sizes(self, dbname: str) -> dict[str, int]:
+        """Differentials cover the whole database: its data-file size (log files are not backed up as data)."""
+        value = self._query_one(
+            "SELECT CAST(COALESCE(SUM(CAST(size AS BIGINT)) * 8192, 0) AS BIGINT) "
+            "FROM sys.master_files WHERE DB_NAME(database_id) = %s AND type = 0",
+            (dbname,),
+            "master",
+        )
+        try:
+            return {dbname: int(float(value))}
+        except (TypeError, ValueError):
+            return {dbname: 0}
 
     def get_db_size(self, dbname: str) -> str:
         try:

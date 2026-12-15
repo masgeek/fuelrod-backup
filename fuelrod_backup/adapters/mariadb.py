@@ -18,6 +18,7 @@ import zipfile
 from pathlib import Path
 
 from ..config import Config
+from ..output import warn
 from ..procenv import minimal_env
 from .base import DbAdapter, IncrementalUnavailable
 
@@ -66,6 +67,7 @@ class MariaDbAdapter(DbAdapter):
     supports_roles: bool = False
     supports_toc: bool = False
     supports_incremental: bool = True
+    supports_schema_sizes: bool = True
     incremental_kind: str = "binlog"
     dump_extension: str = ".sql"
 
@@ -248,20 +250,51 @@ class MariaDbAdapter(DbAdapter):
 
         # Record the binlog coordinates in a comment at the top of the dump,
         # inside the same consistent snapshot. Requires the RELOAD privilege.
-        # MariaDB 10.5+ / MySQL 8.0.26+ prefer --source-data; older servers only
-        # know --master-data.
-        for flag in ("--source-data=2", "--master-data=2"):
+        last_error = ""
+        for flag in self._coordinate_flags(cmd, env):
             try:
                 with out_file.open("wb") as f_out:
-                    subprocess.run(cmd + [flag, dbname], stdout=f_out, env=env, check=True)
+                    subprocess.run(
+                        cmd + [flag, dbname], stdout=f_out, stderr=subprocess.PIPE, env=env, check=True,
+                    )
                 return
-            except subprocess.CalledProcessError:
-                continue
+            except subprocess.CalledProcessError as exc:
+                lines = (exc.stderr or b"").decode(errors="replace").strip().splitlines()
+                last_error = lines[-1] if lines else f"exit {exc.returncode}"
 
         # No coordinates (missing RELOAD privilege, unsupported flag): still take
         # a plain full dump — the next run will treat it as a new base.
+        warn(
+            f"could not record the binary-log position ({last_error}): this is a plain full dump, "
+            "so increments stay impossible until the RELOAD privilege / client supports it"
+        )
         with out_file.open("wb") as f_out:
             subprocess.run(cmd + [dbname], stdout=f_out, env=env, check=True)
+
+    _coord_flags: list[str] | None = None
+
+    def _coordinate_flags(self, cmd: list[str], env: dict[str, str]) -> list[str]:
+        """
+        The dump flags that record the binlog position, in the order to try them.
+
+        ``--source-data`` is the current name (MariaDB 11.x / MySQL 8.0.26+); older clients only know
+        ``--master-data`` and print "unknown variable 'source-data=2'" when given the new one. The client's own
+        ``--help`` says which it knows, so the wrong flag is never sent. Probed once per adapter.
+        """
+        if self._coord_flags is None:
+            flags = ["--source-data=2", "--master-data=2"]
+            try:
+                probe = subprocess.run(cmd + ["--help"], capture_output=True, env=env, check=False, timeout=30)
+                text = (probe.stdout + probe.stderr).decode(errors="replace")
+                knows_new, knows_old = "source-data" in text, "master-data" in text
+                if knows_new and not knows_old:
+                    flags = ["--source-data=2"]
+                elif knows_old and not knows_new:
+                    flags = ["--master-data=2"]
+            except (OSError, subprocess.SubprocessError):
+                pass
+            self._coord_flags = flags
+        return self._coord_flags
 
     def restore_db(
         self,
@@ -455,6 +488,18 @@ class MariaDbAdapter(DbAdapter):
         return {"binlog_file": end_file, "binlog_pos": end_pos}
 
     # ── optional ───────────────────────────────────────────────────
+
+    def schema_sizes(self, dbname: str) -> dict[str, int]:
+        """MariaDB increments cover the whole database (a schema *is* a database here): one size per database."""
+        value = self._query_one(
+            "SELECT COALESCE(SUM(data_length + index_length), 0) FROM information_schema.tables "
+            "WHERE table_schema = %s",
+            (dbname,),
+        )
+        try:
+            return {dbname: int(float(value))}
+        except (TypeError, ValueError):
+            return {dbname: 0}
 
     def get_db_size(self, dbname: str) -> str:
         try:

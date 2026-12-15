@@ -105,6 +105,10 @@ S = Setting
 SETTINGS: tuple[Setting, ...] = (
     # ── connection + core storage (asked by the main `init` wizard) ──
     S("DB_TYPE", "core", "choice", "postgres", "Database engine", ("postgres", "mariadb", "mssql")),
+    S("DISABLED_ENGINES", "core", "jsonlist", "",
+      'Engines to switch off without deleting their settings, a JSON list such as ["mssql"]; multi-engine '
+      "runs skip them and the default DB_TYPE cannot be one (--db-type still can)",
+      validate=lambda v: __import__("fuelrod_backup.config", fromlist=["x"]).parse_disabled_engines(v)),
     S("DB_USERNAME", "core", "text", "", "Database user"),
     S("DB_PASSWORD", "core", "secret", "", "Database password"),
     S("DB_HOST", "core", "text", "127.0.0.1", "Database host"),
@@ -155,8 +159,8 @@ SETTINGS: tuple[Setting, ...] = (
     S("INCREMENTAL", "backup", "bool", "false",
       "Incremental backups (PostgreSQL: changed tables; MSSQL: differential; MariaDB: binary log)"),
     S("INCREMENTAL_MIN_SIZE", "backup", "size", "400M",
-      "PostgreSQL schemas at least this big are suggested for incremental backups by `incremental scan` "
-      "(e.g. 400M, 2G)", depends_on=("INCREMENTAL", "true"), validate=_check_size),
+      "Schemas (PostgreSQL) or databases (MariaDB, SQL Server) at least this big are suggested for incremental "
+      "backups by `incremental scan` (e.g. 400M, 2G)", depends_on=("INCREMENTAL", "true"), validate=_check_size),
     S("INCREMENTAL_KEEP", "backup", "int", "5", "Incremental dumps to keep per base", minimum=1,
       depends_on=("INCREMENTAL", "true")),
     S("BACKUP_EXCLUDE_DATABASES", "backup", "jsonlist", "",
@@ -306,7 +310,7 @@ def in_section(name: str) -> list[Setting]:
 # a dedicated interactive flow (init databases / incremental / push / pull / sync) are not repeated here.
 INIT_COMMANDS: dict[str, tuple[str, tuple[str, ...]]] = {
     "connection": ("Database connection and client tools", (
-        "DB_TYPE", "DB_USERNAME", "DB_PASSWORD", "DB_HOST", "DB_PORT", "USE_DOCKER", "SERVICE",
+        "DB_TYPE", "DISABLED_ENGINES", "DB_USERNAME", "DB_PASSWORD", "DB_HOST", "DB_PORT", "USE_DOCKER", "SERVICE",
         "CONNECTION_TIMEOUT", "MSSQL_BACKUP_DIR", "PG_DUMP_JOBS", "PG_DUMP_LEVEL",
         "PG_DUMP_CMD", "PG_RESTORE_CMD", "PSQL_CMD", "MYSQL_DUMP_CMD", "MYSQL_CMD",
     )),

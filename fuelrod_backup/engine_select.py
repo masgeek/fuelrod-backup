@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 from . import prompt as questionary
-from .config import Config, DbType, load_all_configs, load_config, looks_remote
+from .config import Config, DbType, disabled_engines, load_all_configs, load_config, looks_remote
 
 
 def available_engines(base_dir: str | Path) -> list[str]:
@@ -25,7 +25,8 @@ def candidate_engines(cfg: Config, config_file: Path | None) -> list[str]:
     found = set(available_engines(root)) if root else set()
     found.update(c.db_type.value for c in load_all_configs(config_file))
     found.add(cfg.db_type.value)
-    return [e.value for e in DbType if e.value in found]
+    off = set(disabled_engines())
+    return [e.value for e in DbType if e.value in found and (e.value not in off or e == cfg.db_type)]
 
 
 def load_config_choosing_engine(
