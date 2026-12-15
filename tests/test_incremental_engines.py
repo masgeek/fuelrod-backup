@@ -1383,11 +1383,11 @@ class TestIncrementalCheck:
         d.mkdir(parents=True)
         (d / "app_1.dump").write_text("x")
         (d / ".incremental_state.json").write_text(
-            json.dumps({"kind": "tables", "base": "app_1.dump", "signature": {"a": 1, "b": 1}}), encoding="utf-8",
+            json.dumps({"kind": "tables", "base": "app_1.dump", "signature": {"s.a": 1, "s.b": 1}}), encoding="utf-8",
         )
-        same = self._row(cfg, self.Adapter(signature={"a": 1, "b": 1}))
+        same = self._row(cfg, self.Adapter(signature={"s.a": 1, "s.b": 1}))
         assert same.next_run.startswith("skip")
-        changed = self._row(cfg, self.Adapter(signature={"a": 2, "b": 1, "c": 1}))
+        changed = self._row(cfg, self.Adapter(signature={"s.a": 2, "s.b": 1, "s.c": 1}))
         assert changed.next_run == "increment of 2 table(s)"
 
     def test_engine_report_collects_prerequisites(self, tmp_path):
@@ -1438,3 +1438,111 @@ class TestIncrementalCheck:
         assert set(payload) == {"engine", "supported", "enabled", "prerequisites", "databases"}
         row_keys = {"database", "status", "next_run", "detail", "base", "chain_depth", "hints"}
         assert set(payload["databases"][0]) == row_keys
+
+
+def test_table_pattern_is_schema_qualified_and_quoted():
+    from fuelrod_backup.adapters.postgres import _table_pattern
+
+    assert _table_pattern("fuelrod.account_merge_logs") == '"fuelrod"."account_merge_logs"'
+    assert _table_pattern('s.we"ird*') == '"s"."we""ird*"'
+    assert _table_pattern("plain") == '"plain"'
+
+
+class TestBinlogCommand:
+    def _cfg(self, **kw):
+        from fuelrod_backup.config import Config
+
+        cfg = Config()
+        cfg.use_docker = False
+        for k, v in kw.items():
+            setattr(cfg, k, v)
+        return cfg
+
+    def test_default_is_mariadb_binlog(self, monkeypatch):
+        monkeypatch.setattr("shutil.which", lambda name: f"/usr/bin/{name}")
+        cfg = self._cfg()
+        assert cfg.mysql_binlog_cmd == "mariadb-binlog" and cfg.binlog_command() == "mariadb-binlog"
+
+    def test_falls_back_to_mysqlbinlog_only_when_default_is_missing(self, monkeypatch):
+        monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/mysqlbinlog" if name == "mysqlbinlog" else None)
+        assert self._cfg().binlog_command() == "mysqlbinlog"
+        monkeypatch.setattr("shutil.which", lambda name: None)
+        assert self._cfg().binlog_command() == "mariadb-binlog"  # nothing installed: keep the default for the error
+
+    def test_explicit_command_and_docker_are_used_as_given(self, monkeypatch):
+        monkeypatch.setattr("shutil.which", lambda name: None)
+        assert self._cfg(mysql_binlog_cmd="/opt/maria/bin/mysqlbinlog").binlog_command() == "/opt/maria/bin/mysqlbinlog"
+        assert self._cfg(use_docker=True).binlog_command() == "mariadb-binlog"
+
+    def test_env_var_overrides_the_default(self, tmp_path, monkeypatch, clean_env, no_config_console):
+        from fuelrod_backup.config import load_config
+
+        monkeypatch.setenv("MYSQL_BINLOG_CMD", "custom-binlog")
+        monkeypatch.setenv("DB_PASSWORD", "x")
+        cfg = load_config(None, db_type_override="mariadb")
+        assert cfg.mysql_binlog_cmd == "custom-binlog"
+
+
+class TestIncrementalSchemas:
+    class A:
+        supports_incremental = True
+        incremental_kind = "tables"
+
+        def __init__(self, signature):
+            self.signature = signature
+            self.dumped = None
+
+        def table_change_signature(self, db):
+            return dict(self.signature)
+
+        def backup_tables(self, db, out, tables):
+            self.dumped = list(tables)
+            out.write_text("x")
+
+        def backup_db(self, db, out, **kw):
+            out.write_text("x")
+
+        dump_extension = ".dump"
+
+        def incremental_state_after_full(self, db, dump):
+            return {}
+
+    def _cfg(self, tmp_path, schemas):
+        from fuelrod_backup.config import Config
+
+        cfg = Config()
+        cfg.base_dir = str(tmp_path)
+        cfg.incremental = True
+        cfg.incremental_schemas = schemas
+        cfg.compress = False
+        cfg.encrypt = False
+        return cfg
+
+    def test_signature_is_limited_to_the_chosen_schemas(self, tmp_path):
+        from fuelrod_backup.backup import tracked_signature
+
+        adapter = self.A({"fuelrod.a": 1, "public.b": 2, "archive.c": 3})
+        assert set(tracked_signature(adapter, "d", self._cfg(tmp_path, ["fuelrod"]))) == {"fuelrod.a"}
+        assert set(tracked_signature(adapter, "d", self._cfg(tmp_path, []))) == {"fuelrod.a", "public.b", "archive.c"}
+
+    def test_increment_ignores_changes_outside_the_chosen_schemas(self, tmp_path):
+        from fuelrod_backup.backup import _backup_one
+
+        cfg = self._cfg(tmp_path, ["fuelrod"])
+        _backup_one("d", cfg, self.A({"fuelrod.a": 1, "archive.c": 1}))
+        changed_elsewhere = self.A({"fuelrod.a": 1, "archive.c": 99})
+        assert _backup_one("d", cfg, changed_elsewhere) is None  # nothing in the tracked schema moved
+        changed_here = self.A({"fuelrod.a": 2, "archive.c": 99})
+        assert _backup_one("d", cfg, changed_here) is not None
+        assert changed_here.dumped == ["fuelrod.a"]
+
+    def test_config_and_cli_flag(self, tmp_path, monkeypatch, clean_env, no_config_console):
+        from fuelrod_backup.cli import _apply_incremental_dbs
+        from fuelrod_backup.config import Config, load_config
+
+        f = tmp_path / ".backup"
+        f.write_text('DB_PASSWORD=x\nINCREMENTAL_SCHEMAS=["fuelrod","public"]\n', encoding="utf-8")
+        assert load_config(f).incremental_schemas == ["fuelrod", "public"]
+        cfg = Config()
+        _apply_incremental_dbs(cfg, [], ["archive", "archive"])
+        assert cfg.incremental and cfg.incremental_schemas == ["archive"]
