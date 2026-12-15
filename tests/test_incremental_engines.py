@@ -18,6 +18,7 @@ from fuelrod_backup.backup import (
     _load_incremental_state,
     incremental_chain,
 )
+from fuelrod_backup.commands import init_focused
 from fuelrod_backup.config import Config, DbType
 from fuelrod_backup.restore import _guard_binlog_target, _increment_base
 
@@ -545,7 +546,7 @@ class TestIncrementalDatabaseSelection:
 
 class TestIncrementalDatabaseCli:
     def test_incremental_db_option_enables_exactly_those_databases(self):
-        from fuelrod_backup.cli import _apply_incremental_dbs
+        from fuelrod_backup.commands.backup_restore import _apply_incremental_dbs
 
         cfg = Config()
         _apply_incremental_dbs(cfg, [])
@@ -555,7 +556,7 @@ class TestIncrementalDatabaseCli:
 
     def test_init_checkbox_stores_a_json_list(self):
         from fuelrod_backup import settings as st
-        from fuelrod_backup.cli import _pick_databases
+        from fuelrod_backup.commands.init_prompts import _pick_databases
 
         class _Q:
             @staticmethod
@@ -606,7 +607,9 @@ class TestIncrementalInit:
 
         for name in ("Choice", "confirm", "text", "checkbox"):
             monkeypatch.setattr(prompt_mod, name, getattr(_Q, name), raising=False)
-        monkeypatch.setattr(cli_mod, "load_config", lambda *a, **k: _cfg(tmp_path, DbType.POSTGRES))
+        monkeypatch.setattr(
+            "fuelrod_backup.commands.init_focused.load_config", lambda *a, **k: _cfg(tmp_path, DbType.POSTGRES),
+        )
         monkeypatch.setattr(
             "fuelrod_backup.adapters.get_adapter",
             lambda _c: type("A", (), {
@@ -658,7 +661,9 @@ class TestBackupDatabaseSelection:
         )
         monkeypatch.setattr(prompt_mod, "confirm", lambda *a, **k: _Ask(True), raising=False)
         monkeypatch.setattr(prompt_mod, "checkbox", lambda *a, **k: _Ask(["crm"]), raising=False)
-        monkeypatch.setattr(cli_mod, "load_config", lambda *a, **k: _cfg(tmp_path, DbType.POSTGRES))
+        monkeypatch.setattr(
+            "fuelrod_backup.commands.init_focused.load_config", lambda *a, **k: _cfg(tmp_path, DbType.POSTGRES),
+        )
         monkeypatch.setattr(
             "fuelrod_backup.adapters.get_adapter",
             lambda _c: type("A", (), {
@@ -920,7 +925,7 @@ class TestPerEngineLists:
         assert load_config(f).backup_databases == ["new"]
 
     def test_list_key_for_picks_the_right_form(self):
-        from fuelrod_backup.cli import _list_key_for
+        from fuelrod_backup.commands.config_files import _list_key_for
 
         assert _list_key_for("postgres", "BACKUP_DATABASES", {"DB_TYPE": "postgres"}) == "BACKUP_DATABASES"
         assert _list_key_for("mariadb", "BACKUP_DATABASES", {"DB_TYPE": "postgres"}) == "MY_BACKUP_DATABASES"
@@ -1313,7 +1318,7 @@ class TestInitRestorePicker:
         return f
 
     def test_suggests_push_and_pull_places_and_skips_taken_ones(self, tmp_path, monkeypatch):
-        from fuelrod_backup.cli import _ask_restore_root
+        from fuelrod_backup.commands.init_focused import _ask_restore_root
 
         monkeypatch.setattr("fuelrod_backup.storage.rclone_available", lambda: False)
         q = self.Q(["use:s3-backup:db-backup"])
@@ -1326,7 +1331,7 @@ class TestInitRestorePicker:
         assert any("none configured" in t for t in titles)  # rclone missing: remote option is disabled
 
     def test_rclone_remote_flow_builds_name_path(self, tmp_path, monkeypatch):
-        from fuelrod_backup.cli import _ask_restore_root
+        from fuelrod_backup.commands.init_focused import _ask_restore_root
 
         monkeypatch.setattr("fuelrod_backup.storage.rclone_available", lambda: True)
         monkeypatch.setattr("fuelrod_backup.storage.list_remotes", lambda: ["s3-backup", "akilimo-bkp"])
@@ -1335,7 +1340,7 @@ class TestInitRestorePicker:
         assert set(q.menus[1][1]) == {"akilimo-bkp:", "s3-backup:"}
 
     def test_local_manual_and_cancel(self, tmp_path, monkeypatch):
-        from fuelrod_backup.cli import _ask_restore_root
+        from fuelrod_backup.commands.init_focused import _ask_restore_root
 
         monkeypatch.setattr("fuelrod_backup.storage.rclone_available", lambda: False)
         cfg = self._cfg(tmp_path)
@@ -1502,7 +1507,7 @@ class TestIncrementalCheck:
         adapter = self.Adapter(prereqs=[("fail", "log_bin is OFF", "")])
         adapter.check_connection = lambda: None
         adapter.list_databases = lambda: ["app"]
-        monkeypatch.setattr(cli_mod, "_engine_cfgs", lambda *a, **k: [cfg])
+        monkeypatch.setattr("fuelrod_backup.commands.incremental._engine_cfgs", lambda *a, **k: [cfg])
         monkeypatch.setattr("fuelrod_backup.adapters.get_adapter", lambda c: adapter)
         res = CliRunner().invoke(cli_mod.app, ["incremental-check"])
         assert res.exit_code == 3 and "blocked" in res.output
@@ -1615,7 +1620,7 @@ class TestIncrementalSchemas:
         assert changed_here.dumped == ["fuelrod.a"]
 
     def test_config_and_cli_flag(self, tmp_path, monkeypatch, clean_env, no_config_console):
-        from fuelrod_backup.cli import _apply_incremental_dbs
+        from fuelrod_backup.commands.backup_restore import _apply_incremental_dbs
         from fuelrod_backup.config import Config, load_config
 
         f = tmp_path / ".backup"
@@ -1892,7 +1897,6 @@ class TestPerDatabaseSchemas:
     def test_init_asks_for_every_database(self, tmp_path, monkeypatch):
         from types import SimpleNamespace
 
-        from fuelrod_backup import cli as cli_mod
 
         class Ask:
             def __init__(self, v):
@@ -1923,7 +1927,7 @@ class TestPerDatabaseSchemas:
             ),
         )
         q = SimpleNamespace(checkbox=checkbox, Choice=lambda title, checked=False, value=None: title, text=None)
-        cli_mod._configure_incremental_schemas(q, out, "postgres")
+        init_focused._configure_incremental_schemas(q, out, "postgres")
         text = out.read_text(encoding="utf-8")
         assert asked == ["app", "crm"]
         assert 'INCREMENTAL_DB_SCHEMAS={"app":["public"],"crm":["sales","hr"]}' in text
@@ -1992,7 +1996,7 @@ class TestReplaceRecentBackups:
     def test_cli_flags(self):
         from types import SimpleNamespace
 
-        from fuelrod_backup.cli import _apply_replace_window
+        from fuelrod_backup.commands.backup_restore import _apply_replace_window
 
         cfg = SimpleNamespace(replace_window=0)
         _apply_replace_window(cfg, None, None)
@@ -2096,7 +2100,7 @@ class TestDisabledEngines:
 
 
 class TestInitReplaceStep:
-    cli = __import__("fuelrod_backup.cli", fromlist=["x"])
+    cli = __import__("fuelrod_backup.commands.init_prompts", fromlist=["x"])
 
     class Q:
         def __init__(self, confirm, text):
@@ -2252,7 +2256,7 @@ class TestWalPrune:
         folder = self._archive(tmp_path, [30, 20, 1])
         cfg = _cfg(tmp_path / "bk", DbType.POSTGRES)
         cfg.wal_archive_dir = str(folder)
-        monkeypatch.setattr(cli, "load_config", lambda *a, **k: cfg)
+        monkeypatch.setattr("fuelrod_backup.commands.maintenance.load_config", lambda *a, **k: cfg)
         result = CliRunner().invoke(cli.app, ["wal-prune", "--dry-run"])
         assert result.exit_code == 0, result.output
         assert "Would remove" in result.output and len(list(folder.iterdir())) == 3

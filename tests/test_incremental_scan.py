@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from fuelrod_backup import cli
+from fuelrod_backup.commands import incremental
 from fuelrod_backup.config import Config, DbType
 from fuelrod_backup.incremental_scan import (
     BELOW,
@@ -139,7 +140,7 @@ class TestCommand:
         adapter = FakeAdapter({"big": 500 * MB, "public": 1 * MB})
         cfg = _cfg()
         cfg.password = "pw"
-        monkeypatch.setattr(cli, "_engine_cfgs", lambda *a, **k: [cfg])
+        monkeypatch.setattr(incremental, "_engine_cfgs", lambda *a, **k: [cfg])
         monkeypatch.setattr("fuelrod_backup.adapters.get_adapter", lambda c: adapter)
         return config, adapter
 
@@ -170,8 +171,9 @@ class TestCommand:
 
     def test_apply_without_yes_and_a_declined_prompt_aborts(self, env, monkeypatch):
         config, _ = env
-        monkeypatch.setattr(cli, "_stdin_is_tty", lambda: True)
-        monkeypatch.setattr(cli, "_confirm_schemas", lambda picked: None)  # the schema question has its own tests
+        monkeypatch.setattr(incremental, "_stdin_is_tty", lambda: True)
+        # the schema question has its own tests
+        monkeypatch.setattr(incremental, "_confirm_schemas", lambda picked: None)
         before = config.read_text(encoding="utf-8")
         result = self._run(config, "--apply", input="n\n")
         assert result.exit_code == 4 and config.read_text(encoding="utf-8") == before
@@ -210,22 +212,22 @@ class TestWhichDatabases:
     def test_every_database_is_scanned_without_asking(self, monkeypatch):
         cfg = _cfg()
         cfg.backup_databases = ["app"]
-        monkeypatch.setattr(cli, "_stdin_is_tty", lambda: True)
+        monkeypatch.setattr(incremental, "_stdin_is_tty", lambda: True)
 
         def boom(*a, **k):
             raise AssertionError("must not prompt")
 
         monkeypatch.setattr("fuelrod_backup.prompt.checkbox", boom)
-        assert cli._scan_databases(cfg, self._adapter(), []) == ["app", "crm", "scratch"]
+        assert incremental._scan_databases(cfg, self._adapter(), []) == ["app", "crm", "scratch"]
 
     def test_configured_exclusions_still_apply(self):
         cfg = _cfg()
         cfg.exclude_databases = ["scratch"]
         cfg.exclude_databases_cli = ["crm"]
-        assert cli._scan_databases(cfg, self._adapter(), []) == ["app"]
+        assert incremental._scan_databases(cfg, self._adapter(), []) == ["app"]
 
     def test_db_narrows_the_scan(self):
-        assert cli._scan_databases(_cfg(), self._adapter(), ["crm"]) == ["crm"]
+        assert incremental._scan_databases(_cfg(), self._adapter(), ["crm"]) == ["crm"]
 
     def test_all_flag_no_longer_exists(self):
         from typer.testing import CliRunner
@@ -327,14 +329,14 @@ class TestAskingWhichSchemas:
         seen = {}
         self._ask(monkeypatch, ["public"], seen)
         entry = self._entry()
-        cli._confirm_schemas([entry])
+        incremental._confirm_schemas([entry])
         assert seen["all"] == ["big", "public"] and seen["ticked"] == ["big"]
         assert entry["candidate_schemas"] == ["public"] and entry["status"] == CANDIDATE
 
     def test_ticking_nothing_leaves_the_database_out(self, monkeypatch):
         self._ask(monkeypatch, [])
         entry = self._entry()
-        cli._confirm_schemas([entry])
+        incremental._confirm_schemas([entry])
         assert entry["status"] == "skipped"
         assert plan_changes([{"engine": "postgres", "databases": [entry]}], {}, lambda e, b, r: b) == {}
 
@@ -343,7 +345,7 @@ class TestAskingWhichSchemas:
 
         self._ask(monkeypatch, None)
         with pytest.raises(typer.Exit) as stopped:
-            cli._confirm_schemas([self._entry()])
+            incremental._confirm_schemas([self._entry()])
         assert stopped.value.exit_code == 4
 
     def test_single_schema_and_whole_database_engines_are_not_asked(self, monkeypatch):
@@ -351,7 +353,7 @@ class TestAskingWhichSchemas:
             raise AssertionError("must not prompt")
 
         monkeypatch.setattr("fuelrod_backup.prompt.checkbox", boom)
-        cli._confirm_schemas([self._entry(("big",)), self._entry(unit="database")])
+        incremental._confirm_schemas([self._entry(("big",)), self._entry(unit="database")])
 
     def test_apply_asks_on_a_terminal_but_not_with_yes(self, tmp_path, monkeypatch):
         from typer.testing import CliRunner
@@ -361,9 +363,9 @@ class TestAskingWhichSchemas:
         cfg = _cfg()
         cfg.password = "pw"
         adapter = FakeAdapter({"big": 500 * MB, "public": 1 * MB})
-        monkeypatch.setattr(cli, "_engine_cfgs", lambda *a, **k: [cfg])
+        monkeypatch.setattr(incremental, "_engine_cfgs", lambda *a, **k: [cfg])
         monkeypatch.setattr("fuelrod_backup.adapters.get_adapter", lambda c: adapter)
-        monkeypatch.setattr(cli, "_stdin_is_tty", lambda: True)
+        monkeypatch.setattr(incremental, "_stdin_is_tty", lambda: True)
         self._ask(monkeypatch, ["big", "public"])
         run = lambda *args, **kw: CliRunner().invoke(  # noqa: E731
             cli.app, ["incremental-scan", "--config", str(config), "--apply", *args], **kw)
@@ -392,7 +394,7 @@ class TestApplyExplainsWhatItSkipped:
         maria.db_type = DbType.MARIADB
         maria.password = "pw"
         adapters = {DbType.POSTGRES: FakeAdapter({"big": 500 * MB, "public": 1 * MB}), DbType.MARIADB: Maria({})}
-        monkeypatch.setattr(cli, "_engine_cfgs", lambda *a, **k: [pg, maria])
+        monkeypatch.setattr(incremental, "_engine_cfgs", lambda *a, **k: [pg, maria])
         monkeypatch.setattr("fuelrod_backup.adapters.get_adapter", lambda c: adapters[c.db_type])
         result = CliRunner().invoke(cli.app, ["inc", "scan", "--config", str(config), "--apply", "--yes"])
         output = result.output.replace("\n", " ")
@@ -415,7 +417,7 @@ class TestApplyExplainsWhatItSkipped:
             DbType.POSTGRES: FakeAdapter({"big": 500 * MB, "public": 1 * MB}),
             DbType.MARIADB: TestWholeDatabaseEngines.Binlog({}),
         }
-        monkeypatch.setattr(cli, "_engine_cfgs", lambda *a, **k: [pg, maria])
+        monkeypatch.setattr(incremental, "_engine_cfgs", lambda *a, **k: [pg, maria])
         monkeypatch.setattr("fuelrod_backup.adapters.get_adapter", lambda c: adapters[c.db_type])
         result = CliRunner().invoke(cli.app, ["inc", "scan", "--config", str(config), "--apply", "--yes"])
         assert result.exit_code == 0, result.output
@@ -498,7 +500,7 @@ class TestBackupDryRun:
         from typer.testing import CliRunner
 
         cfg = self._cfg(tmp_path)
-        monkeypatch.setattr(cli, "load_all_configs", lambda *a, **k: [cfg])
+        monkeypatch.setattr("fuelrod_backup.commands.backup_restore.load_all_configs", lambda *a, **k: [cfg])
         monkeypatch.setattr("fuelrod_backup.adapters.get_adapter", lambda c: self._adapter())
         result = CliRunner().invoke(cli.app, ["backup", "--dry-run", "--no-interactive", "-X", "scratch"])
         out = result.output.replace("\n", " ")
@@ -511,7 +513,7 @@ class TestBackupDryRun:
 
         pg, maria = self._cfg(tmp_path), self._cfg(tmp_path)
         maria.db_type = DbType.MARIADB
-        monkeypatch.setattr(cli, "load_all_configs", lambda *a, **k: [pg, maria])
+        monkeypatch.setattr("fuelrod_backup.commands.backup_restore.load_all_configs", lambda *a, **k: [pg, maria])
         monkeypatch.setattr("fuelrod_backup.adapters.get_adapter", lambda c: self._adapter())
         result = CliRunner().invoke(cli.app, ["backup", "--dry-run"])
         assert result.exit_code == 0, result.output
@@ -545,7 +547,7 @@ class TestAppliedIndicator:
         cfg.incremental, cfg.incremental_databases, cfg.incremental_schemas = True, ["app"], ["big"]
         adapter = FakeAdapter({"big": 500 * MB, "public": 1 * MB}, dbs=("app", "crm"))
         result = scan_engine(cfg, adapter, ["app", "crm"], 400 * MB)
-        cli._print_incremental_scan([result])
+        incremental._print_incremental_scan([result])
         out = capsys.readouterr().out
         assert "applied" in out and "tracked" in out and "not applied" in out
         assert "already applied to 1 of 2 database(s): app" in out.replace("\n", " ")

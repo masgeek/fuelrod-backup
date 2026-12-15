@@ -14,7 +14,7 @@ from rich.table import Table
 
 from . import prompt as questionary
 from .config import Config
-from .fileutil import human_size
+from .fileutil import human_file_size
 from .notify import EXIT_ABORTED, EXIT_FAILURE
 from .output import emit, error, json_enabled, register
 
@@ -49,10 +49,6 @@ def _validate_service(service: str) -> None:
             f"Invalid service name '{service}': only letters, digits, "
             "underscores, and hyphens are permitted."
         )
-
-
-def _human_size(path: Path) -> str:
-    return human_size(path.stat().st_size)
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -207,7 +203,7 @@ def _backup_service(service: str, cfg: Config) -> dict:
         )
 
     # 4. Write summary file
-    backup_size = _human_size(backup_file)
+    backup_size = human_file_size(backup_file)
     summary_file = dated_dir / f"backup_summary_{timestamp}.txt"
     summary_file.write_text(
         "\n".join([

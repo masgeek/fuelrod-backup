@@ -55,10 +55,6 @@ def remote_types() -> dict[str, str]:
     return {name: parser.get(name, "type", fallback="?") for name in parser.sections()}
 
 
-def remote_exists(name: str) -> bool:
-    return name in list_remotes()
-
-
 def write_remote(name: str, section_type: str, options: dict[str, str]) -> Path:
     """
     Create or update the remote *name* and return the config path.

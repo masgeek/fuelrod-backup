@@ -276,7 +276,7 @@ class TestScheduleCommand:
         monkeypatch.setattr(sched, "render", lambda *a, **kw: original(*a, **{**kw, "windows": False}))
         monkeypatch.setattr(sched, "default_log", lambda job, engine=None: f"/logs/{job}-{engine or 'all'}.log")
         monkeypatch.setattr(sched, "executable", lambda: "fr-bkp")
-        monkeypatch.setattr(cli_mod.Path, "mkdir", lambda *a, **k: None)
+        monkeypatch.setattr("pathlib.Path.mkdir", lambda *a, **k: None)
         remove = sched.remove_job
         monkeypatch.setattr(
             sched, "remove_job", lambda job, engine=None, **kw: remove(job, engine, windows=False, **kw),
@@ -285,7 +285,7 @@ class TestScheduleCommand:
 
         def configs(engines):
             monkeypatch.setattr(
-                cli_mod, "load_all_configs",
+                "fuelrod_backup.commands.schedule.load_all_configs",
                 lambda config_file=None: [SimpleNamespace(db_type=SimpleNamespace(value=e)) for e in engines],
             )
 

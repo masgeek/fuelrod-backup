@@ -51,3 +51,8 @@ def remove_empty_dirs(root: Path) -> list[Path]:
             continue
         removed.append(path)
     return removed
+
+
+def human_file_size(path: Path) -> str:
+    """``human_size`` of the file at *path*."""
+    return human_size(path.stat().st_size)

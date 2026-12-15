@@ -488,33 +488,24 @@ def _pick(
     return engines, databases, selection.latest if selection.latest is not None else latest, selection.only
 
 
-def run_pull(
-    cfg: Config,
-    *,
-    remote: str | None = None,
-    dest: str | Path | None = None,
-    engines: list[str] | None = None,
-    databases: list[str] | None = None,
-    include_patterns: list[str] | None = None,
-    since: int | None = None,
-    workers: int = 4,
-    transfers: int = 4,
-    checkers: int = 8,
-    bwlimit: str | None = None,
-    dry_run: bool = False,
-    overwrite: bool = False,
-    ignore_history: bool = False,
-    delete_remote: bool | None = None,
-    keep_remote: int | None = None,
-    verify: bool = False,
-    yes: bool = False,
-    use_manifest: bool = True,
-    exclude_patterns: list[str] | None = None,
-    latest: int | None = None,
-    streams: int | None = None,
-    pick: bool = False,
-) -> int:
-    """Download backups from *remote* into *dest* (default BASE_DIR). Returns a process exit code."""
+@dataclass
+class _PullPlan:
+    """Which jobs a pull will run, and the filters and manifest state that go with them."""
+
+    jobs: list[PullJob] = field(default_factory=list)
+    manifest_fp: str | None = None
+    latest: int = 0
+    only: set[str] | None = None
+    chains: dict = field(default_factory=dict)
+    unfiltered: bool = True
+    fp_key: str = ""
+    exit_code: int | None = None  # set when there is nothing to do ("nothing new")
+
+
+def _resolve_pull_source(
+    cfg: Config, remote: str | None, dest: str | Path | None, workers: int, transfers: int, checkers: int,
+):
+    """Validate the arguments; returns (parsed remote, local destination folder)."""
     if not rclone_available():
         _die("rclone not found in PATH. Install it from https://rclone.org/install/")
     if not remote and cfg.pull_remote:
@@ -531,22 +522,17 @@ def run_pull(
     destination = Path(dest or cfg.base_dir)
     if workers < 1 or transfers < 1 or checkers < 1:
         _die("--parallel, --transfers and --checkers must be at least 1.")
-    latest = cfg.pull_latest if latest is None else max(0, latest)
-    streams = cfg.pull_streams if streams is None else max(1, streams)
+    return target, destination
 
-    remote_path = target.location
-    extra = provider_args(target.provider, cfg)
-    delete_remote = cfg.pull_delete_remote if delete_remote is None else delete_remote
-    keep_remote = cfg.pull_keep_remote if keep_remote is None else max(0, keep_remote)
-    if delete_remote and not dry_run and not yes:
-        _die("Deleting server files after pulling needs confirmation: add --yes (or use --dry-run to preview).")
 
-    key = history_key(remote_path, destination)
-    history = PullHistory()
-    exclusions = _exclude_list(cfg, exclude_patterns)
-    include_patterns = include_patterns or cfg.pull_include or None
+def _plan_pull(
+    cfg: Config, remote_path: str, destination: Path, extra: list[str], history: PullHistory, key: str, *,
+    engines: list[str] | None, databases: list[str] | None, include_patterns: list[str] | None,
+    exclusions: list[str], since: int | None, latest: int, pick: bool, overwrite: bool, ignore_history: bool,
+    delete_remote: bool, use_manifest: bool,
+) -> _PullPlan:
+    """Find the jobs: from the server's manifest when it has one, else by listing folders."""
     only: set[str] | None = None
-
     jobs: list[PullJob] | None = None
     manifest_fp: str | None = None
     full = read_remote_full(remote_path, extra) if use_manifest and not overwrite else None
@@ -562,7 +548,9 @@ def run_pull(
             manifest_files, manifest_fp = found
             if unfiltered and not ignore_history and not delete_remote and history.fingerprint(fp_key) == manifest_fp:
                 _refresh_local_manifest(cfg, destination, only_if_missing=True)
-                return _nothing_new(remote_path, destination, manifest_fp, len(manifest_files))
+                return _PullPlan(
+                    exit_code=_nothing_new(remote_path, destination, manifest_fp, len(manifest_files)),
+                )
             jobs = jobs_from_manifest(
                 manifest_files, remote_path, destination, engines=engines, databases=databases,
             )
@@ -577,45 +565,31 @@ def run_pull(
             _die(f"Could not list {remote_path}: {exc}")
     if not jobs:
         _die("Nothing to pull: no remote folders match the given --engine/--db filters.")
-
-    if not dry_run:
-        destination.mkdir(parents=True, exist_ok=True)
-    ctx = PullContext(
-        extra=extra,
-        args=build_args(
-            cfg, target.provider, transfers=transfers, checkers=checkers, bwlimit=bwlimit, dry_run=dry_run,
-            streams=streams,
-        ),
-        include_patterns=list(include_patterns or []),
-        exclude_patterns=exclusions,
-        since=since,
-        overwrite=overwrite,
-        ignore_history=ignore_history,
-        history=history,
-        history_key=key,
-        delete_remote=delete_remote,
-        keep_remote=keep_remote,
-        verify=verify,
-        dry_run=dry_run,
-        latest=latest,
-        only=only,
-        chains=chains,
+    return _PullPlan(
+        jobs=jobs, manifest_fp=manifest_fp, latest=latest, only=only, chains=chains, unfiltered=unfiltered,
+        fp_key=fp_key,
     )
 
-    workers = min(workers, len(jobs))
-    if not json_enabled():
-        console.print(Panel(
-            f"[bold cyan]PULL[/] {remote_path} → {destination}\n"
-            f"[dim]{len(jobs)} job(s), {workers} in parallel, {transfers} transfer(s) each, "
-            f"{streams} stream(s) per large file"
-            f"{f', newest {latest} per database' if latest else ''}"
-            f"{' — DRY RUN' if dry_run else ''}[/]\n"
-            + (f"[yellow]Server files are deleted after a verified pull"
-               f"{f' (newest {keep_remote} per database kept)' if keep_remote else ''}.[/]" if delete_remote else
-               "[dim]Files already pulled before are skipped, even if the local copy was removed.[/]"),
-            expand=False,
-        ))
 
+def _print_pull_banner(
+    remote_path: str, destination: Path, n_jobs: int, workers: int, transfers: int, streams: int, latest: int,
+    dry_run: bool, delete_remote: bool, keep_remote: int,
+) -> None:
+    console.print(Panel(
+        f"[bold cyan]PULL[/] {remote_path} → {destination}\n"
+        f"[dim]{n_jobs} job(s), {workers} in parallel, {transfers} transfer(s) each, "
+        f"{streams} stream(s) per large file"
+        f"{f', newest {latest} per database' if latest else ''}"
+        f"{' — DRY RUN' if dry_run else ''}[/]\n"
+        + (f"[yellow]Server files are deleted after a verified pull"
+           f"{f' (newest {keep_remote} per database kept)' if keep_remote else ''}.[/]" if delete_remote else
+           "[dim]Files already pulled before are skipped, even if the local copy was removed.[/]"),
+        expand=False,
+    ))
+
+
+def _run_jobs(jobs: list[PullJob], ctx: PullContext, workers: int, delete_remote: bool) -> list[PullResult]:
+    """Run the jobs in a thread pool with a progress bar; returns the results in completion order."""
     results: list[PullResult] = []
     with Progress(
         SpinnerColumn(), TextColumn("{task.description}"), BarColumn(), TimeElapsedColumn(),
@@ -636,7 +610,14 @@ def run_pull(
                 )
                 progress.console.print(f"  {icon} {res.label}  [dim]{detail} · {res.seconds:.0f}s[/]")
                 progress.update(overall, advance=1, description=f"[cyan]{len(results)}/{len(jobs)} done[/]")
+    return results
 
+
+def _finish_pull(
+    cfg: Config, results: list[PullResult], plan: _PullPlan, history: PullHistory, remote_path: str,
+    destination: Path, extra: list[str], *, dry_run: bool, use_manifest: bool, delete_remote: bool,
+) -> int:
+    """Refresh the local and server manifests, remember the fingerprint, report, and return the exit code."""
     results.sort(key=lambda r: r.label)
     failed = [r for r in results if r.status != "ok"]
     total_files = sum(r.files for r in results)
@@ -647,6 +628,7 @@ def run_pull(
     if not dry_run:
         _refresh_local_manifest(cfg, destination)
 
+    manifest_fp = plan.manifest_fp
     if not dry_run and use_manifest and manifest_fp is not None:
         if total_deleted:  # the server changed: publish a fresh manifest and remember that state instead
             try:
@@ -655,7 +637,7 @@ def run_pull(
                 warn(f"could not update the manifest on the server: {exc}")
                 manifest_fp = None
         # Only a complete, unfiltered run proves everything in the manifest has been handled.
-        history.set_fingerprint(fp_key, manifest_fp if unfiltered and not failed else None)
+        history.set_fingerprint(plan.fp_key, manifest_fp if plan.unfiltered and not failed else None)
 
     if json_enabled():
         emit({
@@ -689,3 +671,93 @@ def run_pull(
         error(f"{len(failed)} pull job(s) failed: {detail}")
         return EXIT_FAILURE
     return EXIT_OK
+
+
+def run_pull(
+    cfg: Config,
+    *,
+    remote: str | None = None,
+    dest: str | Path | None = None,
+    engines: list[str] | None = None,
+    databases: list[str] | None = None,
+    include_patterns: list[str] | None = None,
+    since: int | None = None,
+    workers: int = 4,
+    transfers: int = 4,
+    checkers: int = 8,
+    bwlimit: str | None = None,
+    dry_run: bool = False,
+    overwrite: bool = False,
+    ignore_history: bool = False,
+    delete_remote: bool | None = None,
+    keep_remote: int | None = None,
+    verify: bool = False,
+    yes: bool = False,
+    use_manifest: bool = True,
+    exclude_patterns: list[str] | None = None,
+    latest: int | None = None,
+    streams: int | None = None,
+    pick: bool = False,
+) -> int:
+    """Download backups from *remote* into *dest* (default BASE_DIR). Returns a process exit code."""
+    target, destination = _resolve_pull_source(cfg, remote, dest, workers, transfers, checkers)
+    latest = cfg.pull_latest if latest is None else max(0, latest)
+    streams = cfg.pull_streams if streams is None else max(1, streams)
+
+    remote_path = target.location
+    extra = provider_args(target.provider, cfg)
+    delete_remote = cfg.pull_delete_remote if delete_remote is None else delete_remote
+    keep_remote = cfg.pull_keep_remote if keep_remote is None else max(0, keep_remote)
+    if delete_remote and not dry_run and not yes:
+        _die("Deleting server files after pulling needs confirmation: add --yes (or use --dry-run to preview).")
+
+    key = history_key(remote_path, destination)
+    history = PullHistory()
+    exclusions = _exclude_list(cfg, exclude_patterns)
+    include_patterns = include_patterns or cfg.pull_include or None
+
+    plan = _plan_pull(
+        cfg, remote_path, destination, extra, history, key,
+        engines=engines, databases=databases, include_patterns=include_patterns, exclusions=exclusions,
+        since=since, latest=latest, pick=pick, overwrite=overwrite, ignore_history=ignore_history,
+        delete_remote=delete_remote, use_manifest=use_manifest,
+    )
+    if plan.exit_code is not None:
+        return plan.exit_code
+
+    if not dry_run:
+        destination.mkdir(parents=True, exist_ok=True)
+    ctx = PullContext(
+        extra=extra,
+        args=build_args(
+            cfg, target.provider, transfers=transfers, checkers=checkers, bwlimit=bwlimit, dry_run=dry_run,
+            streams=streams,
+        ),
+        include_patterns=list(include_patterns or []),
+        exclude_patterns=exclusions,
+        since=since,
+        overwrite=overwrite,
+        ignore_history=ignore_history,
+        history=history,
+        history_key=key,
+        delete_remote=delete_remote,
+        keep_remote=keep_remote,
+        verify=verify,
+        dry_run=dry_run,
+        latest=plan.latest,
+        only=plan.only,
+        chains=plan.chains,
+    )
+
+    workers = min(workers, len(plan.jobs))
+    if not json_enabled():
+        _print_pull_banner(
+            remote_path, destination, len(plan.jobs), workers, transfers, streams, plan.latest, dry_run,
+            delete_remote, keep_remote,
+        )
+
+    results = _run_jobs(plan.jobs, ctx, workers, delete_remote)
+    return _finish_pull(
+        cfg, results, plan, history, remote_path, destination, extra,
+        dry_run=dry_run, use_manifest=use_manifest, delete_remote=delete_remote,
+    )
