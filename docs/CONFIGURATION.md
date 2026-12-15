@@ -89,7 +89,7 @@ fails when it is out of date; regenerate it with `python -m fuelrod_backup.setti
 | `MY_INCREMENTAL_DATABASES` | — | MariaDB: databases that use incremental backups, a JSON list (blank = all) | `init` |
 | `MS_INCREMENTAL_DATABASES` | — | SQL Server: databases that use incremental backups, a JSON list (blank = all) | `init` |
 | `PUSH_INCLUDE` | — | Globs of files push uploads, | separated, e.g. postgres/** *.dump.gz (blank = every backup) | `init --section push` |
-| `PUSH_LATEST` | `3` | Newest backups per database a push uploads (0 = all) | `init --section push` |
+| `PUSH_LATEST` | `1` | Newest backups per database a push uploads (0 = all) | `init --section push` |
 | `PUSH_DELETE_LOCAL` | `true` | Delete local files after a successful push | `init --section push` |
 | `PUSH_QUOTA` | — | Remote size limit, e.g. 50G (blank = no quota) | `init --section quota` |
 | `PUSH_QUOTA_TARGET` | `90` | Prune down to this percent of the quota (only when `PUSH_QUOTA` is set) | `init --section quota` |

@@ -236,7 +236,7 @@ unverifiable artifact never blocks a pipeline.
 1. Resolve the destinations: `--remote` (repeatable) or `PUSH_REMOTE` (`|` separated) or `REMOTE` / `S3_*`. A
    destination is an rclone remote or a local folder; Windows `D:/…` paths are folders, not remotes.
 2. Select the files under `BASE_DIR` (`--include`, `--schema`, `--since/--until`) and keep only the newest
-   `--latest N` (`PUSH_LATEST`, default 3) per database, with their manifests and the full base of a selected
+   `--latest N` (`PUSH_LATEST`, default 1) per database, with their manifests and the full base of a selected
    incremental (`storage.select_latest`). The selection is passed to rclone with `--files-from`.
 3. Upload to each destination (`_sync_one`). Local destinations are not throttled and must be outside the backup folder.
 4. Only after **every** destination succeeded are the uploaded local files deleted (`PUSH_DELETE_LOCAL`), then

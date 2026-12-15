@@ -593,7 +593,7 @@ deleted only after a successful upload.
   which is `true`). If you also `pull` into the same folder, keep them: deleted files are downloaded again by the next `pull`
   After deleting local files, folders that became empty are removed too (the backup folder itself stays)
 - `--latest, -L INT` — upload only the newest N backups of each database, with their manifests (and the full base of
-  any selected incremental dump). Default `PUSH_LATEST=3`; `0` uploads every file. Only the uploaded files are
+  any selected incremental dump). Default `PUSH_LATEST=1` (the most recent backup of each database); `0` uploads every file. Only the uploaded files are
   deleted locally.
 - `PUSH_REMOTE` (config) — destination(s) to upload to by default, `|`-separated. `push` is an alias of `sync`, and
   `init push` sets it interactively: pick rclone remotes or a local folder (for example your OneDrive folder), and
@@ -800,7 +800,7 @@ GNU General Public License v3.0 or later. See [LICENSE](LICENSE).
 
 Behaviour that changed for existing setups:
 
-- **`push` / `sync` uploads only the newest 3 backups per database** (`PUSH_LATEST=3`). For the old
+- **`push` / `sync` uploads only the newest backup per database** (`PUSH_LATEST=1`). For the old
   upload-everything behaviour use `--latest 0` or `PUSH_LATEST=0`.
 - **`push` / `sync` no longer prunes remote files older than 2 days.** That default deleted freshly uploaded backups
   that were older than that. Age pruning now needs `--days N`; bound the remote with a quota (`PUSH_QUOTA`) instead.

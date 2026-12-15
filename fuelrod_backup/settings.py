@@ -176,7 +176,7 @@ SETTINGS: tuple[Setting, ...] = (
       wizard="init incremental", validate=_check_db_list),
     S("PUSH_INCLUDE", "push", "list", "",
       "Globs of files push uploads, | separated, e.g. postgres/** *.dump.gz (blank = every backup)"),
-    S("PUSH_LATEST", "push", "int", "3", "Newest backups per database a push uploads (0 = all)", minimum=0),
+    S("PUSH_LATEST", "push", "int", "1", "Newest backups per database a push uploads (0 = all)", minimum=0),
     S("PUSH_DELETE_LOCAL", "push", "bool", "true", "Delete local files after a successful push"),
 
     # ── quota ──

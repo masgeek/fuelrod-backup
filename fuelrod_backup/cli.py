@@ -2777,7 +2777,7 @@ def sync_cmd(
             int | None,
             typer.Option(
                 "--latest", "-L",
-                help="Upload only the newest N backups of each database (default: PUSH_LATEST, 3). 0 = all files.",
+                help="Upload only the newest N backups of each database (default: PUSH_LATEST, 1). 0 = all files.",
             ),
         ] = None,
         quota: Annotated[

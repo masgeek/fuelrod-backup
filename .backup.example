@@ -114,7 +114,7 @@ MSSQL_BACKUP_DIR=/var/opt/mssql/backups
 # Newest backups per database that push/sync uploads (0 = all files)
 # Upload only files matching these globs (| separated; blank = every backup), e.g. postgres/** | *.dump.gz
 # PUSH_INCLUDE=
-# PUSH_LATEST=3
+# PUSH_LATEST=1
 # Delete local files after a successful push? Set false if you also pull into this folder
 # PUSH_DELETE_LOCAL=true
 # Remote size limit: push/sync prunes the oldest remote backups to fit it; `fuelrod-backup quota` reports usage
