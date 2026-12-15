@@ -498,7 +498,7 @@ class TestBackupDryRun:
         from typer.testing import CliRunner
 
         cfg = self._cfg(tmp_path)
-        monkeypatch.setattr(cli, "load_all_configs", lambda *a, **k: [cfg])
+        monkeypatch.setattr("fuelrod_backup.commands.backup_restore.load_all_configs", lambda *a, **k: [cfg])
         monkeypatch.setattr("fuelrod_backup.adapters.get_adapter", lambda c: self._adapter())
         result = CliRunner().invoke(cli.app, ["backup", "--dry-run", "--no-interactive", "-X", "scratch"])
         out = result.output.replace("\n", " ")
@@ -511,7 +511,7 @@ class TestBackupDryRun:
 
         pg, maria = self._cfg(tmp_path), self._cfg(tmp_path)
         maria.db_type = DbType.MARIADB
-        monkeypatch.setattr(cli, "load_all_configs", lambda *a, **k: [pg, maria])
+        monkeypatch.setattr("fuelrod_backup.commands.backup_restore.load_all_configs", lambda *a, **k: [pg, maria])
         monkeypatch.setattr("fuelrod_backup.adapters.get_adapter", lambda c: self._adapter())
         result = CliRunner().invoke(cli.app, ["backup", "--dry-run"])
         assert result.exit_code == 0, result.output
