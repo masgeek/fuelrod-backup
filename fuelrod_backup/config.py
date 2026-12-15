@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -28,6 +29,10 @@ _ENGINE_PREFIXES: dict[str, str] = {
 }
 
 
+DEFAULT_BINLOG_CMD = "mariadb-binlog"
+LEGACY_BINLOG_CMD = "mysqlbinlog"
+
+
 @dataclass
 class Config:
     user: str = "postgres"
@@ -44,6 +49,7 @@ class Config:
     incremental: bool = False
     incremental_keep: int = 5
     incremental_databases: list[str] = field(default_factory=list)  # empty = every database
+    incremental_schemas: list[str] = field(default_factory=list)  # PostgreSQL: empty = every schema
     backup_databases: list[str] = field(default_factory=list)  # empty = every database
     # Operations: retention profile, lifecycle hooks, size-trend warning
     keep_last: int = 0  # keep only the newest N backups per database (0 = off)
@@ -105,10 +111,25 @@ class Config:
     # MariaDB / MySQL specific
     mysql_dump_cmd: str = "mariadb-dump"
     mysql_cmd: str = "mysql"
-    mysql_binlog_cmd: str = "mysqlbinlog"
+    mysql_binlog_cmd: str = DEFAULT_BINLOG_CMD
     # MSSQL specific
     mssql_backup_dir: str = "/var/opt/mssql/backups"  # path inside container
     config_source: Path | None = field(default=None, repr=False)  # which file was loaded
+
+    def binlog_command(self) -> str:
+        """
+        The binary-log reader to run for MariaDB incremental backups.
+
+        The default is ``mariadb-binlog`` (MariaDB 11 no longer ships ``mysqlbinlog``). When the default is
+        not installed on this host but ``mysqlbinlog`` is (MySQL, older MariaDB), that is used instead.
+        An explicitly configured command is always used as given, and so is any command in Docker mode,
+        where it runs inside the container.
+        """
+        if self.mysql_binlog_cmd != DEFAULT_BINLOG_CMD or self.use_docker:
+            return self.mysql_binlog_cmd
+        if shutil.which(DEFAULT_BINLOG_CMD) is None and shutil.which(LEGACY_BINLOG_CMD):
+            return LEGACY_BINLOG_CMD
+        return self.mysql_binlog_cmd
 
     @property
     def backup_dir(self) -> Path:
@@ -255,6 +276,10 @@ def _load_incremental(cfg: Config, get) -> None:
         cfg.incremental_keep = int(get("INCREMENTAL_KEEP", "5"))
     except ValueError:
         cfg.incremental_keep = 5
+    try:
+        cfg.incremental_schemas = parse_db_list(get("INCREMENTAL_SCHEMAS", ""))
+    except ValueError:
+        cfg.incremental_schemas = []
 
 
 def _load_ops(cfg: Config, get) -> None:
@@ -483,7 +508,7 @@ def load_config(config_file: Path | None = None, db_type_override: str | None = 
     # MariaDB / MySQL
     cfg.mysql_dump_cmd = _get("MYSQL_DUMP_CMD", "mysqldump")
     cfg.mysql_cmd = _get("MYSQL_CMD", "mysql")
-    cfg.mysql_binlog_cmd = _get("MYSQL_BINLOG_CMD", "mysqlbinlog")
+    cfg.mysql_binlog_cmd = _get("MYSQL_BINLOG_CMD", DEFAULT_BINLOG_CMD)
 
     # MSSQL
     cfg.mssql_backup_dir = _get("MSSQL_BACKUP_DIR", "/var/opt/mssql/backups")
@@ -589,7 +614,7 @@ def _load_prefixed_config(
     elif db_type == DbType.MARIADB:
         cfg.mysql_dump_cmd = _ep("DUMP_CMD", "mysqldump")
         cfg.mysql_cmd = _ep("CMD", "mysql")
-        cfg.mysql_binlog_cmd = _ep("BINLOG_CMD", "mysqlbinlog")
+        cfg.mysql_binlog_cmd = _ep("BINLOG_CMD", DEFAULT_BINLOG_CMD)
     elif db_type == DbType.MSSQL:
         cfg.mssql_backup_dir = _ep("BACKUP_DIR", "/var/opt/mssql/backups")
 

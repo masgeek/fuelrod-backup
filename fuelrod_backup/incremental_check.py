@@ -45,6 +45,8 @@ def _read_state(db_dir: Path) -> tuple[dict | None, str | None]:
         return None, "the chain state file is unreadable"
     if not isinstance(state, dict):
         return None, "the chain state file is malformed"
+    if state.get("kind", "tables") == "tables" and any("." not in t for t in state.get("signature", {})):
+        return None, "the chain was recorded by an older version: the next run starts a new one"
     base = state.get("base")
     if not base:
         return None, "the chain state names no base backup"
@@ -55,7 +57,7 @@ def _read_state(db_dir: Path) -> tuple[dict | None, str | None]:
 
 def check_database(cfg: Config, adapter: DbAdapter, database: str, prerequisites_ok: bool) -> DbReadiness:
     """Readiness of one database for the next ``backup`` run."""
-    from .backup import _chain_depth, changed_tables
+    from .backup import _chain_depth, changed_tables, tracked_signature
 
     if not cfg.incremental:
         return DbReadiness(database, DISABLED, "full", "INCREMENTAL is false")
@@ -78,7 +80,7 @@ def check_database(cfg: Config, adapter: DbAdapter, database: str, prerequisites
     common = {"base": base, "chain_depth": depth}
     if kind == "tables":
         try:
-            changed = changed_tables(state.get("signature", {}), adapter.table_change_signature(database))
+            changed = changed_tables(state.get("signature", {}), tracked_signature(adapter, database, cfg))
         except Exception as exc:  # noqa: BLE001 — report it, do not crash the whole check
             return DbReadiness(database, BLOCKED, "full", f"could not read table change counters: {exc}", **common)
         if changed:

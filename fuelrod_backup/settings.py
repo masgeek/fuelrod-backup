@@ -105,8 +105,9 @@ SETTINGS: tuple[Setting, ...] = (
     S("PSQL_CMD", "core", "text", "psql", "psql command"),
     S("MYSQL_DUMP_CMD", "core", "text", "mysqldump", "mysqldump / mariadb-dump command"),
     S("MYSQL_CMD", "core", "text", "mysql", "mysql client command"),
-    S("MYSQL_BINLOG_CMD", "core", "text", "mysqlbinlog",
-      "mysqlbinlog / mariadb-binlog command (MariaDB incremental backups)"),
+    S("MYSQL_BINLOG_CMD", "backup", "text", "mariadb-binlog",
+      "Binary-log reader for MariaDB incremental backups (falls back to mysqlbinlog when mariadb-binlog is absent)",
+      depends_on=("INCREMENTAL", "true")),
     S("MSSQL_BACKUP_DIR", "core", "text", "/var/opt/mssql/backups", "SQL Server backup directory inside the container"),
 
     # ── storage ──
@@ -130,6 +131,10 @@ SETTINGS: tuple[Setting, ...] = (
     S("INCREMENTAL_DATABASES", "backup", "jsonlist", "",
       'DB_TYPE engine: databases that use incremental backups, a JSON list such as ["app","crm"] '
       '(blank = all; other engines use PG_/MY_/MS_INCREMENTAL_DATABASES)',
+      depends_on=("INCREMENTAL", "true"), validate=_check_db_list),
+    S("INCREMENTAL_SCHEMAS", "backup", "jsonlist", "",
+      'PostgreSQL: schemas whose tables are tracked for increments, a JSON list such as ["fuelrod"] '
+      '(blank = all). Tables in other schemas are captured only by each full backup',
       depends_on=("INCREMENTAL", "true"), validate=_check_db_list),
     S("SIZE_WARN_RATIO", "backup", "float", "0.5",
       "Warn when a dump is smaller than this fraction of the previous one (0 = off)", validate=_check_ratio),
@@ -232,7 +237,7 @@ INIT_COMMANDS: dict[str, tuple[str, tuple[str, ...]]] = {
     "connection": ("Database connection and client tools", (
         "DB_TYPE", "DB_USERNAME", "DB_PASSWORD", "DB_HOST", "DB_PORT", "USE_DOCKER", "SERVICE",
         "CONNECTION_TIMEOUT", "MSSQL_BACKUP_DIR",
-        "PG_DUMP_CMD", "PG_RESTORE_CMD", "PSQL_CMD", "MYSQL_DUMP_CMD", "MYSQL_CMD", "MYSQL_BINLOG_CMD",
+        "PG_DUMP_CMD", "PG_RESTORE_CMD", "PSQL_CMD", "MYSQL_DUMP_CMD", "MYSQL_CMD",
     )),
     "storage": ("Backup folder, compression and retention", (
         "BASE_DIR", "COMPRESS_FILE", "MANIFEST", "KEEP_DAYS", "KEEP_LAST", "RETENTION",

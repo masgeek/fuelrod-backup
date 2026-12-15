@@ -265,10 +265,10 @@ def check_incremental(cfg: Config, report: Report, *, skip_connection: bool = Fa
         report.add("Incremental backups", "ok", f"{cfg.db_type.value}: no extra prerequisites")
         return
 
-    if not cfg.use_docker and not shutil.which(cfg.mysql_binlog_cmd):
+    if not cfg.use_docker and not shutil.which(cfg.binlog_command()):
         report.add(
-            "Binary: mysqlbinlog", "fail", f"{cfg.mysql_binlog_cmd} not on PATH",
-            "Install mysqlbinlog / mariadb-binlog or set MYSQL_BINLOG_CMD.",
+            "Binary: mariadb-binlog", "fail", f"{cfg.binlog_command()} not on PATH",
+            "Install mariadb-binlog (or mysqlbinlog) or set MYSQL_BINLOG_CMD.",
         )
     if skip_connection:
         report.add("Binary log", "skip", "connection checks skipped")

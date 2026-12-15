@@ -94,6 +94,8 @@ def _load_incremental_state(db_dir: Path) -> dict | None:
         return None
     if kind != "tables" and "kind" not in state:
         return None
+    if kind == "tables" and any("." not in table for table in state["signature"]):
+        return None  # written before table names were schema-qualified: start a new chain
     # The recorded base must still exist, otherwise fall back to a full dump.
     base = state.get("base")
     if not base or not (db_dir / base).is_file():
@@ -103,6 +105,20 @@ def _load_incremental_state(db_dir: Path) -> dict | None:
 
 def _save_incremental_state(db_dir: Path, state: dict) -> None:
     (db_dir / _STATE_FILE).write_text(json.dumps(state, indent=2), encoding="utf-8")
+
+
+def tracked_signature(adapter, db: str, cfg: Config) -> dict[str, int]:
+    """
+    The per-table change counters of *db*, limited to INCREMENTAL_SCHEMAS when that is set.
+
+    Keys are ``schema.table``. A table outside the selected schemas is never reported as changed, so
+    increments leave it alone and only a full backup captures it.
+    """
+    signature = adapter.table_change_signature(db)
+    if not cfg.incremental_schemas:
+        return signature
+    wanted = set(cfg.incremental_schemas)
+    return {name: count for name, count in signature.items() if name.split(".", 1)[0] in wanted}
 
 
 def changed_tables(previous: dict[str, int], current: dict[str, int]) -> list[str]:
@@ -460,7 +476,7 @@ def _backup_one(
     if state is not None:
         base_name = state.get("base")
         if kind == "tables":
-            current = adapter.table_change_signature(db)
+            current = tracked_signature(adapter, db, cfg)
             tables = changed_tables(state.get("signature", {}), current)
             if not tables:
                 _phase(f"[dim]{db}[/]  [dim]no changes[/]")
@@ -505,6 +521,8 @@ def _backup_one(
         if base_name:
             mf.write(f"Base      : {base_name}\n")
         if kind == "tables" and is_increment:
+            if cfg.incremental_schemas:
+                mf.write(f"Schemas   : {', '.join(cfg.incremental_schemas)}\n")
             mf.write(f"Tables    : {len(tables)} changed\n")
             for t in tables:
                 mf.write(f"  - {t}\n")
@@ -512,38 +530,45 @@ def _backup_one(
             mf.write(f"Incremental: {kind}\n")
 
     state_extra: dict = {}
-    if is_increment:
-        _phase(f"[cyan]{db}[/]  taking a {kind} increment…")
-        if kind == "tables":
-            adapter.backup_tables(db, dump_file, tables or [])
+    try:
+        if is_increment:
+            _phase(f"[cyan]{db}[/]  taking a {kind} increment…")
+            if kind == "tables":
+                adapter.backup_tables(db, dump_file, tables or [])
+            else:
+                try:
+                    state_extra = adapter.backup_incremental(
+                        db,
+                        dump_file,
+                        base_file=db_dir / (base_name or ""),
+                        state=state or {},
+                    )
+                except IncrementalUnavailable:
+                    # The chain became unusable mid-run (e.g. logs purged). Start over
+                    # with a full dump rather than shipping a broken increment.
+                    dump_file.unlink(missing_ok=True)
+                    manifest_file.unlink(missing_ok=True)
+                    return _backup_one(
+                        db, cfg, adapter,
+                        schemas=schemas, progress=progress, task_id=task_id,
+                        _force_full=True,
+                    )
         else:
-            try:
-                state_extra = adapter.backup_incremental(
-                    db,
-                    dump_file,
-                    base_file=db_dir / (base_name or ""),
-                    state=state or {},
-                )
-            except IncrementalUnavailable:
-                # The chain became unusable mid-run (e.g. logs purged). Start over
-                # with a full dump rather than shipping a broken increment.
-                dump_file.unlink(missing_ok=True)
-                manifest_file.unlink(missing_ok=True)
-                return _backup_one(
-                    db, cfg, adapter,
-                    schemas=schemas, progress=progress, task_id=task_id,
-                    _force_full=True,
-                )
-    else:
-        _phase(f"[cyan]{db}[/]  dumping…")
-        adapter.backup_db(
-            db,
-            dump_file,
-            include_schemas=schemas or [],
-            exclude_schemas=[],
-        )
-        if incremental:
-            state_extra = adapter.incremental_state_after_full(db, dump_file)
+            _phase(f"[cyan]{db}[/]  dumping…")
+            adapter.backup_db(
+                db,
+                dump_file,
+                include_schemas=schemas or [],
+                exclude_schemas=[],
+            )
+            if incremental:
+                state_extra = adapter.incremental_state_after_full(db, dump_file)
+    except BaseException:
+        # A failed dump must not leave a zero-byte artifact (or its manifest) behind: increments are
+        # picked up by name, so one would silently corrupt the restore chain.
+        dump_file.unlink(missing_ok=True)
+        manifest_file.unlink(missing_ok=True)
+        raise
 
     if cfg.compress and dump_file.suffix != ".bak":
         _phase(f"[cyan]{db}[/]  compressing…")
@@ -565,7 +590,7 @@ def _backup_one(
     # actually survives on disk.
     if incremental:
         if kind == "tables":
-            signature = adapter.table_change_signature(db)
+            signature = tracked_signature(adapter, db, cfg)
             if signature:
                 _save_incremental_state(db_dir, {
                     "kind": "tables",

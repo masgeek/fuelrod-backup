@@ -45,7 +45,7 @@ PG_RESTORE_CMD=pg_restore
 # MariaDB commands
 MYSQL_DUMP_CMD=mariadb-dump
 MYSQL_CMD=mysql
-MYSQL_BINLOG_CMD=mysqlbinlog
+MYSQL_BINLOG_CMD=mariadb-binlog   # incremental backups; falls back to mysqlbinlog if absent
 
 # MSSQL backup location inside container
 MSSQL_BACKUP_DIR=/var/opt/mssql/backups
@@ -75,7 +75,7 @@ MSSQL_BACKUP_DIR=/var/opt/mssql/backups
 #MY_USE_DOCKER=true
 #MY_DUMP_CMD=mariadb-dump
 #MY_CMD=mysql
-#MY_BINLOG_CMD=mysqlbinlog             # binary-log reader (MariaDB incremental backups)
+#MY_BINLOG_CMD=mariadb-binlog            # binary-log reader (MariaDB incremental backups)
 
 # ── MSSQL (MS_) ──────────────────────────────────────────────────────────────
 #MS_USERNAME=sa
@@ -146,6 +146,9 @@ MSSQL_BACKUP_DIR=/var/opt/mssql/backups
 # Limit incremental backups to these databases (JSON list; blank = every database).
 # Other databases get a full dump each run. `fuelrod-backup init --section backup` maintains it.
 # INCREMENTAL_DATABASES=["app","crm"]
+# PostgreSQL: track only these schemas for increments (JSON list; blank = every schema). Tables in other
+# schemas are captured by each full backup, not by increments. `fuelrod-backup init incremental` maintains it.
+# INCREMENTAL_SCHEMAS=["fuelrod"]
 
 # ── Encryption at rest ──────────────────────────────────────
 # ENCRYPT=false

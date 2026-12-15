@@ -162,6 +162,14 @@ def backup(
                      "INCREMENTAL_DATABASES; every other database gets a full dump.",
             ),
         ] = [],
+        incremental_schema: Annotated[
+            list[str],
+            typer.Option(
+                "--incremental-schema",
+                help="PostgreSQL: track only these schemas for increments (repeatable). Overrides "
+                     "INCREMENTAL_SCHEMAS; tables in other schemas are captured by full backups only.",
+            ),
+        ] = [],
         use_docker: Annotated[bool | None, _DOCKER_OPT] = None,
         db_type: Annotated[str | None, _DB_TYPE_OPT] = None,
         as_json: Annotated[bool, _JSON_OPT] = False,
@@ -180,7 +188,7 @@ def backup(
         configs = load_all_configs(config_file)
         for cfg in configs:
             _apply_docker_override(cfg, use_docker)
-            _apply_incremental_dbs(cfg, incremental_db)
+            _apply_incremental_dbs(cfg, incremental_db, incremental_schema)
         if encrypt is not None:
             for c in configs:
                 c.encrypt = encrypt
@@ -196,7 +204,7 @@ def backup(
 
     cfg = _choose_cfg(config_file, db_type, interactive=not no_interactive and not as_json, loader=load_config)
     _apply_docker_override(cfg, use_docker)
-    _apply_incremental_dbs(cfg, incremental_db)
+    _apply_incremental_dbs(cfg, incremental_db, incremental_schema)
     if encrypt is not None:
         cfg.encrypt = encrypt
     run_backup(
@@ -414,11 +422,14 @@ def restore(
     )
 
 
-def _apply_incremental_dbs(cfg, names: list[str]) -> None:
-    """--incremental-db NAME…: switch incremental on for exactly those databases."""
+def _apply_incremental_dbs(cfg, names: list[str], schemas: list[str] | None = None) -> None:
+    """--incremental-db NAME…: incremental for exactly those databases; --incremental-schema: only those schemas."""
     if names:
         cfg.incremental = True
         cfg.incremental_databases = list(dict.fromkeys(names))
+    if schemas:
+        cfg.incremental = True
+        cfg.incremental_schemas = list(dict.fromkeys(schemas))
 
 
 def _engine_cfgs(config_file: Path | None, db_type: str | None, use_docker: bool | None = None) -> list:
@@ -2296,10 +2307,11 @@ def incremental_init(
             typer.Option("--db-type", "-t", help="Engine whose databases are listed (default: DB_TYPE)."),
         ] = None,
 ) -> None:
-    """Configure incremental backups: on/off, chain length and which databases use them.
+    """Configure incremental backups: on/off, chain length, the binary-log reader and which databases use them.
 
-    Merges INCREMENTAL and INCREMENTAL_KEEP, then asks per engine which databases use increments
-    (INCREMENTAL_DATABASES for the DB_TYPE engine, PG_ / MY_ / MS_INCREMENTAL_DATABASES for the others).
+    Merges INCREMENTAL, INCREMENTAL_KEEP and MYSQL_BINLOG_CMD (default mariadb-binlog), then asks per engine
+    which databases use increments (INCREMENTAL_DATABASES for the DB_TYPE engine, PG_ / MY_ / MS_INCREMENTAL_DATABASES
+    for the others). For PostgreSQL it also asks which schemas are tracked (INCREMENTAL_SCHEMAS).
     """
     from . import prompt as q
     from .config import user_config_dir
@@ -2308,8 +2320,72 @@ def incremental_init(
     if output is None:
         output = user_config_dir() / ".backup"
     output = output.resolve()
-    _run_advanced(q, output, ["backup"], only_keys={"INCREMENTAL", "INCREMENTAL_KEEP"}, db_type=db_type)
+    _run_advanced(
+        q, output, ["backup"],
+        only_keys={"INCREMENTAL", "INCREMENTAL_KEEP", "MYSQL_BINLOG_CMD"}, db_type=db_type,
+    )
     _configure_engine_lists(q, output, "INCREMENTAL_DATABASES", db_type)
+    _configure_incremental_schemas(q, output, db_type)
+
+
+def _configure_incremental_schemas(q, output: Path, db_type: str | None) -> None:
+    """PostgreSQL only: pick which schemas are tracked for increments (INCREMENTAL_SCHEMAS)."""
+    import json
+
+    from .adapters import get_adapter
+    from .config import _parse_env_file, load_config, parse_db_list
+
+    if db_type and db_type != "postgres":
+        return
+    raw = _parse_env_file(output) if output.is_file() else {}
+    if raw.get("INCREMENTAL", "false").strip().lower() not in ("true", "1", "yes"):
+        return
+    try:
+        cfg = load_config(output, db_type_override="postgres")
+    except SystemExit:
+        return
+    if not cfg.password:
+        return
+
+    console.print()
+    console.rule("[bold cyan]postgres[/]  [dim](INCREMENTAL_SCHEMAS)[/]")
+    try:
+        current = parse_db_list(raw.get("INCREMENTAL_SCHEMAS", ""))
+    except ValueError:
+        current = []
+    available: list[str] = []
+    try:
+        adapter = get_adapter(cfg)
+        adapter.check_connection()
+        names = cfg.incremental_databases or adapter.list_databases()
+        for name in names:
+            for schema in adapter.get_user_schemas(name):
+                if schema not in available:
+                    available.append(schema)
+    except Exception:  # noqa: BLE001 — an unreachable server just means "type the names instead"
+        available = []
+
+    console.print(
+        "  Increments then look at the tables of these schemas only; tables in the other schemas are "
+        "captured by each full backup, not by increments."
+    )
+    if available:
+        picked = q.checkbox(
+            "Schemas tracked for increments (none ticked = all schemas)",
+            choices=[q.Choice(s, checked=s in current) for s in available],
+        ).ask()
+        if picked is None:
+            return
+    else:
+        text = q.text("Schemas to track, comma-separated (blank = all)", default=", ".join(current)).ask()
+        if text is None:
+            return
+        picked = [t.strip() for t in text.split(",") if t.strip()]
+    _update_config_keys(
+        output, {"INCREMENTAL_SCHEMAS": json.dumps(picked, separators=(",", ":"))} if picked else {},
+        remove={"INCREMENTAL_SCHEMAS"} if not picked else set(),
+    )
+    console.print(f"  [green]✓[/] INCREMENTAL_SCHEMAS = {picked or 'all schemas'}")
 
 
 def _restore_suggestions(output: Path, taken) -> list[tuple[str, str]]:

@@ -160,7 +160,7 @@ class MariaDbAdapter(DbAdapter):
         cfg = self._cfg
         binaries = [cfg.mysql_dump_cmd, cfg.mysql_cmd]
         if cfg.incremental:
-            binaries.append(cfg.mysql_binlog_cmd)
+            binaries.append(cfg.binlog_command())
 
         if cfg.use_docker:
             if not shutil.which("docker"):
@@ -355,17 +355,17 @@ class MariaDbAdapter(DbAdapter):
         return {"binlog_file": coords[0], "binlog_pos": coords[1]}
 
     def incremental_prerequisites(self) -> list[tuple[str, str, str]]:
-        """Increments are captured with mysqlbinlog from the binary log, so both must be available."""
+        """Increments are captured with the binary-log reader from the binary log, so both must be available."""
         cfg = self._cfg
         rows: list[tuple[str, str, str]] = []
         if cfg.use_docker:
-            rows.append(("ok", "mysqlbinlog runs inside the container", ""))
-        elif shutil.which(cfg.mysql_binlog_cmd):
-            rows.append(("ok", f"{cfg.mysql_binlog_cmd} found", ""))
+            rows.append(("ok", "the binary-log reader runs inside the container", ""))
+        elif shutil.which(cfg.binlog_command()):
+            rows.append(("ok", f"{cfg.binlog_command()} found", ""))
         else:
             rows.append((
-                "fail", f"{cfg.mysql_binlog_cmd} is not on PATH",
-                "Install mysqlbinlog / mariadb-binlog or set MYSQL_BINLOG_CMD.",
+                "fail", f"{cfg.binlog_command()} is not on PATH",
+                "Install mariadb-binlog (or mysqlbinlog) or set MYSQL_BINLOG_CMD.",
             ))
         try:
             found = self._query_rows("SHOW VARIABLES LIKE 'log_bin'")
@@ -434,7 +434,7 @@ class MariaDbAdapter(DbAdapter):
         selected = files[start_idx:end_idx + 1]
 
         args = [
-            cfg.mysql_binlog_cmd,
+            cfg.binlog_command(),
             "--read-from-remote-server",
             "--host", cfg.host,
             "--port", str(cfg.port),
