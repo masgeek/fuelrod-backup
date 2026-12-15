@@ -916,4 +916,6 @@ class TestCommandAliases:
             assert res.exit_code == 0, (alias, res.output)
             assert "Usage" in res.output
         listing = runner.invoke(cli_mod.app, ["--help"]).output
-        assert not any(f" {alias} " in listing for alias in cli_mod.COMMAND_ALIASES)
+        panel = listing.split("Commands")[-1]  # the intro names the aliases; the command table must not list them
+        assert not any(f"│ {alias} " in panel for alias in cli_mod.COMMAND_ALIASES)
+        assert "bk = backup" in listing
