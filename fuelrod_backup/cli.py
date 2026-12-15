@@ -1088,12 +1088,48 @@ def doctor(
         raise typer.Exit(code=code)
 
 
+def _scan_databases(cfg, adapter, given: list[str], every: bool) -> list[str]:
+    """
+    Databases for `incremental check` / `incremental scan`: the ones named with --db, else every database on the
+    server (BACKUP_EXCLUDE_DATABASES still applies; BACKUP_DATABASES does not). On a terminal the user ticks which
+    ones to scan; --all, --json or no terminal scans them all without asking.
+    """
+    from .backup import _resolve_databases
+
+    if given:
+        names, problem = _resolve_databases(list(given), cfg, adapter)
+        if problem:
+            _fail(f"{cfg.db_type.value}: {problem}", EXIT_FAILURE)
+        return names
+    excluded = set(cfg.exclude_databases) | set(cfg.exclude_databases_cli)
+    names = [d for d in adapter.list_databases() if d not in excluded]
+    if not names:
+        _fail(f"{cfg.db_type.value}: no databases found to scan.", EXIT_FAILURE)
+    if every or json_enabled() or not _stdin_is_tty():
+        return names
+    from . import prompt as q
+
+    picked = q.checkbox(
+        f"{cfg.db_type.value}: which databases do you want to scan?",
+        choices=[q.Choice(f"{d}", value=d, checked=True) for d in names],
+    ).ask()
+    if picked is None:
+        raise typer.Exit(code=EXIT_ABORTED)
+    if not picked:
+        _fail(f"{cfg.db_type.value}: no database selected.", EXIT_USAGE)
+    return list(picked)
+
+
 @app.command("incremental-check", hidden=True, help="Alias of `incremental check`.")
 def incremental_check_cmd(
         databases: Annotated[
             list[str],
-            typer.Option("--db", "-d", help="Database(s) to check (repeatable). Default: BACKUP_DATABASES, else all."),
+            typer.Option("--db", "-d", help="Database(s) to check (repeatable). Default: ask, on a terminal."),
         ] = [],
+        every: Annotated[
+            bool,
+            typer.Option("--all", "-a", help="Check every database on the server without asking."),
+        ] = False,
         strict: Annotated[
             bool,
             typer.Option("--strict", help="Also exit non-zero when a database needs a full backup first."),
@@ -1107,13 +1143,14 @@ def incremental_check_cmd(
     Per engine it verifies the server prerequisites (PostgreSQL track_counts, MariaDB binary logging and
     mysqlbinlog, SQL Server differential support), then per database the state of the backup chain: whether a base
     exists, the chain is full, the base is still valid on the server, and what the next `backup` run will do
-    (increment, skip, or a new full). Runs for every configured engine unless --db-type is given.
+    (increment, skip, or a new full). Runs for every configured engine unless --db-type is given. Covers every
+    database on the server, not only BACKUP_DATABASES: on a terminal you tick which ones to check; --all or
+    --db NAME skips the question.
 
     Exit 3 when a database selected for incremental backups is blocked (every run would be a full dump);
     with --strict also when it only needs a full backup first.
     """
     from .adapters import get_adapter
-    from .backup import _resolve_databases
     from .incremental_check import BLOCKED, NEEDS_FULL, check_engine
 
     _enable_json(as_json)
@@ -1125,11 +1162,11 @@ def incremental_check_cmd(
             _fail(f"{cfg.db_type.value}: password is not set; cannot reach the server.", EXIT_FAILURE)
         try:
             adapter.check_connection()
-            names, problem = _resolve_databases(list(databases) or None, cfg, adapter)
+            names = _scan_databases(cfg, adapter, databases, every)
+        except (typer.Exit, SystemExit):
+            raise
         except Exception as exc:  # noqa: BLE001 — surface it as an operational failure, not a traceback
             _fail(f"{cfg.db_type.value}: cannot reach the server: {exc}", EXIT_FAILURE)
-        if problem:
-            _fail(f"{cfg.db_type.value}: {problem}", EXIT_FAILURE)
         results.append(check_engine(cfg, adapter, names))
 
     bad = {BLOCKED, NEEDS_FULL} if strict else {BLOCKED}
@@ -1150,8 +1187,12 @@ def _stdin_is_tty() -> bool:
 def incremental_scan_cmd(
         databases: Annotated[
             list[str],
-            typer.Option("--db", "-d", help="Database(s) to scan (repeatable). Default: BACKUP_DATABASES, else all."),
+            typer.Option("--db", "-d", help="Database(s) to scan (repeatable). Default: ask, on a terminal."),
         ] = [],
+        every: Annotated[
+            bool,
+            typer.Option("--all", "-a", help="Scan every database on the server without asking."),
+        ] = False,
         min_size: Annotated[
             str | None,
             typer.Option("--min-size", help="Schemas at least this big are candidates, e.g. 400M or 2G "
@@ -1179,7 +1220,6 @@ def incremental_scan_cmd(
     confirmation is declined. Without --yes, --apply needs a terminal.
     """
     from .adapters import get_adapter
-    from .backup import _resolve_databases
     from .config import _find_config_file, _parse_env_file, user_config_dir
     from .incremental_scan import CANDIDATE, UNVERIFIED, plan_changes, scan_engine
     from .quota import parse_size
@@ -1199,11 +1239,11 @@ def incremental_scan_cmd(
             _fail(f"{cfg.db_type.value}: password is not set; cannot reach the server.", EXIT_FAILURE)
         try:
             adapter.check_connection()
-            names, problem = _resolve_databases(list(databases) or None, cfg, adapter)
+            names = _scan_databases(cfg, adapter, databases, every)
+        except (typer.Exit, SystemExit):
+            raise
         except Exception as exc:  # noqa: BLE001
             _fail(f"{cfg.db_type.value}: cannot reach the server: {exc}", EXIT_FAILURE)
-        if problem:
-            _fail(f"{cfg.db_type.value}: {problem}", EXIT_FAILURE)
         results.append(scan_engine(cfg, adapter, names, override or cfg.incremental_min_size))
     if not results:
         _fail("No configured engine can report schema sizes (only PostgreSQL can).", EXIT_USAGE)

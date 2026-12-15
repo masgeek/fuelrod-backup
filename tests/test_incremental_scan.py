@@ -140,7 +140,6 @@ class TestCommand:
         cfg.password = "pw"
         monkeypatch.setattr(cli, "_engine_cfgs", lambda *a, **k: [cfg])
         monkeypatch.setattr("fuelrod_backup.adapters.get_adapter", lambda c: adapter)
-        monkeypatch.setattr("fuelrod_backup.backup._resolve_databases", lambda *a, **k: (["app"], None))
         return config, adapter
 
     def _run(self, config, *args, input=None):
@@ -172,7 +171,7 @@ class TestCommand:
         config, _ = env
         monkeypatch.setattr(cli, "_stdin_is_tty", lambda: True)
         before = config.read_text(encoding="utf-8")
-        result = self._run(config, "--apply", input="n\n")
+        result = self._run(config, "--all", "--apply", input="n\n")
         assert result.exit_code == 4 and config.read_text(encoding="utf-8") == before
 
     def test_candidates_that_cannot_be_verified_exit_3_and_write_nothing(self, env):
@@ -200,6 +199,72 @@ def test_min_size_setting_defaults_to_400m_and_is_validated(tmp_path, clean_env,
     assert load("") == 400 * MB
     assert load("INCREMENTAL_MIN_SIZE=2G\n") == 2048 * MB
     assert load("INCREMENTAL_MIN_SIZE=lots\n") == 400 * MB
+
+
+class TestChoosingDatabases:
+    def _adapter(self, dbs=("app", "crm", "scratch")):
+        return FakeAdapter({"big": 500 * MB}, dbs=dbs)
+
+    def test_default_covers_every_database_not_just_backup_databases(self, monkeypatch):
+        cfg = _cfg()
+        cfg.backup_databases = ["app"]
+        cfg.exclude_databases = ["scratch"]
+        monkeypatch.setattr(cli, "_stdin_is_tty", lambda: False)
+        assert cli._scan_databases(cfg, self._adapter(), [], False) == ["app", "crm"]
+
+    def test_all_flag_and_json_never_ask(self, monkeypatch):
+        monkeypatch.setattr(cli, "_stdin_is_tty", lambda: True)
+
+        def boom(*a, **k):
+            raise AssertionError("must not prompt")
+
+        monkeypatch.setattr("fuelrod_backup.prompt.checkbox", boom)
+        assert cli._scan_databases(_cfg(), self._adapter(), [], True) == ["app", "crm", "scratch"]
+
+    def test_on_a_terminal_the_user_ticks_the_databases(self, monkeypatch):
+        monkeypatch.setattr(cli, "_stdin_is_tty", lambda: True)
+        seen = {}
+
+        class Ask:
+            def __init__(self, picked):
+                self.picked = picked
+
+            def ask(self):
+                return self.picked
+
+        def checkbox(message, choices):
+            seen["choices"] = [c.value for c in choices]
+            seen["checked"] = all(c.checked for c in choices)
+            return Ask(["crm"])
+
+        monkeypatch.setattr("fuelrod_backup.prompt.checkbox", checkbox)
+        assert cli._scan_databases(_cfg(), self._adapter(), [], False) == ["crm"]
+        assert seen["choices"] == ["app", "crm", "scratch"] and seen["checked"]
+
+    def test_cancelling_aborts_and_an_empty_selection_is_an_error(self, monkeypatch):
+        import typer
+
+        monkeypatch.setattr(cli, "_stdin_is_tty", lambda: True)
+
+        class Ask:
+            def __init__(self, picked):
+                self.picked = picked
+
+            def ask(self):
+                return self.picked
+
+        monkeypatch.setattr("fuelrod_backup.prompt.checkbox", lambda *a, **k: Ask(None))
+        with pytest.raises(typer.Exit) as stopped:
+            cli._scan_databases(_cfg(), self._adapter(), [], False)
+        assert stopped.value.exit_code == 4
+        monkeypatch.setattr("fuelrod_backup.prompt.checkbox", lambda *a, **k: Ask([]))
+        with pytest.raises(typer.Exit) as empty:
+            cli._scan_databases(_cfg(), self._adapter(), [], False)
+        assert empty.value.exit_code == 2
+
+    def test_named_databases_skip_the_question(self, monkeypatch):
+        monkeypatch.setattr(cli, "_stdin_is_tty", lambda: True)
+        assert cli._scan_databases(_cfg(), self._adapter(), ["crm"], False) == ["crm"]
 
 
 class TestCommandGroup:
