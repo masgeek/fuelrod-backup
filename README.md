@@ -144,7 +144,7 @@ setting needs the server). Together they cover every setting.
 | `init connection` | engine, host, port, credentials, Docker/service, timeout, `MSSQL_BACKUP_DIR`, dump/restore client paths |
 | `init storage` | `BASE_DIR`, compression, manifest, `KEEP_DAYS`, `KEEP_LAST`, `RETENTION` |
 | `init backup` | `PRE_BACKUP_HOOK`, `POST_BACKUP_HOOK`, `SIZE_WARN_RATIO` |
-| `init incremental` | incremental on/off, chain length, which databases per engine |
+| `init incremental` | incremental on/off, chain length, MariaDB binary-log reader (`MYSQL_BINLOG_CMD`), which databases per engine, PostgreSQL schemas |
 | `init databases` | which databases to back up, per engine |
 | `init restore` | extra backup roots `restore` can read from (`RESTORE_DIRS`) — asks the kind (suggested push/pull place, rclone remote / S3 picked from `rclone listremotes`, or a folder), or `--add` / `--remove` / `--clear` |
 | `init encryption` | `ENCRYPT*` |
@@ -364,7 +364,7 @@ fuelrod-backup restore -n -p fuelrod -d app --file app_20260101_000000.dump     
 - MariaDB incremental backups require binary logging (`log_bin`) and a user allowed to read it
   (`REPLICATION SLAVE` / `BINLOG MONITOR`). The base dump records its position with
   `--source-data=2` (falling back to `--master-data=2`, then to a plain full dump if neither is
-  allowed); the log reader is `MYSQL_BINLOG_CMD` (default `mysqlbinlog`). The captured events are
+  allowed); the log reader is `MYSQL_BINLOG_CMD` (default `mariadb-binlog`; `mysqlbinlog` is used when only that one is installed). The captured events are
   filtered to the database, so a chain must be restored under its original database name —
   renaming requires a full dump.
 
@@ -455,6 +455,11 @@ Configure incremental backups without the full `init` wizard: turn `INCREMENTAL`
 listed from its own server (typed by hand when it is unreachable) and stored as a JSON list in `PG_` / `MY_` /
 `MS_INCREMENTAL_DATABASES` (plain `INCREMENTAL_DATABASES` is the shorthand for the `DB_TYPE` engine). Existing keys are
 merged, never rewritten.
+
+For PostgreSQL it then offers the schemas of those databases (`INCREMENTAL_SCHEMAS`; none ticked = all). Only tables in the
+ticked schemas are watched for changes, so an increment never contains the others — those are captured by each full backup,
+which means a table in an unticked schema can be out of date after restoring base + increments. One run can override the
+list with `backup --incremental-schema NAME` (repeatable).
 
 - `--output, -o PATH` — config file to update
 - `--db-type, -t` — engine whose databases are listed
@@ -816,7 +821,7 @@ MariaDB/MySQL:
 |-----|---------|-------------|
 | `MYSQL_DUMP_CMD` | `mariadb-dump` | dump executable |
 | `MYSQL_CMD` | `mysql` | client executable |
-| `MYSQL_BINLOG_CMD` | `mysqlbinlog` | binary-log reader (MariaDB incremental backups) |
+| `MYSQL_BINLOG_CMD` | `mariadb-binlog` | binary-log reader (MariaDB incremental backups) |
 
 MSSQL:
 
