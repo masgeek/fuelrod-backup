@@ -20,6 +20,58 @@ from .common import (
 )
 
 
+def _ask_move_choices(
+        adapter, databases: list[str], schema: str | None, source: str | None, target: str | None,
+        create_db: bool, new_name: str | None, drop_source: bool, ask_drop: bool,
+) -> tuple[str, str, str, bool, str | None, bool]:
+    """Prompt for whatever was not given; returns (schema, source, target, create_db, new_name, drop_source)."""
+    from .. import prompt as q
+    from ..fileutil import human_size
+
+    if source is None:
+        source = q.select("Move a schema out of which database?", choices=databases).ask()
+    if source and schema is None:
+        sizes = adapter._runner.schema_sizes(source)
+        if not sizes:
+            _fail(f"{source} has no user schemas to move.", EXIT_FAILURE)
+        schema = q.select(
+            f"Which schema in {source}?",
+            choices=[q.Choice(f"{name}  ({human_size(size)})", value=name) for name, size in sorted(sizes.items())],
+        ).ask()
+    if target is None and source and schema:
+        others = [d for d in databases if d != source]
+        picked = q.select(
+            f"Move {source}.{schema} to which database?",
+            choices=[*others, q.Choice("(a new database…)", value="")],
+        ).ask()
+        if picked == "":
+            picked = q.text("Name of the new database:").ask()
+            create_db = bool(picked)
+        target = picked
+    if not (source and schema and target):
+        console.print("[yellow]Aborted: nothing was changed.[/]")
+        raise typer.Exit(code=EXIT_ABORTED)
+    if new_name is None:
+        answer = q.text(f"Schema name in {target}? (Enter keeps '{schema}', or type e.g. public)", default="").ask()
+        if answer is None:
+            console.print("[yellow]Aborted: nothing was changed.[/]")
+            raise typer.Exit(code=EXIT_ABORTED)
+        new_name = answer.strip() or None
+    if ask_drop:
+        choice = q.select(
+            "After the copy is verified, what happens to the original?",
+            choices=[
+                q.Choice("Keep it (safe; remove it later)", value=False),
+                q.Choice("Drop it from the source database", value=True),
+            ],
+        ).ask()
+        if choice is None:
+            console.print("[yellow]Aborted: nothing was changed.[/]")
+            raise typer.Exit(code=EXIT_ABORTED)
+        drop_source = choice
+    return schema, source, target, create_db, new_name, drop_source
+
+
 def move_schema_cmd(
         schema: Annotated[
             str | None,
@@ -98,50 +150,9 @@ def move_schema_cmd(
         _fail("--drop-source needs --yes when there is no terminal.", EXIT_USAGE)
     ask_drop = interactive and not drop_source and not dry_run
     if interactive:
-        from .. import prompt as q
-        from ..fileutil import human_size
-
-        if source is None:
-            source = q.select("Move a schema out of which database?", choices=databases).ask()
-        if source and schema is None:
-            sizes = adapter._runner.schema_sizes(source)
-            if not sizes:
-                _fail(f"{source} has no user schemas to move.", EXIT_FAILURE)
-            schema = q.select(
-                f"Which schema in {source}?",
-                choices=[q.Choice(f"{name}  ({human_size(size)})", value=name) for name, size in sorted(sizes.items())],
-            ).ask()
-        if target is None and source and schema:
-            others = [d for d in databases if d != source]
-            picked = q.select(
-                f"Move {source}.{schema} to which database?",
-                choices=[*others, q.Choice("(a new database…)", value="")],
-            ).ask()
-            if picked == "":
-                picked = q.text("Name of the new database:").ask()
-                create_db = bool(picked)
-            target = picked
-        if not (source and schema and target):
-            console.print("[yellow]Aborted: nothing was changed.[/]")
-            raise typer.Exit(code=EXIT_ABORTED)
-        if new_name is None:
-            answer = q.text(f"Schema name in {target}? (Enter keeps '{schema}', or type e.g. public)", default="").ask()
-            if answer is None:
-                console.print("[yellow]Aborted: nothing was changed.[/]")
-                raise typer.Exit(code=EXIT_ABORTED)
-            new_name = answer.strip() or None
-        if ask_drop:
-            choice = q.select(
-                "After the copy is verified, what happens to the original?",
-                choices=[
-                    q.Choice("Keep it (safe; remove it later)", value=False),
-                    q.Choice("Drop it from the source database", value=True),
-                ],
-            ).ask()
-            if choice is None:
-                console.print("[yellow]Aborted: nothing was changed.[/]")
-                raise typer.Exit(code=EXIT_ABORTED)
-            drop_source = choice
+        schema, source, target, create_db, new_name, drop_source = _ask_move_choices(
+            adapter, databases, schema, source, target, create_db, new_name, drop_source, ask_drop,
+        )
 
     def say(message: str) -> None:
         if not json_enabled():
@@ -177,6 +188,11 @@ def move_schema_cmd(
         raise typer.Exit(code=EXIT_ABORTED) from None
     except MoveError as exc:
         _fail(str(exc), EXIT_FAILURE)
+    _report_move(rep, schema, source, target, new_name, dry_run)
+
+
+def _report_move(rep, schema: str, source: str, target: str, new_name: str | None, dry_run: bool) -> None:
+    """Print (or emit) the outcome; exits 1 when the report lists problems."""
     if json_enabled():
         emit(rep.to_dict())
         if rep.problems:
