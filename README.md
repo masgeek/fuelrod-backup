@@ -87,6 +87,7 @@ fuelrod-backup n8n-backup  [OPTIONS]
 fuelrod-backup n8n-restore [OPTIONS]
 fuelrod-backup sync        [OPTIONS]
 fuelrod-backup sync-init   [OPTIONS]
+fuelrod-backup remotes     [OPTIONS]
 fuelrod-backup pull        [OPTIONS]
 fuelrod-backup pull-init   [OPTIONS]
 fuelrod-backup push        [OPTIONS]   (alias of sync)
@@ -214,6 +215,11 @@ fuelrod-backup restore -n -p fuelrod -d app --target-db app_restored --yes
 Run pre-flight checks and report everything that is not ready yet, for every configured engine (`--db-type`
 limits it to one).
 
+_Sync destinations:_ `doctor` also connects to each off-site destination (`PUSH_REMOTE` / `REMOTE` / `S3_*` for
+`sync`/`push`, and `PULL_REMOTE` for `pull`) with `rclone lsd`, so expired tokens, suspended accounts and wrong
+credentials show up before a backup run. A destination folder that does not exist yet is a warning for push and a
+failure for pull. `--skip-connection` skips these tests too.
+
 - `--skip-connection` — skip the live database connection test
 - `--db-type, -t` — check only this engine
 - `--config, -c PATH`
@@ -334,6 +340,15 @@ before anything is created.
 
 - `--docker / --no-docker`
 - `--db-type, -t` — engine; asked when several are available
+- `--config, -c PATH`
+
+### `remotes`
+
+List the rclone remotes available on this host with their backend type (`s3`, `drive`, `sftp`, …) and which settings
+use each one (`REMOTE`, `PUSH_REMOTE`, `PULL_REMOTE`, `S3_REMOTE`). Names come from `rclone listremotes`, falling back
+to the rclone config file when the binary is missing. A setting that points at a remote rclone does not know is
+flagged `missing`. Secrets are never shown. Supports `--json`.
+
 - `--config, -c PATH`
 
 ### `sync-init`

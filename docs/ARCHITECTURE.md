@@ -32,6 +32,7 @@
 | `lock.py` | Per-engine run lock shared by backup and restore |
 | `retention.py` | GFS retention profiles (`RETENTION=daily=7,weekly=4,…`) |
 | `hooks.py` | `PRE_BACKUP_HOOK` / `POST_BACKUP_HOOK` |
+| `remotes.py` | rclone remote listing (`remotes`): name, type and the settings that use each |
 | `catalog.py` | Backup listing (`list`) and the size-drop check |
 | `restoretest.py` | `verify --restore-test`: restore the newest backups into a throwaway database |
 | `fileutil.py` | gunzip helper, human-readable sizes, empty-folder removal |
