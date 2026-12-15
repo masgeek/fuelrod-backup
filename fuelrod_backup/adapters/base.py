@@ -6,6 +6,10 @@ from abc import ABC, abstractmethod
 from pathlib import Path
 
 
+class IncrementalUnavailable(RuntimeError):
+    """An incremental artifact cannot be produced; take a full dump instead."""
+
+
 class DbAdapter(ABC):
     """
     Common interface for backup/restore across database engines.
@@ -14,7 +18,9 @@ class DbAdapter(ABC):
       supports_schemas  – engine has named schemas inside a database (PG, MSSQL)
       supports_roles    – engine has role/ownership semantics readable from dump (PG)
       supports_toc      – engine can read a table-of-contents from the dump (PG)
-      supports_incremental – engine can dump only the tables that changed (PG)
+      supports_incremental – engine can take an incremental backup
+      incremental_kind  – how it does so: "tables" (PG), "differential" (MSSQL),
+                          "binlog" (MariaDB)
       dump_extension    – default file extension for dump files
     """
 
@@ -24,6 +30,7 @@ class DbAdapter(ABC):
     supports_schema_drop: bool = False
     supports_schema_create: bool = False
     supports_incremental: bool = False
+    incremental_kind: str = ""
     dump_extension: str = ".dump"
 
     # ──────────────────────────────────────────────────────────────
@@ -61,6 +68,52 @@ class DbAdapter(ABC):
     ) -> None:
         """Dump only *tables* (and their data) into *out_file*."""
         raise NotImplementedError(f"{type(self).__name__} does not support incremental dumps")
+
+    # ── incremental hooks (see incremental_kind) ──────────────────
+
+    def incremental_state_after_full(self, dbname: str, dump_file: Path) -> dict:
+        """Engine state captured from a full dump (binlog coordinates, base LSN …)."""
+        return {}
+
+    def can_incremental(self, dbname: str, state: dict) -> bool:
+        """Whether an increment can be taken on top of *state* right now."""
+        return True
+
+    def incremental_pending(self, dbname: str, state: dict) -> bool:
+        """Whether anything changed since *state*; False means the run can be skipped."""
+        return True
+
+    def backup_incremental(
+        self,
+        dbname: str,
+        out_file: Path,
+        *,
+        base_file: Path,
+        state: dict,
+    ) -> dict:
+        """Write an increment to *out_file* and return state fields to merge."""
+        raise NotImplementedError(f"{type(self).__name__} does not support incremental backups")
+
+    def detach_tables(self, dbname: str, tables: list[tuple[str, str]]) -> list[str]:
+        """Drop *tables* ahead of an incremental re-restore; returns state for :meth:`reattach_tables`."""
+        return []
+
+    def reattach_tables(self, dbname: str, fk_statements: list[str]) -> None:
+        """Undo the side effects of :meth:`detach_tables` (re-create dropped foreign keys)."""
+
+    def restore_chain(
+        self,
+        dbname: str,
+        base_file: Path,
+        increments: list[Path],
+        *,
+        schemas: list[str],
+        no_owner: bool,
+    ) -> None:
+        """Restore *base_file* then layer *increments* on top, oldest first."""
+        self.restore_db(dbname, base_file, schemas=schemas, no_owner=no_owner)
+        for increment in increments:
+            self.restore_db(dbname, increment, schemas=schemas, no_owner=no_owner)
 
     @abstractmethod
     def restore_db(

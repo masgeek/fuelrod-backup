@@ -72,6 +72,8 @@ fuelrod-backup restore
 
 ```text
 fuelrod-backup init       [OPTIONS]
+fuelrod-backup init incremental [OPTIONS]
+fuelrod-backup init databases [OPTIONS]
 fuelrod-backup list       [OPTIONS]
 fuelrod-backup test       [OPTIONS]
 fuelrod-backup backup     [OPTIONS]
@@ -91,6 +93,7 @@ fuelrod-backup push        [OPTIONS]   (alias of sync)
 fuelrod-backup push-init   [OPTIONS]
 fuelrod-backup quota       [OPTIONS]
 fuelrod-backup schedule    [OPTIONS]
+fuelrod-backup exec        KEY -- COMMAND
 ```
 
 The short alias `fr-bkp` is equivalent to `fuelrod-backup` for all commands.
@@ -145,6 +148,9 @@ backup of the same engine; a stale lock is reclaimed. Around the dumps:
 
 - `PRE_BACKUP_HOOK` / `POST_BACKUP_HOOK` — a command run before (non-zero exit aborts the backup) and after (failure
   only warns) the run; the engine and folder are passed as `FUELROD_*` environment variables
+- `KEEP_LAST=2` — keep only the newest N backups per database and delete the rest on every backup run, whether or not
+  they were synced off-site (overrides `KEEP_DAYS` and `RETENTION`). A live incremental chain's base and increments
+  are never deleted, so a chain can leave more than N files.
 - `RETENTION=daily=7,weekly=4,monthly=12` — keep the newest backup of each of the last N days/weeks/months/years per
   database (overrides `KEEP_DAYS`)
 - `SIZE_WARN_RATIO=0.5` — warn when a dump is smaller than this fraction of the previous one (possible silent failure)
@@ -244,23 +250,53 @@ By default `.sql.gz`/`.zip` archives are only probed at the header level — a f
 every archive in a real backup tree (thousands of multi-GB files) is a `--deep` job. Artifacts are
 checked in parallel with a progress bar.
 
-### Incremental PostgreSQL backups
+### Incremental backups
 
-Set `INCREMENTAL=true` (PostgreSQL only) and the first backup of each database writes a full dump
-plus a `.incremental_state.json` sidecar holding a per-table change counter. Later runs dump only
-the tables whose counter moved, into `<db>_<timestamp>_inc.dump`; if nothing changed, no file is
-written at all. Restoring requires base first, then the increments:
+Set `INCREMENTAL=true` to make every run after the first smaller. The strategy is chosen by the
+engine and recorded in `.incremental_state.json`:
+
+| Engine | Increment artifact | How restore applies it |
+|---|---|---|
+| PostgreSQL | `<db>_<ts>_inc.dump` — only tables whose DML counters moved | base, then each `_inc.dump` in order |
+| MSSQL | `<db>_<ts>_inc.bak` — native `BACKUP DATABASE … WITH DIFFERENTIAL` | base `WITH NORECOVERY`, newest differential `WITH RECOVERY` |
+| MariaDB / MySQL | `<db>_<ts>_inc.sql` — binary-log events since the base (`mysqlbinlog`) | base, then each `_inc.sql` in order |
+
+To limit incremental backups to some databases, set `INCREMENTAL_DATABASES` to a JSON list
+(`INCREMENTAL_DATABASES=["app","crm"]`; blank means every database) or pass `--incremental-db app
+--incremental-db crm` to `backup`. All other databases get a full dump each run, and a database taken
+off the list has its old chain released so it ages out normally. `fuelrod-backup init --section backup`
+lists the databases on the server and keeps the JSON list in your config file for you.
+
+The first run always writes a full base. Later runs write an increment, or nothing at all when the
+engine reports no changes. Restore with `--incremental-chain`:
 
 ```bash
 fuelrod-backup restore -n -p fuelrod -d app --file app_20260101_000000.dump     --incremental-chain --target-db app --yes
 ```
 
 - The base of a chain is never pruned by `KEEP_DAYS`; only `_inc` files rotate, keeping the newest
-  `INCREMENTAL_KEEP`.
-- Change detection is DML-based (`pg_stat_user_tables` insert/update/delete counters). DDL-only
-  changes to objects outside those tables are not captured — an increment is additive on top of
-  its base, never a replacement. After a PostgreSQL stats reset every table looks changed, so the
-  run degrades to a near-full dump rather than missing data.
+  `INCREMENTAL_KEEP`. Differential and binlog chains cannot skip a middle artifact, so reaching the
+  limit starts a new full base instead.
+- If a chain cannot be extended — MSSQL reports a newer full backup than the recorded base LSN, or
+  MariaDB binary logs were purged — the run automatically falls back to a fresh full dump.
+- Pointing restore at an `_inc` artifact resolves the chain's base from the sidecar and applies the
+  matching increments.
+- PostgreSQL increments hold whole tables, so restore replaces them: each table in an `_inc.dump` is
+  dropped (foreign keys from other tables are remembered), re-created from the increment, and the keys
+  are re-added. If a view or rule depends on one of those tables the restore stops with a clear error —
+  restore a full backup instead.
+- PostgreSQL change detection is DML-based (`pg_stat_user_tables` insert/update/delete counters).
+  DDL-only changes to objects outside those tables are not captured — an increment is additive on
+  top of its base, never a replacement. After a PostgreSQL stats reset every table looks changed,
+  so the run degrades to a near-full dump rather than missing data.
+- MSSQL differential backups are cumulative from the base, so only the newest one is kept and
+  applied.
+- MariaDB incremental backups require binary logging (`log_bin`) and a user allowed to read it
+  (`REPLICATION SLAVE` / `BINLOG MONITOR`). The base dump records its position with
+  `--source-data=2` (falling back to `--master-data=2`, then to a plain full dump if neither is
+  allowed); the log reader is `MYSQL_BINLOG_CMD` (default `mysqlbinlog`). The captured events are
+  filtered to the database, so a chain must be restored under its original database name —
+  renaming requires a full dump.
 
 ### Encryption at rest
 
@@ -307,6 +343,26 @@ rclone remote and the `S3_*` keys) or a generic rclone remote spec (`REMOTE`). `
 the rclone remotes / folders used by `pull` and `push`. All three merge into the existing config file.
 
 - `--output, -o PATH` — config file to update
+
+### `init databases`
+
+Choose which databases `backup` covers when `--db` is not given: tick them from the server's list and they are
+stored as a JSON list in `BACKUP_DATABASES` (`BACKUP_DATABASES=["app","crm"]`; blank means every database).
+`backup --db NAME` (repeatable) still overrides it for a single run, and the interactive picker pre-ticks the
+configured names. Names that no longer exist on the server are skipped with a warning.
+
+- `--output, -o PATH` — config file to update
+- `--db-type, -t` — engine whose databases are listed
+
+### `init incremental`
+
+Configure incremental backups without the full `init` wizard: turn `INCREMENTAL` on or off, set
+`INCREMENTAL_KEEP`, and tick which databases use incremental backups. The databases are listed from the
+server (typed by hand when it is unreachable) and stored as a JSON list in `INCREMENTAL_DATABASES`.
+Existing keys are merged, never rewritten.
+
+- `--output, -o PATH` — config file to update
+- `--db-type, -t` — engine whose databases are listed
 
 ### `migrate`
 
@@ -377,28 +433,60 @@ fuelrod-backup push -q 50G                                      # upload, then p
 ### `schedule`
 
 Schedule runs of `backup`, `pull`, `push`, `quota`, `verify` or `doctor` with cron (Linux/macOS) or Windows Task
-Scheduler. Each job has its own entry, so a backup, a push and a pull can all be installed and are replaced
-independently. Without `--apply` it only prints the crontab line / `schtasks` command.
+Scheduler. The installed command uses the short name `fr-bkp` (as an absolute path when it is installed), always with
+`--no-interactive --json`, and an absolute config path. Without `--apply` it only prints the crontab line / `schtasks`
+command.
 
+**Interactive:** `fr-bkp schedule --interactive` asks which jobs to schedule, which engines, and when — every day at a
+time, every N hours or minutes, on certain weekdays, once a month, or a custom cron expression / macro — shows what
+each means in words (`every Mon, Fri at 03:30`), offers to start the engines 10 minutes apart, takes extra options
+(`--latest 5`), asks about Cronitor monitoring, and installs the entries after a confirmation.
+
+**One entry per database engine, never a combined one.** `backup`, `pull`, `verify` and `doctor` are scheduled once for
+every engine in your config (the `PG_*` / `MY_*` / `MS_*` keys, or just `DB_TYPE`), each with its own log file, so the
+engines run, fail and can be changed independently. The default start times of a job's entries are 10 minutes apart
+(an explicit `--cron` is used for all of them). `push` and `quota` work on the destinations rather than an engine and get
+one entry. Each job has its own entry, so a backup, a push and a pull can all be installed and are replaced independently.
+
+- `--interactive, -i` — the guided wizard described above
 - `--job, -j NAME` — `backup` (default), `pull`, `push`, `quota`, `verify`, `doctor`
-- `--cron EXPR` — five-field cron expression. Defaults per job: backup `0 2 * * *`, pull `30 3 * * *`, push `0 4 * * *`,
-  quota `0 5 * * *`, verify `30 5 * * *`, doctor `0 6 * * 1`. On Windows daily, every-N-hours (`0 */6 * * *`) and weekly
-  (`30 3 * * 1,5`) schedules are supported
+- `--db-type, -t NAME` — schedule only this engine instead of all configured ones
+- `--cron EXPR` — a five-field crontab expression or a macro (`@hourly`, `@daily`, `@weekly`, `@monthly`, `@yearly`,
+  `@reboot`). Defaults per job: backup `0 2 * * *`, pull `30 3 * * *`, push `0 4 * * *`, quota `0 5 * * *`, verify
+  `30 5 * * *`, doctor `0 6 * * 1`. On Windows every N minutes/hours, daily, weekly, monthly and `@reboot` schedules
+  are supported (anything else falls back to daily 02:00 with a note)
+- `--cronitor` / `--cronitor-key KEY` — watch the entries with [Cronitor](https://cronitor.io): each entry is wrapped
+  in `fr-bkp exec <monitor-key> -- ...`; the automatic keys are `fuelrod-backup-<job>[-<engine>]`
 - `--arg, -a TEXT` — repeatable; extra options for the job, e.g. `--arg "--latest 5"` or
   `--arg "--delete-remote --yes"` (a scheduled pull that deletes on the server needs `--yes`, so it is never implied)
-- `--log PATH` — where the job appends its output (default: `logs/fuelrod-backup-<job>.log` in your config folder)
-- `--apply` — install it; `--list` shows the installed jobs; `--remove` deletes the one named by `--job`
-- `--db-type`, `--config, -c` — passed through to jobs that accept them. The installed command always uses
-  `--no-interactive --json`, and the absolute path of `fuelrod-backup` and of the config file
+- `--log PATH` — where the job appends its output (default: `logs/fuelrod-backup-<job>-<engine>.log` in your config
+  folder; a shared `--log` gets the engine name added before its extension)
+- `--apply` — install it (an older combined entry of the same job is replaced by the per-engine ones); `--list` shows the
+  installed jobs and engines; `--remove` deletes the entries of `--job` (all engines, or just `--db-type`)
 
 ```bash
-fuelrod-backup schedule --job backup --cron "0 2 * * *" --apply
-fuelrod-backup schedule --job pull   --cron "30 3 * * *" --apply
-fuelrod-backup schedule --job push   --cron "0 4 * * *" --arg "--latest 3" --apply
-fuelrod-backup schedule --list
+fr-bkp schedule --interactive
+fr-bkp schedule --job backup --cron "0 2 * * *" --apply   # postgres at 02:00, mariadb 02:10, ...
+fr-bkp schedule --job backup --db-type mariadb --cron "30 1 * * *" --apply
+fr-bkp schedule --job pull   --cron "30 3 * * *" --cronitor --apply
+fr-bkp schedule --job push   --cron "@daily" --arg "--latest 3" --apply
+fr-bkp schedule --list
 ```
 
 Order matters if they share data: pull the server's backups first, push to the off-site destinations afterwards.
+
+### `exec` (Cronitor)
+
+`fr-bkp exec <monitor-key> -- <command…>` runs an fr-bkp command and reports it to [Cronitor](https://cronitor.io)
+through its telemetry API: a `run` ping when it starts, then `complete` or `fail` with the exit code, the run time and a
+short message. Cronitor creates the monitor on the first ping of a new key and alerts you about missed or failed runs.
+Set `CRONITOR_API_KEY` (and optionally `CRONITOR_URL`) in the config — `init --section monitoring`. Pings are
+best-effort: a Cronitor outage never changes the command's own result or exit code, and with no key the command simply
+runs unmonitored. `schedule --cronitor` generates these wrapped entries for you.
+
+```bash
+fr-bkp exec fuelrod-backup-backup-postgres -- backup --no-interactive --db-type postgres
+```
 
 ### `pull`
 
@@ -608,7 +696,7 @@ current values. The most used ones:
 | `BASE_DIR` | backup root directory |
 | `COMPRESS_FILE` | `true`/`false` — gzip output |
 | `KEEP_DAYS` / `RETENTION` | retention days, or a GFS profile (`daily=7,weekly=4,monthly=12`) |
-| `INCREMENTAL`, `INCREMENTAL_KEEP` | dump only changed tables (PostgreSQL only) and how many `_inc` dumps to keep |
+| `INCREMENTAL`, `INCREMENTAL_KEEP` | incremental strategy (PostgreSQL changed tables / MSSQL differential / MariaDB binary log) and how many `_inc` dumps to keep |
 | `ENCRYPT`, `ENCRYPT_TOOL`, `ENCRYPT_RECIPIENT`, `ENCRYPT_IDENTITY_FILE`, `ENCRYPT_PASSPHRASE_FILE` | encryption at rest (age / gpg) |
 | `NOTIFY_ON`, `NOTIFY_URL`, `NOTIFY_HOOK_SUCCESS`, `NOTIFY_HOOK_FAILURE`, `NOTIFY_TIMEOUT` | notifications |
 | `PRE_BACKUP_HOOK`, `POST_BACKUP_HOOK`, `SIZE_WARN_RATIO`, `MANIFEST` | backup hooks, size-drop warning, manifest |
@@ -633,6 +721,7 @@ MariaDB/MySQL:
 |-----|---------|-------------|
 | `MYSQL_DUMP_CMD` | `mariadb-dump` | dump executable |
 | `MYSQL_CMD` | `mysql` | client executable |
+| `MYSQL_BINLOG_CMD` | `mysqlbinlog` | binary-log reader (MariaDB incremental backups) |
 
 MSSQL:
 

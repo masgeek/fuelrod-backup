@@ -25,6 +25,7 @@
 | `pullhistory.py` | What was already pulled (path + size) and the last manifest fingerprint, kept in the user config folder |
 | `manifest.py` | `BASE_DIR/manifest.json`, a global index of every backup, read by `pull` instead of listing folders |
 | `quota.py` | Remote size monitoring and pruning of the oldest backups |
+| `cronitor.py` | Cronitor telemetry pings (`exec`, `schedule --cronitor`) |
 | `schedule.py` | cron / Task Scheduler entries for backup, pull, push, quota, verify, doctor |
 | `settings.py` | Registry of every config key, used by `init` (and tests) |
 | `engine_select.py` | Engine prompt shared by the interactive commands |
@@ -64,16 +65,33 @@ Each adapter declares capability flags that control which restore and drop optio
 
 Multi-engine mode (`--all-engines`) runs each engine in parallel via `ThreadPoolExecutor`.
 
-### Incremental PostgreSQL dumps
+### Incremental backups
 
-`INCREMENTAL=true` enables a logical increment strategy behind the `supports_incremental` capability
-flag. `PgRunner.table_change_signature()` returns `{table: n_tup_ins + n_tup_upd + n_tup_del}` from
-`pg_stat_user_tables`; `backup.changed_tables()` diffs it against `.incremental_state.json` in the
-database directory. No state (or a vanished base) means a full dump plus a new sidecar. Changes
-produce `<db>_<ts>_inc.dump` via `backup_tables()` (`pg_dump -t`), applied on top of the base with
-`pg_restore`. The counter only moves within a stats epoch, so a stats reset degrades to a larger
-dump — never to a missing one. `prune_incremental()` rotates `_inc` files; the base is protected
-from age-based retention via `_protected_bases()`.
+`INCREMENTAL=true` enables the strategy named by `adapter.incremental_kind`, behind the
+`supports_incremental` capability flag. `backup._backup_one()` owns the shared bookkeeping — base
+selection, `_inc.<ext>` naming, `.incremental_state.json`, chain depth, pruning, and the fall-back to
+a full dump — while adapters supply the engine mechanics:
+
+- **`tables` (PostgreSQL)** — `PgRunner.table_change_signature()` returns
+  `{table: n_tup_ins + n_tup_upd + n_tup_del}` from `pg_stat_user_tables`;
+  `backup.changed_tables()` diffs it against the sidecar. No state (or a vanished base) means a full
+  dump plus a new sidecar. Changes produce `<db>_<ts>_inc.dump` via `backup_tables()`
+  (`pg_dump -t`), applied on top of the base with `pg_restore`. The counter only moves within a
+  stats epoch, so a stats reset degrades to a larger dump — never to a missing one.
+- **`differential` (MSSQL)** — `incremental_state_after_full()` records the newest full-backup LSN
+  from `msdb.dbo.backupset`; `can_incremental()` refuses when another full backup superseded it.
+  `backup_incremental()` runs `BACKUP DATABASE … WITH DIFFERENTIAL, INIT`. Increments are cumulative
+  from the base, so `prune_incremental(..., base_file=…)` keeps only the newest.
+- **`binlog` (MariaDB/MySQL)** — the full dump is taken with `--master-data=2`;
+  `incremental_state_after_full()` parses `MASTER_LOG_FILE`/`MASTER_LOG_POS` from its header.
+  `can_incremental()` checks the base log still exists in `SHOW BINARY LOGS`;
+  `backup_incremental()` captures `mysqlbinlog --read-from-remote-server --start-position …
+  --stop-position … --database` into the increment. Purged logs raise `IncrementalUnavailable`, which
+  makes `_backup_one()` delete the partial file and take a fresh full dump.
+
+`prune_incremental()` rotates `_inc` files; the base is protected from age-based retention via
+`_active_chain_files()`, which protects every artifact of a live chain. `incremental_chain()` is
+kind-aware: `differential` chains resolve to the newest increment only.
 
 ## Restore Flow
 
@@ -83,7 +101,11 @@ from age-based retention via `_protected_bases()`.
    - **PostgreSQL** — TOC analysis (`pg_restore -l`); optional schema/table/role filtering; `pg_restore`.
    - **MariaDB** — pipe `.sql` (or decompress `.sql.gz` / `.zip`) through the MySQL client.
    - **MSSQL** — T-SQL `RESTORE DATABASE` via pymssql; copies `.bak` into container with `docker cp` if needed.
-4. Print restore summary and post-restore stats (PostgreSQL).
+4. Apply an incremental chain when requested: `restore._resolve_chain()` lists the `_inc` artifacts
+   newer than the base (for `differential`, only the newest). `adapter.restore_chain()` restores the
+   base and layers the increments — PostgreSQL via `pg_restore`, MSSQL with
+   `NORECOVERY` → `RECOVERY`, MariaDB by replaying the captured binlog SQL.
+5. Print restore summary and post-restore stats (PostgreSQL).
 
 `restore.py` also exposes a non-interactive path (`run_restore(interactive=False)`, CLI `-n`) for
 cron/CI: `--project` and `--db` replace the directory prompts, `--file` defaults to the newest
@@ -257,9 +279,22 @@ the protected backups is reported (exit 1), never "fixed" by deleting them.
 
 ## Scheduling
 
-`schedule.py` renders one entry per job (`# fuelrod-backup:<job>` in cron, task `fuelrod-backup-<job>` on
-Windows), so jobs are installed, listed and removed independently. The scheduled command always uses
-`--no-interactive --json` and absolute paths for the executable and config file.
+`schedule.py` renders one entry per job **and per engine** for the jobs that work on one engine (backup, pull,
+verify, doctor — see `JOBS`), never a combined entry; push and quota get a single entry. Entries are tagged
+`# fuelrod-backup:<job>[:<engine>]` in cron and named `fuelrod-backup-<job>[-<engine>]` on Windows, so jobs and
+engines are installed, listed and removed independently (the original combined backup entry is still recognised).
+Default start times of one job's engine entries are `STAGGER_MINUTES` apart. The scheduled command uses the short
+name `fr-bkp`, always with `--no-interactive --json` and absolute paths. Schedules are crontab expressions or macros
+(`normalise_cron`); `describe()` turns them into words and `cron_*` builders back the interactive wizard
+(`cli._schedule_wizard`), which only produces specs that go through the same `_schedule_entries` path as the flags.
+On Windows `_windows_schedule` maps minute/hour intervals, daily, weekly, monthly and `@reboot` to `schtasks` flags.
+
+## Cronitor
+
+`cronitor.py` pings the telemetry API (`<CRONITOR_URL>/p/<api-key>/<monitor-key>?state=run|complete|fail`). The
+`exec` command wraps a child `python -m fuelrod_backup.cli …` process: ping `run`, run, then `complete`/`fail` with the
+exit code and duration, propagating the exit code. `schedule --cronitor` builds the wrapped command lines
+(`build_command(monitor_key=…)`); keys default to `fuelrod-backup-<job>[-<engine>]`. Pings never raise.
 
 ## Locking
 

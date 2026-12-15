@@ -197,3 +197,36 @@ class TestRunDoctor:
         monkeypatch.setattr(doctor, "check_n8n_services", lambda cfg, report: None)
         monkeypatch.setattr(shutil, "which", lambda b: f"/usr/bin/{b}")
         assert run_doctor(_cfg(base_dir=str(tmp_path)), skip_connection=True) == 0
+
+
+class TestCheckIncremental:
+    def test_disabled_is_skipped(self):
+        report = Report()
+        doctor.check_incremental(_cfg(incremental=False), report)
+        assert _names(report)["Incremental backups"] == "skip"
+
+    def test_non_mariadb_has_no_prerequisites(self):
+        report = Report()
+        doctor.check_incremental(_cfg(incremental=True), report)
+        assert _names(report)["Incremental backups"] == "ok"
+
+    def test_mariadb_missing_binlog_binary_fails(self, monkeypatch):
+        monkeypatch.setattr(shutil, "which", lambda _b: None)
+        report = Report()
+        doctor.check_incremental(
+            _cfg(db_type=DbType.MARIADB, incremental=True), report, skip_connection=True
+        )
+        assert _names(report)["Binary: mysqlbinlog"] == "fail"
+
+    @pytest.mark.parametrize(("value", "status"), [("ON", "ok"), ("OFF", "warn")])
+    def test_mariadb_log_bin_state(self, monkeypatch, value, status):
+        monkeypatch.setattr(shutil, "which", lambda b: b)
+
+        class _Adapter:
+            def _query_rows(self, _sql):
+                return [{"Variable_name": "log_bin", "Value": value}]
+
+        monkeypatch.setattr("fuelrod_backup.adapters.get_adapter", lambda _c: _Adapter())
+        report = Report()
+        doctor.check_incremental(_cfg(db_type=DbType.MARIADB, incremental=True), report)
+        assert _names(report)["Binary log"] == status

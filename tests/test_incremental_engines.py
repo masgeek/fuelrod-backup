@@ -1,0 +1,688 @@
+"""Tests for engine-native incremental backups: MSSQL differentials and MariaDB binlogs."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+
+from fuelrod_backup.adapters.base import IncrementalUnavailable
+from fuelrod_backup.adapters.mariadb import MariaDbAdapter, _read_binlog_coordinates
+from fuelrod_backup.adapters.mssql import MssqlAdapter
+from fuelrod_backup.backup import (
+    _backup_one,
+    _load_incremental_state,
+    incremental_chain,
+)
+from fuelrod_backup.config import Config, DbType
+from fuelrod_backup.restore import _guard_binlog_target, _increment_base
+
+
+def _cfg(tmp_path: Path, engine: DbType) -> Config:
+    c = Config()
+    c.db_type = engine
+    c.user = "user"
+    c.password = "pw"
+    c.base_dir = str(tmp_path)
+    c.incremental = True
+    return c
+
+
+def _write(path: Path, data: bytes = b"backup") -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    return path
+
+
+def _write_at(path: Path, mtime: int) -> Path:
+    p = _write(path)
+    os.utime(p, (mtime, mtime))
+    return p
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+#  State sidecar for non-table strategies
+# ──────────────────────────────────────────────────────────────────────────────
+
+class TestNonTableState:
+    def test_differential_state_needs_no_signature(self, tmp_path):
+        _write(tmp_path / "app_20260101_000000.bak")
+        (tmp_path / ".incremental_state.json").write_text(json.dumps({
+            "kind": "differential", "base": "app_20260101_000000.bak", "base_lsn": "0x1",
+        }), encoding="utf-8")
+
+        state = _load_incremental_state(tmp_path)
+        assert state is not None and state["kind"] == "differential"
+
+    def test_binlog_state_needs_no_signature(self, tmp_path):
+        _write(tmp_path / "app_20260101_000000.sql")
+        (tmp_path / ".incremental_state.json").write_text(json.dumps({
+            "kind": "binlog", "base": "app_20260101_000000.sql",
+            "binlog_file": "mysql-bin.000001", "binlog_pos": 4,
+        }), encoding="utf-8")
+
+        state = _load_incremental_state(tmp_path)
+        assert state is not None and state["binlog_pos"] == 4
+
+    def test_increment_base_is_resolved_from_state(self, tmp_path):
+        base = _write(tmp_path / "app_20260101_000000.bak")
+        inc = _write(tmp_path / "app_20260102_000000_inc.bak")
+        (tmp_path / ".incremental_state.json").write_text(json.dumps({
+            "kind": "differential", "base": base.name, "base_lsn": "0x1",
+        }), encoding="utf-8")
+
+        assert _increment_base(inc) == base
+
+    def test_increment_without_a_base_is_refused(self, tmp_path):
+        inc = _write(tmp_path / "app_20260102_000000_inc.bak")
+        with pytest.raises(SystemExit):
+            _increment_base(inc)
+
+
+class TestDifferentialChain:
+    def test_only_the_newest_differential_applies(self, tmp_path):
+        base = _write_at(tmp_path / "app_20260101_000000.bak", 100)
+        for i, ts in enumerate(("000000", "000001", "000002")):
+            _write_at(tmp_path / f"app_20260102_{ts}_inc.bak", 200 + i)
+
+        chain = incremental_chain(tmp_path, base, kind="differential")
+        assert [p.name for p in chain] == ["app_20260102_000002_inc.bak"]
+
+    def test_a_superseded_base_gets_no_increments(self, tmp_path):
+        old = _write_at(tmp_path / "app_20260101_000000.bak", 100)
+        new = _write_at(tmp_path / "app_20260103_000000.bak", 150)
+        _write_at(tmp_path / "app_20260104_000000_inc.bak", 200)
+        (tmp_path / ".incremental_state.json").write_text(json.dumps({
+            "kind": "differential", "base": new.name, "base_lsn": "0x2",
+        }), encoding="utf-8")
+
+        # Increments of the live chain must never be applied to another base.
+        assert incremental_chain(tmp_path, old, kind="differential") == []
+
+    def test_unreadable_sidecar_restores_only_the_base(self, tmp_path):
+        base = _write_at(tmp_path / "app_20260101_000000.dump", 100)
+        _write_at(tmp_path / "app_20260102_000000_inc.dump", 200)
+        (tmp_path / ".incremental_state.json").write_text("{broken", encoding="utf-8")
+
+        assert incremental_chain(tmp_path, base) == []
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+#  MSSQL differential backups
+# ──────────────────────────────────────────────────────────────────────────────
+
+def _mssql(latest: str | None = "0x1|42") -> MssqlAdapter:
+    a = MssqlAdapter.__new__(MssqlAdapter)
+    a._cfg = MagicMock()
+    a._cfg.use_docker = False
+    a._execute = MagicMock()
+    a._query_one = MagicMock(return_value=latest)
+    return a
+
+
+class TestMssqlDifferential:
+    def test_full_backup_records_the_latest_lsn(self, tmp_path):
+        a = _mssql("0xABC|7")
+        state = a.incremental_state_after_full("app", tmp_path / "app.bak")
+        assert state == {"base_lsn": "0xABC", "base_set_id": "7"}
+
+    def test_missing_lsn_disables_increments(self, tmp_path):
+        a = _mssql("")
+        assert a.incremental_state_after_full("app", tmp_path / "app.bak") == {}
+        assert a.can_incremental("app", {}) is False
+
+    def test_can_incremental_only_when_the_base_is_still_newest(self):
+        a = _mssql("0x1|42")
+        base = {"base_lsn": "0x1", "base_set_id": "42"}
+        assert a.can_incremental("app", base) is True
+
+        a._query_one.return_value = "0x2|43"
+        assert a.can_incremental("app", base) is False
+
+    def test_backup_incremental_runs_a_differential(self, tmp_path):
+        a = _mssql()
+        a.backup_incremental(
+            "app", tmp_path / "app_inc.bak", base_file=tmp_path / "app.bak", state={},
+        )
+        sql = a._execute.call_args[0][0]
+        assert "DIFFERENTIAL" in sql
+        assert "FORMAT" not in sql
+
+    def test_a_rejected_differential_asks_for_a_full_dump(self, tmp_path):
+        a = _mssql()
+        a._execute.side_effect = RuntimeError("differential is not possible in SIMPLE recovery")
+        with pytest.raises(IncrementalUnavailable):
+            a.backup_incremental(
+                "app", tmp_path / "app_inc.bak", base_file=tmp_path / "app.bak", state={},
+            )
+
+    def test_full_backup_is_not_differential(self, tmp_path):
+        a = _mssql()
+        a.backup_db(
+            "app", tmp_path / "app.bak", include_schemas=[], exclude_schemas=[],
+        )
+        sql = a._execute.call_args[0][0]
+        assert "DIFFERENTIAL" not in sql and "FORMAT" in sql
+
+    def test_restore_chain_recovers_only_after_the_last_increment(self, tmp_path):
+        a = _mssql()
+        base = _write(tmp_path / "app.bak")
+        inc = _write(tmp_path / "app_inc.bak")
+
+        a.restore_chain("app", base, [inc], schemas=[], no_owner=False)
+
+        base_sql = a._execute.call_args_list[0][0][0]
+        inc_sql = a._execute.call_args_list[1][0][0]
+        assert "NORECOVERY" in base_sql and "WITH RECOVERY," not in base_sql
+        assert "WITH RECOVERY," in inc_sql and "NORECOVERY" not in inc_sql
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+#  MariaDB binlog backups
+# ──────────────────────────────────────────────────────────────────────────────
+
+class _BinlogAdapter:
+    incremental_kind = "binlog"
+
+
+class TestBinlogTargetGuard:
+    def test_a_chain_cannot_be_renamed(self, tmp_path):
+        inc = _write(tmp_path / "app_inc.sql")
+        with pytest.raises(SystemExit):
+            _guard_binlog_target(_BinlogAdapter(), [inc], "app", "app_copy")
+
+    def test_same_name_and_full_restores_are_fine(self, tmp_path):
+        inc = _write(tmp_path / "app_inc.sql")
+        _guard_binlog_target(_BinlogAdapter(), [inc], "app", "app")
+        _guard_binlog_target(_BinlogAdapter(), [], "app", "app_copy")
+
+
+def _mariadb() -> MariaDbAdapter:
+    a = MariaDbAdapter.__new__(MariaDbAdapter)
+    c = Config()
+    c.user = "root"
+    c.password = "pw"
+    c.host = "127.0.0.1"
+    c.port = 3306
+    c.use_docker = False
+    c.mysql_dump_cmd = "mysqldump"
+    c.mysql_binlog_cmd = "mysqlbinlog"
+    a._cfg = c
+    return a
+
+
+class TestBinlogCoordinates:
+    def test_parses_master_data_comment(self, tmp_path):
+        dump = tmp_path / "app.sql"
+        dump.write_text(
+            "-- MariaDB dump 10.19\n"
+            "-- CHANGE MASTER TO MASTER_LOG_FILE='mysql-bin.000003', MASTER_LOG_POS=1234;\n"
+            "CREATE TABLE t (id INT);\n",
+            encoding="utf-8",
+        )
+        assert _read_binlog_coordinates(dump) == ("mysql-bin.000003", 1234)
+
+    def test_parses_source_terminology(self, tmp_path):
+        dump = tmp_path / "app.sql"
+        dump.write_text(
+            "-- CHANGE REPLICATION SOURCE TO SOURCE_LOG_FILE='binlog.000010', SOURCE_LOG_POS=99;\n",
+            encoding="utf-8",
+        )
+        assert _read_binlog_coordinates(dump) == ("binlog.000010", 99)
+
+    def test_no_coordinates_returns_none(self, tmp_path):
+        dump = tmp_path / "app.sql"
+        dump.write_text("-- plain dump\n", encoding="utf-8")
+        assert _read_binlog_coordinates(dump) is None
+
+    def test_state_after_full_uses_the_dump_header(self, tmp_path):
+        dump = tmp_path / "app.sql"
+        dump.write_text(
+            "-- CHANGE MASTER TO MASTER_LOG_FILE='mysql-bin.000007', MASTER_LOG_POS=42;\n",
+            encoding="utf-8",
+        )
+        assert _mariadb().incremental_state_after_full("app", dump) == {
+            "binlog_file": "mysql-bin.000007", "binlog_pos": 42,
+        }
+
+
+class TestBinlogBaseDump:
+    def _run(self, tmp_path, monkeypatch, fail: tuple[str, ...] = ()):
+        a = _mariadb()
+        a._cfg.incremental = True
+        seen: list[list[str]] = []
+
+        def fake_run(cmd, **kwargs):
+            seen.append(cmd)
+            if any(flag in cmd for flag in fail):
+                raise subprocess.CalledProcessError(1, cmd)
+            kwargs["stdout"].write(b"-- dump\n")
+
+        monkeypatch.setattr("fuelrod_backup.adapters.mariadb.subprocess.run", fake_run)
+        a.backup_db(
+            "app", tmp_path / "app.sql", include_schemas=[], exclude_schemas=[],
+        )
+        return seen
+
+    def test_base_dump_prefers_source_data(self, tmp_path, monkeypatch):
+        seen = self._run(tmp_path, monkeypatch)
+        assert "--source-data=2" in seen[0]
+
+    def test_old_server_falls_back_to_master_data(self, tmp_path, monkeypatch):
+        seen = self._run(tmp_path, monkeypatch, fail=("--source-data=2",))
+        assert "--master-data=2" in seen[-1]
+
+    def test_no_coordinates_still_takes_a_full_dump(self, tmp_path, monkeypatch):
+        seen = self._run(
+            tmp_path, monkeypatch, fail=("--source-data=2", "--master-data=2"),
+        )
+        assert "--source-data=2" not in seen[-1]
+        assert "--master-data=2" not in seen[-1]
+        assert seen[-1][-1] == "app"
+
+
+class TestBinlogIncremental:
+    def test_can_incremental_while_the_base_log_exists(self):
+        a = _mariadb()
+        a._master_status = MagicMock(return_value=("mysql-bin.000002", 500))
+        a._binlog_files = MagicMock(return_value=["mysql-bin.000001", "mysql-bin.000002"])
+        assert a.can_incremental("app", {"binlog_file": "mysql-bin.000001", "binlog_pos": 4}) is True
+
+    def test_purged_logs_disable_increments(self):
+        a = _mariadb()
+        a._master_status = MagicMock(return_value=("mysql-bin.000009", 500))
+        a._binlog_files = MagicMock(return_value=["mysql-bin.000009"])
+        assert a.can_incremental("app", {"binlog_file": "mysql-bin.000001", "binlog_pos": 4}) is False
+
+    def test_pending_compares_positions(self):
+        a = _mariadb()
+        a._master_status = MagicMock(return_value=("mysql-bin.000001", 200))
+        assert a.incremental_pending("app", {"binlog_file": "mysql-bin.000001", "binlog_pos": 100}) is True
+
+        a._master_status.return_value = ("mysql-bin.000001", 100)
+        assert a.incremental_pending("app", {"binlog_file": "mysql-bin.000001", "binlog_pos": 100}) is False
+
+    def test_capture_uses_start_and_stop_positions(self, tmp_path, monkeypatch):
+        a = _mariadb()
+        a._master_status = MagicMock(return_value=("mysql-bin.000002", 250))
+        a._binlog_files = MagicMock(return_value=["mysql-bin.000001", "mysql-bin.000002"])
+        seen: list[list[str]] = []
+
+        def fake_run(cmd, **kwargs):
+            seen.append(cmd)
+            kwargs["stdout"].write(b"/* binlog SQL */")
+
+        monkeypatch.setattr("fuelrod_backup.adapters.mariadb.subprocess.run", fake_run)
+
+        out = tmp_path / "app_inc.sql"
+        state = a.backup_incremental(
+            "app", out, base_file=tmp_path / "app.sql",
+            state={"binlog_file": "mysql-bin.000001", "binlog_pos": 100},
+        )
+
+        cmd = seen[0]
+        assert "--start-position=100" in cmd
+        assert "--stop-position=250" in cmd
+        assert cmd[-1] == "mysql-bin.000002"
+        assert out.read_bytes() == b"/* binlog SQL */"
+        assert state == {"binlog_file": "mysql-bin.000002", "binlog_pos": 250}
+
+    def test_purged_logs_raise_so_the_run_falls_back_to_full(self, tmp_path):
+        a = _mariadb()
+        a._master_status = MagicMock(return_value=("mysql-bin.000009", 250))
+        a._binlog_files = MagicMock(return_value=["mysql-bin.000009"])
+        with pytest.raises(IncrementalUnavailable):
+            a.backup_incremental(
+                "app", tmp_path / "app_inc.sql", base_file=tmp_path / "app.sql",
+                state={"binlog_file": "mysql-bin.000001", "binlog_pos": 100},
+            )
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+#  _backup_one with a differential strategy
+# ──────────────────────────────────────────────────────────────────────────────
+
+class _DifferentialAdapter:
+    supports_incremental = True
+    incremental_kind = "differential"
+    dump_extension = ".bak"
+
+    def __init__(self, *, usable: bool = True):
+        self.usable = usable
+
+    def backup_db(self, db, out, **kwargs):
+        out.write_bytes(b"full")
+
+    def backup_incremental(self, db, out, *, base_file, state):
+        out.write_bytes(b"diff")
+        return {}
+
+    def incremental_state_after_full(self, db, dump_file):
+        return {"base_lsn": "0x1"}
+
+    def can_incremental(self, db, state):
+        return self.usable
+
+    def incremental_pending(self, db, state):
+        return True
+
+
+class TestDifferentialBackupOne:
+    def test_full_then_differential(self, tmp_path):
+        cfg = _cfg(tmp_path, DbType.MSSQL)
+        adapter = _DifferentialAdapter()
+
+        base = _backup_one("app", cfg, adapter)
+        inc = _backup_one("app", cfg, adapter)
+
+        assert base is not None and "_inc" not in base.name
+        assert inc is not None and inc.name.endswith("_inc.bak")
+        state = _load_incremental_state(tmp_path / "mssql" / "app")
+        assert state["kind"] == "differential"
+        assert state["base"] == base.name
+        assert state["chain_depth"] == 1
+
+    def test_newest_differential_supersedes_the_previous(self, tmp_path):
+        cfg = _cfg(tmp_path, DbType.MSSQL)
+        adapter = _DifferentialAdapter()
+
+        _backup_one("app", cfg, adapter)
+        first = _backup_one("app", cfg, adapter)
+        second = _backup_one("app", cfg, adapter)
+
+        assert first is not None and second is not None
+        assert first.name != second.name
+        remaining = list((tmp_path / "mssql" / "app").glob("*_inc.bak"))
+        assert [p.name for p in remaining] == [second.name]
+
+    def test_unusable_chain_starts_a_new_full_dump(self, tmp_path):
+        cfg = _cfg(tmp_path, DbType.MSSQL)
+        _backup_one("app", cfg, _DifferentialAdapter())
+        out = _backup_one("app", cfg, _DifferentialAdapter(usable=False))
+
+        assert out is not None and "_inc" not in out.name
+
+    def test_keep_limit_rolls_over_to_a_new_full_dump(self, tmp_path):
+        cfg = _cfg(tmp_path, DbType.MSSQL)
+        cfg.incremental_keep = 1
+        adapter = _DifferentialAdapter()
+
+        _backup_one("app", cfg, adapter)
+        _backup_one("app", cfg, adapter)
+        rolled = _backup_one("app", cfg, adapter)
+
+        assert rolled is not None and "_inc" not in rolled.name
+
+
+class _PurgedBinlogAdapter:
+    supports_incremental = True
+    incremental_kind = "binlog"
+    dump_extension = ".sql"
+
+    def __init__(self):
+        self.full_calls = 0
+
+    def backup_db(self, db, out, **kwargs):
+        self.full_calls += 1
+        out.write_bytes(b"full")
+
+    def incremental_state_after_full(self, db, dump_file):
+        return {"binlog_file": "mysql-bin.000002", "binlog_pos": 4}
+
+    def can_incremental(self, db, state):
+        return True
+
+    def incremental_pending(self, db, state):
+        return True
+
+    def backup_incremental(self, db, out, *, base_file, state):
+        out.write_bytes(b"partial")
+        raise IncrementalUnavailable("logs purged")
+
+
+class TestBinlogBackupOne:
+    def test_purged_logs_fall_back_to_a_full_dump(self, tmp_path):
+        cfg = _cfg(tmp_path, DbType.MARIADB)
+        adapter = _PurgedBinlogAdapter()
+
+        _backup_one("app", cfg, adapter)
+        out = _backup_one("app", cfg, adapter)
+
+        assert out is not None and "_inc" not in out.name
+        assert adapter.full_calls == 2
+        db_dir = tmp_path / "mariadb" / "app"
+        assert list(db_dir.glob("*_inc.sql")) == []
+        state = _load_incremental_state(db_dir)
+        assert state["kind"] == "binlog" and state["base"] == out.name
+
+
+class TestTablesInToc:
+    def test_picks_table_entries_only(self):
+        from fuelrod_backup.restore import _tables_in_toc
+
+        toc = (
+            "; Archive created at 2026-01-01\n"
+            "3194; 1259 160088 TABLE public parent akilimo\n"
+            "3343; 0 160088 TABLE DATA public parent akilimo\n"
+            "3192; 2606 160094 CONSTRAINT public parent parent_pkey akilimo\n"
+            "3195; 1259 160099 TABLE sales order_items akilimo\n"
+        )
+        assert _tables_in_toc(toc) == [("public", "parent"), ("sales", "order_items")]
+
+
+class TestIncrementalDatabaseSelection:
+    def test_parse_db_list_accepts_json_and_commas(self):
+        from fuelrod_backup.config import parse_db_list
+
+        assert parse_db_list('["app", "crm", "app"]') == ["app", "crm"]
+        assert parse_db_list("app, crm") == ["app", "crm"]
+        assert parse_db_list("") == []
+        with pytest.raises(ValueError):
+            parse_db_list('["app", 3]')
+        with pytest.raises(ValueError):
+            parse_db_list("[oops")
+
+    def test_setting_is_normalised_to_compact_json(self):
+        from fuelrod_backup import settings as st
+
+        setting = st.BY_KEY["INCREMENTAL_DATABASES"]
+        assert st.normalise(setting, "app, crm") == '["app","crm"]'
+        assert st.normalise(setting, "[]") == ""
+
+    def test_config_round_trip_through_a_file(self, tmp_path, clean_env):
+        from fuelrod_backup.config import load_config
+
+        cfg_file = tmp_path / ".backup"
+        cfg_file.write_text('INCREMENTAL=true\nINCREMENTAL_DATABASES=["app","crm"]\n', encoding="utf-8")
+        cfg = load_config(cfg_file)
+        assert cfg.incremental and cfg.incremental_databases == ["app", "crm"]
+
+    def test_only_listed_databases_use_the_chain(self, tmp_path):
+        cfg = _cfg(tmp_path, DbType.MSSQL)
+        cfg.incremental_databases = ["crm"]
+        adapter = _DifferentialAdapter()
+        db_dir = tmp_path / "mssql" / "app"
+        db_dir.mkdir(parents=True)
+        (db_dir / ".incremental_state.json").write_text("{}", encoding="utf-8")  # stale chain
+
+        full = _backup_one("app", cfg, adapter)
+
+        assert full is not None and "_inc" not in full.name
+        assert not (db_dir / ".incremental_state.json").exists()  # no new chain was started
+
+
+class TestIncrementalDatabaseCli:
+    def test_incremental_db_option_enables_exactly_those_databases(self):
+        from fuelrod_backup.cli import _apply_incremental_dbs
+
+        cfg = Config()
+        _apply_incremental_dbs(cfg, [])
+        assert cfg.incremental is False and cfg.incremental_databases == []
+        _apply_incremental_dbs(cfg, ["app", "app", "crm"])
+        assert cfg.incremental is True and cfg.incremental_databases == ["app", "crm"]
+
+    def test_init_checkbox_stores_a_json_list(self):
+        from fuelrod_backup import settings as st
+        from fuelrod_backup.cli import _pick_databases
+
+        class _Q:
+            @staticmethod
+            def Choice(title, checked=False):  # noqa: N802 — mirrors questionary.Choice
+                return (title, checked)
+
+            @staticmethod
+            def checkbox(_msg, choices):
+                assert ("crm", True) in choices  # already in the config -> pre-ticked
+                return type("A", (), {"ask": staticmethod(lambda: ["crm", "app"])})()
+
+        setting = st.BY_KEY["INCREMENTAL_DATABASES"]
+        out = _pick_databases(_Q, setting, '["crm"]', lambda: ["app", "crm", "other"])
+        assert out == '["crm","app"]'
+
+
+class TestIncrementalInit:
+    def test_command_writes_the_three_keys_as_a_json_list(self, tmp_path, monkeypatch):
+        from typer.testing import CliRunner
+
+        import fuelrod_backup.cli as cli_mod
+
+        class _Ask:
+            def __init__(self, value):
+                self.value = value
+
+            def ask(self):
+                return self.value
+
+        class _Q:
+            @staticmethod
+            def Choice(title, checked=False, value=None):  # noqa: N802
+                return (title, checked)
+
+            @staticmethod
+            def confirm(*_a, **_k):
+                return _Ask(True)  # INCREMENTAL on, and "save these changes?"
+
+            @staticmethod
+            def text(*_a, **_k):
+                return _Ask("3")
+
+            @staticmethod
+            def checkbox(*_a, **_k):
+                return _Ask(["app"])
+
+        import fuelrod_backup.prompt as prompt_mod
+
+        for name in ("Choice", "confirm", "text", "checkbox"):
+            monkeypatch.setattr(prompt_mod, name, getattr(_Q, name), raising=False)
+        monkeypatch.setattr(cli_mod, "load_config", lambda *a, **k: _cfg(tmp_path, DbType.POSTGRES))
+        monkeypatch.setattr(
+            "fuelrod_backup.adapters.get_adapter",
+            lambda _c: type("A", (), {
+                "check_connection": lambda s: None,
+                "list_databases": lambda s: ["app", "crm"],
+            })(),
+        )
+        cfg_file = tmp_path / ".backup"
+        result = CliRunner().invoke(cli_mod.app, ["init", "incremental", "--output", str(cfg_file)])
+        assert result.exit_code == 0, result.output
+        text = cfg_file.read_text(encoding="utf-8")
+        assert 'INCREMENTAL_DATABASES=["app"]' in text and "INCREMENTAL=true" in text
+
+
+class TestBackupDatabaseSelection:
+    @staticmethod
+    def _adapter(names):
+        return type("A", (), {"list_databases": lambda s: names})()
+
+    def test_explicit_names_win_then_config_then_all(self, tmp_path):
+        from fuelrod_backup.backup import _resolve_databases
+
+        cfg = _cfg(tmp_path, DbType.POSTGRES)
+        adapter = self._adapter(["app", "crm", "other"])
+        assert _resolve_databases(None, cfg, adapter) == (["app", "crm", "other"], None)
+        cfg.backup_databases = ["crm", "gone"]
+        assert _resolve_databases(None, cfg, adapter) == (["crm"], None)
+        assert _resolve_databases(["other"], cfg, adapter) == (["other"], None)
+        cfg.backup_databases = ["gone"]
+        names, problem = _resolve_databases(None, cfg, adapter)
+        assert names == [] and "BACKUP_DATABASES" in problem
+
+    def test_config_round_trip_and_command(self, tmp_path, clean_env, monkeypatch):
+        from typer.testing import CliRunner
+
+        import fuelrod_backup.cli as cli_mod
+        import fuelrod_backup.prompt as prompt_mod
+        from fuelrod_backup.config import load_config
+
+        class _Ask:
+            def __init__(self, value):
+                self.value = value
+
+            def ask(self):
+                return self.value
+
+        monkeypatch.setattr(
+            prompt_mod, "Choice", lambda title, checked=False, value=None: (title, checked), raising=False,
+        )
+        monkeypatch.setattr(prompt_mod, "confirm", lambda *a, **k: _Ask(True), raising=False)
+        monkeypatch.setattr(prompt_mod, "checkbox", lambda *a, **k: _Ask(["crm"]), raising=False)
+        monkeypatch.setattr(cli_mod, "load_config", lambda *a, **k: _cfg(tmp_path, DbType.POSTGRES))
+        monkeypatch.setattr(
+            "fuelrod_backup.adapters.get_adapter",
+            lambda _c: type("A", (), {
+                "check_connection": lambda s: None, "list_databases": lambda s: ["app", "crm"],
+            })(),
+        )
+        cfg_file = tmp_path / ".backup"
+        result = CliRunner().invoke(cli_mod.app, ["init", "databases", "--output", str(cfg_file)])
+        assert result.exit_code == 0, result.output
+        assert 'BACKUP_DATABASES=["crm"]' in cfg_file.read_text(encoding="utf-8")
+        monkeypatch.undo()
+        assert load_config(cfg_file).backup_databases == ["crm"]
+
+
+class TestKeepLast:
+    def test_only_newest_two_remain_whether_or_not_synced(self, tmp_path):
+        import os
+
+        from fuelrod_backup.backup import _prune_newest
+
+        db = tmp_path / "app"
+        db.mkdir()
+        for i in range(5):
+            f = db / f"app_{i}.dump"
+            f.write_bytes(b"x")
+            os.utime(f, (1_700_000_000 + i * 100, 1_700_000_000 + i * 100))
+            (db / f"manifest_{i}.txt").write_text(f"app_{i}.dump", encoding="utf-8")
+        (db / "manifest.json").write_text("{}", encoding="utf-8")
+
+        _prune_newest(str(tmp_path), 2, protect=set())
+
+        assert sorted(p.name for p in db.glob("*.dump")) == ["app_3.dump", "app_4.dump"]
+
+    def test_live_chain_base_is_protected(self, tmp_path):
+        import os
+
+        from fuelrod_backup.backup import _prune_newest
+
+        db = tmp_path / "app"
+        db.mkdir()
+        for i in range(4):
+            f = db / f"app_{i}.dump"
+            f.write_bytes(b"x")
+            os.utime(f, (1_700_000_000 + i * 100,) * 2)
+
+        _prune_newest(str(tmp_path), 1, protect={"app_0.dump"})
+
+        assert sorted(p.name for p in db.glob("*.dump")) == ["app_0.dump", "app_3.dump"]
+
+    def test_config_key_loads(self, tmp_path, clean_env):
+        from fuelrod_backup.config import load_config
+
+        f = tmp_path / ".backup"
+        f.write_text("KEEP_LAST=2\n", encoding="utf-8")
+        assert load_config(f).keep_last == 2
