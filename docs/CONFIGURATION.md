@@ -69,9 +69,11 @@ fails when it is out of date; regenerate it with `python -m fuelrod_backup.setti
 | `MANIFEST` | `true` | Keep manifest.json, an index of all backups that pull reads | `init --section storage` |
 | `INCREMENTAL` | `false` | Incremental backups (PostgreSQL: changed tables; MSSQL: differential; MariaDB: binary log) | `init --section backup` |
 | `INCREMENTAL_KEEP` | `5` | Incremental dumps to keep per base (only when `INCREMENTAL` is set) | `init --section backup` |
+| `BACKUP_EXCLUDE_DATABASES` | — | DB_TYPE engine: databases that are never backed up, a JSON list such as ["scratch","test"]; they are skipped when no --db is given, whatever BACKUP_DATABASES says (other engines use PG_/MY_/MS_ forms) | `init --section backup` |
 | `BACKUP_DATABASES` | — | DB_TYPE engine: databases to back up when --db is not given, a JSON list such as ["app","crm"] (blank = all; other engines use PG_/MY_/MS_BACKUP_DATABASES) | `init --section backup` |
 | `INCREMENTAL_DATABASES` | — | DB_TYPE engine: databases that use incremental backups, a JSON list such as ["app","crm"] (blank = all; other engines use PG_/MY_/MS_INCREMENTAL_DATABASES) (only when `INCREMENTAL` is set) | `init --section backup` |
 | `INCREMENTAL_SCHEMAS` | — | PostgreSQL: schemas whose tables are tracked for increments, a JSON list such as ["fuelrod"] (blank = all). Tables in other schemas are captured only by each full backup (only when `INCREMENTAL` is set) | `init --section backup` |
+| `INCREMENTAL_DB_SCHEMAS` | — | PostgreSQL: schemas tracked per database, a JSON object such as {"app":["public"],"crm":["sales"]}; a database listed here uses its own schemas instead of INCREMENTAL_SCHEMAS. `init incremental` asks per database (only when `INCREMENTAL` is set) | `init --section backup` |
 | `SIZE_WARN_RATIO` | `0.5` | Warn when a dump is smaller than this fraction of the previous one (0 = off) | `init --section backup` |
 | `PRE_BACKUP_HOOK` | — | Command run before a backup; a non-zero exit aborts it | `init --section backup` |
 | `POST_BACKUP_HOOK` | — | Command run after a backup; failure only warns | `init --section backup` |
@@ -86,6 +88,9 @@ fails when it is out of date; regenerate it with `python -m fuelrod_backup.setti
 | `NOTIFY_HOOK_SUCCESS` | — | Command run on success ({status} {command} {summary}) (only when `NOTIFY_ON` is set) | `init --section notifications` |
 | `NOTIFY_HOOK_FAILURE` | — | Command run on failure (only when `NOTIFY_ON` is set) | `init --section notifications` |
 | `PUSH_REMOTE` | — | Push destinations (rclone remotes / folders, | separated) | `init push` |
+| `PG_BACKUP_EXCLUDE_DATABASES` | — | PostgreSQL: databases that are never backed up, a JSON list (blank = none) | `init` |
+| `MY_BACKUP_EXCLUDE_DATABASES` | — | MariaDB: databases that are never backed up, a JSON list (blank = none) | `init` |
+| `MS_BACKUP_EXCLUDE_DATABASES` | — | SQL Server: databases that are never backed up, a JSON list (blank = none) | `init` |
 | `PG_BACKUP_DATABASES` | — | PostgreSQL: databases to back up when --db is not given, a JSON list (blank = all) | `init` |
 | `MY_BACKUP_DATABASES` | — | MariaDB: databases to back up when --db is not given, a JSON list (blank = all) | `init` |
 | `MS_BACKUP_DATABASES` | — | SQL Server: databases to back up when --db is not given, a JSON list (blank = all) | `init` |
@@ -105,7 +110,7 @@ fails when it is out of date; regenerate it with `python -m fuelrod_backup.setti
 | `PULL_REMOTE` | — | rclone remote pull downloads from | `init pull` |
 | `PULL_INCLUDE` | — | Globs of files pull downloads, | separated (blank = everything) | `init --section pull` |
 | `PULL_EXCLUDE` | — | Globs of files pull never downloads, | separated | `init --section pull` |
-| `PULL_LATEST` | `0` | Newest backups of each database pull downloads (0 = all; its manifest and an incremental's base come along) | `init --section pull` |
+| `PULL_LATEST` | `1` | Newest backups of each database pull downloads (0 = all). A database backed up incrementally is the exception: its whole chain (base and increments) comes along | `init --section pull` |
 | `PULL_TRANSFERS` | `4` | Files downloaded in parallel inside each database folder | `init --section pull` |
 | `PULL_STREAMS` | `8` | Connections used to download one large file (rclone --multi-thread-streams); raise it on a fast link | `init --section pull` |
 | `PULL_DELETE_REMOTE` | `false` | Delete server files after they are verified locally | `init --section pull` |

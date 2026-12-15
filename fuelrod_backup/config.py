@@ -50,7 +50,10 @@ class Config:
     incremental_keep: int = 5
     incremental_databases: list[str] = field(default_factory=list)  # empty = every database
     incremental_schemas: list[str] = field(default_factory=list)  # PostgreSQL: empty = every schema
+    incremental_schema_map: dict[str, list[str]] = field(default_factory=dict)  # per database; wins over the list
     backup_databases: list[str] = field(default_factory=list)  # empty = every database
+    exclude_databases: list[str] = field(default_factory=list)  # BACKUP_EXCLUDE_DATABASES: never backed up
+    exclude_databases_cli: list[str] = field(default_factory=list)  # --exclude-db: also filters an explicit --db
     # Operations: retention profile, lifecycle hooks, size-trend warning
     keep_last: int = 0  # keep only the newest N backups per database (0 = off)
     retention: str = ""            # RETENTION — e.g. "daily=7,weekly=4,monthly=12" (overrides KEEP_DAYS)
@@ -77,7 +80,7 @@ class Config:
     pull_keep_remote: int = 0      # PULL_KEEP_REMOTE — newest backups per database to leave on the server
     pull_exclude: str = ""         # PULL_EXCLUDE — globs of files pull never downloads, separated by |
     pull_remote: str = ""          # PULL_REMOTE — configured rclone remote to pull from (e.g. akilimo-bkp:)
-    pull_latest: int = 0           # PULL_LATEST — newest backups per database to pull (0 = all)
+    pull_latest: int = 1           # PULL_LATEST — newest backups per database to pull (0 = all)
     pull_transfers: int = 4        # PULL_TRANSFERS — files downloaded in parallel inside each folder job
     pull_streams: int = 8          # PULL_STREAMS — connections used to download one large file
     cronitor_api_key: str = ""     # CRONITOR_API_KEY — telemetry key used by `exec` / scheduled jobs
@@ -139,6 +142,10 @@ class Config:
         if shutil.which(DEFAULT_BINLOG_CMD) is None and shutil.which(LEGACY_BINLOG_CMD):
             return LEGACY_BINLOG_CMD
         return self.mysql_binlog_cmd
+
+    def schemas_for(self, db: str) -> list[str]:
+        """Schemas tracked for increments of *db*: its own entry, else the shared list (empty = every schema)."""
+        return self.incremental_schema_map.get(db) or self.incremental_schemas
 
     @property
     def backup_dir(self) -> Path:
@@ -222,6 +229,22 @@ def split_globs(text: str) -> list[str]:
     return [p for p in re.split(r"[|\s]+", text or "") if p]
 
 
+def parse_schema_map(text: str) -> dict[str, list[str]]:
+    """Parse ``{"app": ["public"], "crm": ["sales", "audit"]}`` (database -> schemas). Blank gives {}."""
+    value = (text or "").strip()
+    if not value:
+        return {}
+    try:
+        data = json.loads(value)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"not valid JSON: {exc.msg}") from None
+    if not isinstance(data, dict) or not all(
+        isinstance(k, str) and isinstance(v, list) and all(isinstance(i, str) for i in v) for k, v in data.items()
+    ):
+        raise ValueError('must be a JSON object of database -> list of schemas, e.g. {"app":["public"]}')
+    return {k: list(dict.fromkeys(i.strip() for i in v if i.strip())) for k, v in data.items() if k.strip()}
+
+
 def parse_db_list(text: str) -> list[str]:
     """
     Parse a database list: a JSON array (``["app","crm"]``) or, leniently, comma separated names.
@@ -275,6 +298,7 @@ def _load_engine_lists(cfg: Config, get) -> None:
             return []
 
     cfg.backup_databases = one("BACKUP_DATABASES")
+    cfg.exclude_databases = one("BACKUP_EXCLUDE_DATABASES")
     cfg.incremental_databases = one("INCREMENTAL_DATABASES")
 
 
@@ -299,6 +323,10 @@ def _load_incremental(cfg: Config, get) -> None:
         cfg.incremental_schemas = parse_db_list(get("INCREMENTAL_SCHEMAS", ""))
     except ValueError:
         cfg.incremental_schemas = []
+    try:
+        cfg.incremental_schema_map = parse_schema_map(get("INCREMENTAL_DB_SCHEMAS", ""))
+    except ValueError:
+        cfg.incremental_schema_map = {}
 
 
 def _load_ops(cfg: Config, get) -> None:
@@ -324,7 +352,7 @@ def _load_pull(cfg: Config, get) -> None:
     cfg.rclone_cmd = get("RCLONE_CMD", "rclone").strip() or "rclone"
     cfg.pull_remote = get("PULL_REMOTE", "").strip()
     for attr, key, default, low, high in (
-        ("pull_latest", "PULL_LATEST", 0, 0, 1000),
+        ("pull_latest", "PULL_LATEST", 1, 0, 1000),
         ("pull_transfers", "PULL_TRANSFERS", 4, 1, 64),
         ("pull_streams", "PULL_STREAMS", 8, 1, 64),
     ):

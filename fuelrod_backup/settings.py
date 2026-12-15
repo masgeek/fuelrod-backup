@@ -73,6 +73,12 @@ def _check_dump_level(value: str) -> None:
         raise ValueError("expected a number from 0 to 9, or blank")
 
 
+def _check_schema_map(value: str) -> None:
+    from .config import parse_schema_map
+
+    parse_schema_map(value)
+
+
 def _check_db_list(value: str) -> None:
     from .config import parse_db_list
 
@@ -138,6 +144,10 @@ SETTINGS: tuple[Setting, ...] = (
       "Incremental backups (PostgreSQL: changed tables; MSSQL: differential; MariaDB: binary log)"),
     S("INCREMENTAL_KEEP", "backup", "int", "5", "Incremental dumps to keep per base", minimum=1,
       depends_on=("INCREMENTAL", "true")),
+    S("BACKUP_EXCLUDE_DATABASES", "backup", "jsonlist", "",
+      'DB_TYPE engine: databases that are never backed up, a JSON list such as ["scratch","test"]; they are '
+      'skipped when no --db is given, whatever BACKUP_DATABASES says (other engines use PG_/MY_/MS_ forms)',
+      validate=_check_db_list),
     S("BACKUP_DATABASES", "backup", "jsonlist", "",
       'DB_TYPE engine: databases to back up when --db is not given, a JSON list such as ["app","crm"] '
       '(blank = all; other engines use PG_/MY_/MS_BACKUP_DATABASES)',
@@ -150,6 +160,10 @@ SETTINGS: tuple[Setting, ...] = (
       'PostgreSQL: schemas whose tables are tracked for increments, a JSON list such as ["fuelrod"] '
       '(blank = all). Tables in other schemas are captured only by each full backup',
       depends_on=("INCREMENTAL", "true"), validate=_check_db_list),
+    S("INCREMENTAL_DB_SCHEMAS", "backup", "text", "",
+      'PostgreSQL: schemas tracked per database, a JSON object such as {"app":["public"],"crm":["sales"]}; a '
+      'database listed here uses its own schemas instead of INCREMENTAL_SCHEMAS. `init incremental` asks per database',
+      depends_on=("INCREMENTAL", "true"), validate=_check_schema_map),
     S("SIZE_WARN_RATIO", "backup", "float", "0.5",
       "Warn when a dump is smaller than this fraction of the previous one (0 = off)", validate=_check_ratio),
     S("PRE_BACKUP_HOOK", "backup", "text", "", "Command run before a backup; a non-zero exit aborts it"),
@@ -178,6 +192,15 @@ SETTINGS: tuple[Setting, ...] = (
     # ── push ──
     S("PUSH_REMOTE", "remote", "text", "", "Push destinations (rclone remotes / folders, | separated)",
       wizard="init push"),
+    S("PG_BACKUP_EXCLUDE_DATABASES", "core", "jsonlist", "",
+      'PostgreSQL: databases that are never backed up, a JSON list (blank = none)',
+      wizard="init databases", validate=_check_db_list),
+    S("MY_BACKUP_EXCLUDE_DATABASES", "core", "jsonlist", "",
+      'MariaDB: databases that are never backed up, a JSON list (blank = none)',
+      wizard="init databases", validate=_check_db_list),
+    S("MS_BACKUP_EXCLUDE_DATABASES", "core", "jsonlist", "",
+      'SQL Server: databases that are never backed up, a JSON list (blank = none)',
+      wizard="init databases", validate=_check_db_list),
     S("PG_BACKUP_DATABASES", "core", "jsonlist", "",
       'PostgreSQL: databases to back up when --db is not given, a JSON list (blank = all)',
       wizard="init databases", validate=_check_db_list),
@@ -222,8 +245,9 @@ SETTINGS: tuple[Setting, ...] = (
     S("PULL_REMOTE", "remote", "text", "", "rclone remote pull downloads from", wizard="init pull"),
     S("PULL_INCLUDE", "pull", "list", "", "Globs of files pull downloads, | separated (blank = everything)"),
     S("PULL_EXCLUDE", "pull", "list", "", "Globs of files pull never downloads, | separated"),
-    S("PULL_LATEST", "pull", "int", "0",
-      "Newest backups of each database pull downloads (0 = all; its manifest and an incremental's base come along)",
+    S("PULL_LATEST", "pull", "int", "1",
+      "Newest backups of each database pull downloads (0 = all). A database backed up incrementally is the "
+      "exception: its whole chain (base and increments) comes along",
       minimum=0),
     S("PULL_TRANSFERS", "pull", "int", "4", "Files downloaded in parallel inside each database folder", minimum=1,
       maximum=64),

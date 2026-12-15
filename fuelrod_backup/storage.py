@@ -358,9 +358,11 @@ def select_latest(files: list, latest: int) -> list:
     """
     Keep only the newest *latest* backups of each database folder.
 
-    Each backup's manifest travels with it, and when an incremental dump is selected its full
-    base is kept too (an increment is useless without it). Other files (state sidecars, notes)
-    are not kept. Works on local ``Path`` objects and on remote listings (``.mtime`` attribute).
+    Each backup's manifest travels with it. When the newest backup is an incremental dump, the whole
+    chain it needs comes along: its full base and every increment between that base and it (an
+    increment is useless without them), so a database backed up incrementally is the exception to
+    "newest N". Other files (state sidecars, notes) are not kept. Works on local ``Path`` objects and on
+    remote listings (``.mtime`` attribute).
     """
     if latest <= 0:
         return list(files)
@@ -381,7 +383,10 @@ def select_latest(files: list, latest: int) -> list:
             oldest = min(_mtime(p) for p in increments)
             fulls = [f for f in artifacts if "_inc." not in f.name and _mtime(f) <= oldest]
             base = (fulls or [f for f in artifacts if "_inc." not in f.name])[-1:]
-            chosen = sorted({*chosen, *base}, key=order)
+            newest = max(_mtime(p) for p in increments)
+            floor = _mtime(base[0]) if base else oldest
+            between = [f for f in artifacts if "_inc." in f.name and floor < _mtime(f) <= newest]
+            chosen = sorted({*chosen, *base, *between}, key=order)
         kept.extend(chosen)
         for manifest in (f for f in group if f.name.startswith("manifest_") and f.name.endswith(".txt")):
             stamp = manifest.name[len("manifest_"):-len(".txt")]

@@ -441,13 +441,16 @@ before anything is created.
 
 Delete local backups under `BASE_DIR`: `--older-than DAYS`, `--keep-last N` (newest N per database kept) or `--all`.
 `--older-than` and `--keep-last` combine, so a backup goes only if it is old enough **and** outside the newest N.
-Scope it with `--engine` and `--db` (repeatable). Files of a live incremental chain are kept unless `--all`.
+Scope it with `--engine` and `--db` (repeatable). **Databases that are backed up incrementally are skipped entirely** —
+those with an incremental state file, or covered by `INCREMENTAL` / `INCREMENTAL_DATABASES` for their engine — and the
+run says which ones it left alone. `--include-incremental` purges them too; even then a live chain is kept unless `--all`.
 
 It shows what will go and asks for confirmation (default no, exit code 4); `--yes` skips the prompt, which is required
 with `--json` or without a terminal, and `--dry-run` only previews. Deleting is permanent and covers backups that were
 never synced, so check `list` first. Remote copies are not touched; limit those with `quota` or `sync --days`.
 Manifests are removed with their backups, and `manifest.json` is refreshed.
 
+- `--include-incremental` — also purge databases that use incremental backups
 - `--config, -c PATH`, `--json`
 
 ### `remotes`
@@ -476,6 +479,11 @@ or `MS_BACKUP_DATABASES`. The plain `BACKUP_DATABASES` is the shorthand for the 
 other engines; a blank list means every database. `backup --db NAME` (repeatable) still overrides it for one run, the
 interactive picker pre-ticks the configured names, and names missing from the server are skipped with a warning.
 
+It then offers a second list, **databases to skip entirely** (`BACKUP_EXCLUDE_DATABASES`, or `PG_` / `MY_` / `MS_`
+forms): they are left out whenever `--db` is not given, even when `BACKUP_DATABASES` names them or means "all", and
+are hidden in the interactive picker. `backup --db NAME` overrides the configured exclusions for one run; `backup
+--exclude-db NAME` (repeatable) skips more databases for one run and also removes a name given with `--db`.
+
 - `--output, -o PATH` — config file to update
 - `--db-type, -t` — configure just this engine
 
@@ -487,7 +495,9 @@ listed from its own server (typed by hand when it is unreachable) and stored as 
 `MS_INCREMENTAL_DATABASES` (plain `INCREMENTAL_DATABASES` is the shorthand for the `DB_TYPE` engine). Existing keys are
 merged, never rewritten.
 
-For PostgreSQL it then offers the schemas of those databases (`INCREMENTAL_SCHEMAS`; none ticked = all). Only tables in the
+For PostgreSQL it then asks, **for each of those databases in turn**, which schemas to track (`INCREMENTAL_DB_SCHEMAS`, a
+JSON object such as `{"app":["public"],"crm":["sales"]}`; none ticked = all). A database without an entry uses the
+shared `INCREMENTAL_SCHEMAS` list, which `init incremental` replaces with the per-database entries. Only tables in the
 ticked schemas are watched for changes, so an increment never contains the others — those are captured by each full backup,
 which means a table in an unticked schema can be out of date after restoring base + increments. One run can override the
 list with `backup --incremental-schema NAME` (repeatable).
@@ -644,7 +654,7 @@ folder (`pull-history.json`). So if `push` (or you) removes the local copy, the 
   whole database). `PULL_EXCLUDE` in config holds a default list, separated by `|`. Excluded files are also never deleted
   on the server by `--delete-remote`
 - `--since INT` — only files modified in the last N days
-- `--latest N` — only the newest N backups of each database (its manifest and an incremental's full base come along); `PULL_LATEST` sets the default. The quickest way to fetch just what you need
+- `--latest N` — only the newest N backups of each database; **the default is 1** (`PULL_LATEST`, 0 = all). A database backed up incrementally is the exception: when its newest backup is an increment, the full base and every increment since it come along, since each is needed to restore. The decision is made from the server's `manifest.json` alone, so nothing is listed or downloaded for the rest
 - `--pick` — choose interactively: all databases or some, then the newest 1 / 3 / all backups or individual files, with the total size shown before anything downloads
 - `--transfers N` / `--streams N` — files downloaded at once per folder (`PULL_TRANSFERS`, 4) and connections used for each large file (`PULL_STREAMS`, 8); raise them on a fast link, lower them if the server throttles
 - `--parallel, -j INT` — folder jobs at the same time (default 4)
@@ -738,6 +748,8 @@ changed.
 - `backup` rewrites it after each run (also after the retention cleanup), `push` rewrites it after deleting local files
   and **publishes a fresh copy on every destination** after uploading and pruning, and `quota --prune` and
   `pull --delete-remote` refresh the one they changed.
+- After a pull, the local `manifest.json` is rebuilt from the whole local tree, so files that were already there stay
+  listed and the server's copy is never copied over it (`MANIFEST=false` turns this off, `--dry-run` writes nothing).
 - `pull` reads that one file with a single request. It builds its jobs and file lists from it **without listing any
   folder**, and if the fingerprint is the same as at the end of the last complete, unfiltered pull it stops right there:
   `NOTHING NEW — no folders were listed`.

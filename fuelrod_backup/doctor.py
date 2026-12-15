@@ -580,7 +580,10 @@ def _schemas_of(adapter, name: str) -> list[str]:
 
 def check_config_against_server(cfg: Config, report: Report, *, skip_connection: bool = False) -> None:
     """Names in BACKUP_DATABASES / INCREMENTAL_DATABASES / INCREMENTAL_SCHEMAS that do not exist on the server."""
-    if not (cfg.backup_databases or cfg.incremental_databases or cfg.incremental_schemas):
+    if not (
+        cfg.backup_databases or cfg.incremental_databases or cfg.incremental_schemas
+        or cfg.incremental_schema_map or cfg.exclude_databases
+    ):
         return
     if skip_connection:
         report.add("Configured names", "skip", "connection checks skipped")
@@ -591,7 +594,11 @@ def check_config_against_server(cfg: Config, report: Report, *, skip_connection:
         return
 
     problems = 0
-    lists = (("BACKUP_DATABASES", cfg.backup_databases), ("INCREMENTAL_DATABASES", cfg.incremental_databases))
+    lists = (
+        ("BACKUP_DATABASES", cfg.backup_databases),
+        ("INCREMENTAL_DATABASES", cfg.incremental_databases),
+        ("BACKUP_EXCLUDE_DATABASES", cfg.exclude_databases),
+    )
     for key, names in lists:
         missing = [n for n in names if n not in databases]
         if missing:
@@ -608,7 +615,7 @@ def check_config_against_server(cfg: Config, report: Report, *, skip_connection:
                 "INCREMENTAL_DATABASES names", "warn",
                 f"never backed up (not in BACKUP_DATABASES): {', '.join(unbacked)}",
             )
-    if cfg.incremental_schemas and adapter.supports_schemas:
+    if (cfg.incremental_schemas or cfg.incremental_schema_map) and adapter.supports_schemas:
         present: set[str] = set()
         for name in cfg.incremental_databases or cfg.backup_databases or databases:
             if name in databases:
@@ -620,6 +627,18 @@ def check_config_against_server(cfg: Config, report: Report, *, skip_connection:
                 "INCREMENTAL_SCHEMAS names", "warn", f"no such schema in the selected databases: {', '.join(missing)}",
                 "Tables of a misspelled schema are never tracked, so increments would stay empty.",
             )
+        for db_name, wanted in cfg.incremental_schema_map.items():
+            if db_name not in databases:
+                problems += 1
+                report.add("INCREMENTAL_DB_SCHEMAS names", "warn", f"database '{db_name}' is not on the server")
+                continue
+            absent = [n for n in wanted if n not in set(_schemas_of(adapter, db_name))]
+            if absent:
+                problems += 1
+                report.add(
+                    "INCREMENTAL_DB_SCHEMAS names", "warn", f"{db_name}: no such schema: {', '.join(absent)}",
+                    "Tables of a misspelled schema are never tracked, so increments would stay empty.",
+                )
     if not problems:
         report.add("Configured names", "ok", "every database and schema in the config exists on the server")
 

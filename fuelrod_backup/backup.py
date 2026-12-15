@@ -115,9 +115,10 @@ def tracked_signature(adapter, db: str, cfg: Config) -> dict[str, int]:
     increments leave it alone and only a full backup captures it.
     """
     signature = adapter.table_change_signature(db)
-    if not cfg.incremental_schemas:
+    schemas = cfg.schemas_for(db)
+    if not schemas:
         return signature
-    wanted = set(cfg.incremental_schemas)
+    wanted = set(schemas)
     return {name: count for name, count in signature.items() if name.split(".", 1)[0] in wanted}
 
 
@@ -333,27 +334,37 @@ def _resolve_databases(
     skipped with a warning; if none remain that is an error rather than a silent full backup.
     """
     if databases:
-        return list(databases), None
+        # Naming a database on the command line overrides the configured exclusions, but not --exclude-db.
+        kept = [d for d in databases if d not in cfg.exclude_databases_cli]
+        return kept, (None if kept else "every database given with --db is also given with --exclude-db")
     available = adapter.list_databases()
     if not available:
         return [], "no databases found"
+    excluded = set(cfg.exclude_databases) | set(cfg.exclude_databases_cli)
     if not cfg.backup_databases:
-        return available, None
-    present = [d for d in cfg.backup_databases if d in available]
-    for missing in (d for d in cfg.backup_databases if d not in available):
-        warn(f"BACKUP_DATABASES lists '{missing}' but it is not on the server; skipping.")
-    if not present:
-        return [], "none of the databases in BACKUP_DATABASES exist on the server"
-    return present, None
+        chosen = available
+    else:
+        chosen = [d for d in cfg.backup_databases if d in available]
+        for missing in (d for d in cfg.backup_databases if d not in available):
+            warn(f"BACKUP_DATABASES lists '{missing}' but it is not on the server; skipping.")
+        if not chosen:
+            return [], "none of the databases in BACKUP_DATABASES exist on the server"
+    skipped = [d for d in chosen if d in excluded]
+    chosen = [d for d in chosen if d not in excluded]
+    if skipped and not json_enabled():
+        console.print(f"  [dim]Skipping excluded database(s): {', '.join(skipped)}[/]")
+    if not chosen:
+        return [], "every database is excluded (BACKUP_EXCLUDE_DATABASES / --exclude-db)"
+    return chosen, None
 
 
 def _wizard_databases(cfg: Config, adapter: DbAdapter) -> list[str]:
     """Let user pick which databases to back up."""
     _section("Select Databases")
 
-    all_dbs = adapter.list_databases()
+    all_dbs = [d for d in adapter.list_databases() if d not in cfg.exclude_databases]
     if not all_dbs:
-        _die("No databases found on server.")
+        _die("No databases to back up: none on the server, or all are excluded.")
 
     table = Table(show_header=True, header_style="bold")
     table.add_column("#", style="dim", width=4)
@@ -527,8 +538,8 @@ def _backup_one(
         if base_name:
             mf.write(f"Base      : {base_name}\n")
         if kind == "tables" and is_increment:
-            if cfg.incremental_schemas:
-                mf.write(f"Schemas   : {', '.join(cfg.incremental_schemas)}\n")
+            if cfg.schemas_for(db):
+                mf.write(f"Schemas   : {', '.join(cfg.schemas_for(db))}\n")
             mf.write(f"Tables    : {len(tables)} changed\n")
             for t in tables:
                 mf.write(f"  - {t}\n")
