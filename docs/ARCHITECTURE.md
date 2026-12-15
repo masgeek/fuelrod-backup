@@ -40,6 +40,7 @@
 | `restoretest.py` | `verify --restore-test`: restore the newest backups into a throwaway database |
 | `fileutil.py` | gunzip helper, human-readable sizes, empty-folder removal |
 | `procenv.py` | Minimal subprocess environments |
+| `move_schema.py` | `move-schema`: copies a PostgreSQL schema to another database, verifies table row counts, then optionally drops the source |
 | `wal.py` | Prunes the PostgreSQL WAL archive folder (`WAL_ARCHIVE_DIR`) by age after backups and via `wal-prune` |
 | `backup_plan.py` | `backup --dry-run`: per database, whether the next backup is a full dump, an increment or skipped, and which earlier full backups the replace window would delete |
 | `incremental_scan.py` | Finds big schemas (`INCREMENTAL_MIN_SIZE`), verifies they can be backed up incrementally and plans the config changes `incremental scan --apply` writes |
