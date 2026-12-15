@@ -16,7 +16,7 @@ poetry build
 ```
 
 No formatter/typechecker — ruff only (120-char lines, py313 target, bandit `S` rules on). CI
-(`.github/workflows/pr-checks.yml`) runs lint on 3.15, unit tests on 3.13/3.14/3.15, then a separate
+(`.github/workflows/ci.yml`) runs lint on 3.15, unit tests on 3.13/3.14/3.15, then a separate
 `integration` job with Postgres 18 + MariaDB 13 service containers and `postgresql-client` /
 `mariadb-client` installed.
 
@@ -94,7 +94,7 @@ Integration tests skip unless `IT_PG_HOST` / `IT_MY_HOST` (plus matching `_PORT`
 ## Git / workflow
 
 - `develop` is the integration branch, `main` is release. PRs target `main`/`develop`.
-- `build` and `pr-auto-approve` fire via `workflow_run` after a green `PR Checks`; `release` runs when a PR is
+- `build` is the last stage of `CI` (the standalone build workflow was folded in); `release-pr` opens the develop→main PR via `workflow_run` after a green `CI` on `develop`; all jobs share `.github/actions/setup-poetry`; `release` runs when a PR is
   merged into `main` (and on manual dispatch).
 - Conventional Commits (`feat:`, `fix:`, `refactor:`, `chore:`, `test:`); bodies reference `VUL-nn` / issues.
 - `CLAUDE.md` only contains `@AGENTS.md` — edit this file, not both.

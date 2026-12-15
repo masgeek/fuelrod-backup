@@ -1,5 +1,12 @@
 name: Release
 
+# Stages:  prepare → verify → version → build → publish
+#   prepare  decide whether there is anything to release
+#   verify   lint + unit tests on main's tip
+#   version  compute the next tag, sync pyproject.toml and push the bump commit
+#   build    build the sdist/wheel from the bump commit
+#   publish  GitHub Release + PyPI (the only stage behind the `pypi` environment)
+
 on:
   pull_request:
     branches:
@@ -8,66 +15,110 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+# Fixed group (not branch-scoped) so ALL release runs are serialised globally.
+# Two PRs merged in quick succession queue instead of racing: the second run sees the tag
+# created by the first and computes the correct next version.
+# cancel-in-progress is false because a partial release (tagged but not published) is harder
+# to recover from than waiting for the queue to drain.
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 jobs:
-  release:
-    name: Tag → version → build → publish
+  # ── Stage 1: prepare ─────────────────────────────────────────────────────────
+  prepare:
+    name: Prepare
     runs-on: ubuntu-latest
-    # Run only when a PR is actually merged into main, or on manual dispatch from main.
-    # Prevents accidental releases from closed-but-not-merged PRs.
+    # Only when a PR is actually merged into main (base branch checked explicitly), or on manual
+    # dispatch from main. Never from develop, and never for closed-but-not-merged PRs.
     if: |
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
-      (github.event.pull_request.merged == true)
-    # Fixed group (not branch-scoped) so ALL release runs are serialised globally.
-    # Two PRs merged in quick succession will queue, not race — the second run will
-    # see the tag created by the first and compute the correct next version.
-    # cancel-in-progress: false because a partial release (tagged but not published)
-    # is harder to recover from than waiting for the queue to drain.
-    concurrency:
-      group: release
-      cancel-in-progress: false
-    environment: pypi
-
+      (github.event_name == 'pull_request' && github.event.pull_request.merged == true &&
+       github.event.pull_request.base.ref == 'main')
+    outputs:
+      release: ${{ steps.changes.outputs.release }}
     steps:
-      - name: Generate GitHub App token
-        id: app-token
-        uses: actions/create-github-app-token@v3
-        with:
-          app-id: ${{ vars.APP_ID }}
-          private-key: ${{ secrets.APP_PRIVATE_KEY }}
-
       - uses: actions/checkout@v7
         with:
-          # fetch-depth: 0 is required - the tag action needs full commit history
-          # and all existing tags to compute the next semver bump correctly.
+          # Always release from the tip of main, never from the commit the PR event pointed at: a
+          # queued run starts after the run before it pushed its version-bump commit.
+          ref: main
+          # The tag lookup needs full history and every tag.
           fetch-depth: 0
-          # App token allows the version-bump commit to push back to main without
-          # violating branch protection. Requires the app to be granted
-          # "bypass branch protection" under Settings -> Branches -> main rule.
-          token: ${{ steps.app-token.outputs.token }}
 
       - name: Fetch tags
         run: git fetch --tags
 
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.15"
+      - name: Check for releasable changes
+        id: changes
+        # Two PRs merged back to back (e.g. a feature PR plus the auto-opened release PR) queue two
+        # runs; the second finds nothing new beyond the first release commit and must not cut an
+        # empty patch release. Only package code and the lock file count, so docs-, test- or
+        # CI-only merges do not release.
+        run: |
+          last=$(git describe --tags --abbrev=0 2>/dev/null || true)
+          if [ -n "$last" ] && git diff --quiet "$last" HEAD -- fuelrod_backup poetry.lock; then
+            echo "Nothing to release since $last."
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          fi
 
-      - name: Install Poetry
-        uses: snok/install-poetry@v1
+  # ── Stage 2: verify ──────────────────────────────────────────────────────────
+  verify:
+    name: Verify (lint + tests)
+    needs: [ prepare ]
+    if: needs.prepare.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
         with:
-          virtualenvs-in-project: true
-          version: 2.5.3
+          ref: main
+          fetch-depth: 1
 
-      - name: Install dependencies
-        run: poetry install
+      - uses: ./.github/actions/setup-poetry
 
       - name: Lint
         run: poetry run ruff check .
 
       - name: Test
         run: poetry run pytest -q
+
+  # ── Stage 3: version ─────────────────────────────────────────────────────────
+  version:
+    name: Version (tag + bump)
+    needs: [ prepare, verify ]
+    if: needs.prepare.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      new_tag: ${{ steps.tag_version.outputs.new_tag }}
+      changelog: ${{ steps.tag_version.outputs.changelog }}
+      sha: ${{ steps.bump.outputs.sha }}
+    steps:
+      - name: Generate GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          # The tag action needs full history and all existing tags to compute the next semver bump.
+          fetch-depth: 0
+          # The app token lets the version-bump commit push to main without violating branch
+          # protection. Requires the app to be allowed to bypass it under Settings → Branches.
+          token: ${{ steps.app-token.outputs.token }}
+
+      - name: Fetch tags
+        run: git fetch --tags
+
+      - uses: ./.github/actions/setup-poetry
+        with:
+          install: "false"
 
       - name: Generate tag
         id: tag_version
@@ -78,40 +129,86 @@ jobs:
           create_annotated_tag: true
 
       - name: Sync pyproject.toml version to tag
-        # Keeps the version in pyproject.toml consistent with the Git tag so that
-        # the published PyPI wheel and sdist carry the correct version string.
+        # Keeps pyproject.toml consistent with the Git tag so the published wheel and sdist carry
+        # the correct version string.
         run: poetry version ${{ steps.tag_version.outputs.new_tag }}
 
-      - name: Commit version bump
+      - name: Commit and push version bump
+        id: bump
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          # Rebase on latest main before committing to avoid non-fast-forward push.
-          # pyproject.toml is only modified in the working tree at this point --
-          # stash it, rebase, pop, then stage. Staging before the stash is wrong
-          # because stash pop restores files as unstaged, leaving nothing to commit.
-          git stash push -m "version bump"
-          git pull --rebase origin main
-          git stash pop
-
           git add pyproject.toml
-
           git commit -m "chore: release ${{ steps.tag_version.outputs.new_tag }}"
+          # main was checked out at its tip and releases are serialised, so this is a fast-forward;
+          # the rebase only guards against someone pushing to main while this run was working.
+          git pull --rebase origin main
           git push origin HEAD:main
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  # ── Stage 4: build ───────────────────────────────────────────────────────────
+  build:
+    name: Build package
+    needs: [ version ]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The bump commit, so the artifacts carry the released version.
+          ref: ${{ needs.version.outputs.sha }}
+          fetch-depth: 1
+
+      - uses: ./.github/actions/setup-poetry
 
       - name: Build
         run: poetry build
+
+      - name: Upload dist
+        uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist/
+          retention-days: 7
+
+  # ── Stage 5: publish ─────────────────────────────────────────────────────────
+  publish:
+    name: Publish (GitHub Release + PyPI)
+    needs: [ version, build ]
+    runs-on: ubuntu-latest
+    environment: pypi
+    steps:
+      - name: Generate GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+          fetch-depth: 1
+
+      - name: Download dist
+        uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist/
 
       - name: Create GitHub Release
         uses: ncipollo/release-action@v1.21.0
         with:
           token: ${{ steps.app-token.outputs.token }}
-          tag: ${{ steps.tag_version.outputs.new_tag }}
-          name: Release ${{ steps.tag_version.outputs.new_tag }}
-          body: ${{ steps.tag_version.outputs.changelog }}
+          tag: ${{ needs.version.outputs.new_tag }}
+          name: Release ${{ needs.version.outputs.new_tag }}
+          body: ${{ needs.version.outputs.changelog }}
           artifacts: "dist/*"
           makeLatest: true
           allowUpdates: true
+
+      - uses: ./.github/actions/setup-poetry
+        with:
+          install: "false"
 
       - name: Publish to PyPI
         run: poetry publish

@@ -1,0 +1,39 @@
+name: Set up Poetry
+description: Python + pinned Poetry + cached virtualenv, optionally with dependencies installed. Run actions/checkout first.
+
+inputs:
+  python-version:
+    description: Python version to install
+    default: "3.15"
+  poetry-version:
+    description: Poetry version (pinned in one place so CI and release always agree)
+    default: "2.5.3"
+  install:
+    description: Run `poetry install` (set to "false" when only the poetry binary is needed)
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v7
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install Poetry
+      uses: snok/install-poetry@v1
+      with:
+        virtualenvs-in-project: true
+        version: ${{ inputs.poetry-version }}
+
+    # One key per Python version + lock file, shared by every job and workflow that uses it.
+    - name: Cache virtualenv
+      if: inputs.install == 'true'
+      uses: actions/cache@v6
+      with:
+        path: .venv
+        key: venv-py${{ inputs.python-version }}-${{ runner.os }}-${{ hashFiles('poetry.lock') }}
+
+    - name: Install dependencies
+      if: inputs.install == 'true'
+      shell: bash
+      run: poetry install
