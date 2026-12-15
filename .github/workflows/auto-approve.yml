@@ -1,16 +1,17 @@
-name: Request Changes on Failure
+name: Auto Approve
 
 on:
   workflow_run:
-    workflows: ["PR Checks"]
+    workflows: ["CI"]
     types: [completed]
 
 jobs:
-  request-changes:
+  approve:
     if: >
-      github.event.workflow_run.conclusion == 'failure' &&
-      (github.event.workflow_run.event == 'pull_request' || github.event.workflow_run.event == 'push')&&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'pull_request' &&
       (github.event.workflow_run.head_branch == 'main' ||github.event.workflow_run.head_branch == 'develop')
+
     runs-on: ubuntu-latest
     permissions:
       pull-requests: write
@@ -21,7 +22,8 @@ jobs:
           client-id: ${{ vars.APP_CLIENT_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
 
-      - name: Request changes on PR
+      - name: Find PR number
+        id: find-pr
         uses: actions/github-script@v9
         with:
           github-token: ${{ steps.app-token.outputs.token }}
@@ -40,16 +42,14 @@ jobs:
             }
 
             if (!prNumber) {
-              core.warning(`No open PR found for SHA ${run.head_sha}`);
+              core.setFailed(`No open PR found for SHA ${run.head_sha}`);
               return;
             }
 
-            await github.rest.pulls.createReview({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              pull_number: prNumber,
-              event: 'REQUEST_CHANGES',
-              body: `❌ Checks failed (\`${run.conclusion}\`). Please fix before merging.`
-            });
+            core.setOutput('pr_number', prNumber);
 
-            core.info(`REQUEST_CHANGES posted on PR #${prNumber}`);
+      - uses: hmarr/auto-approve-action@v4
+        with:
+          github-token: ${{ steps.app-token.outputs.token }}
+          pull-request-number: ${{ steps.find-pr.outputs.pr_number }}
+          review-message: "✅ Auto approved after successful Lint and Unit Tests."

@@ -1,10 +1,10 @@
 name: Build
 
 on:
-  # Runs automatically after Unit Tests pass — cross-workflow equivalent of `needs`.
+  # Runs automatically after CI passes — cross-workflow equivalent of `needs`.
   # workflow_run only fires on the default branch and any branches listed below.
   workflow_run:
-    workflows: ["PR Checks"]
+    workflows: ["CI"]
     types: [completed]
     branches: [main, develop]
   workflow_dispatch:
@@ -38,6 +38,12 @@ jobs:
         with:
           virtualenvs-in-project: true
           version: 2.5.3
+
+      - name: Cache virtualenv
+        uses: actions/cache@v6
+        with:
+          path: .venv
+          key: venv-build-${{ runner.os }}-${{ hashFiles('poetry.lock') }}
 
       - name: Install dependencies
         run: poetry install

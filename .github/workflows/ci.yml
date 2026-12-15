@@ -1,17 +1,36 @@
-name: PR Checks
+name: CI
+
+# Stages:  lint → (test ‖ integration)
+#   lint         ruff, the gate for everything below
+#   test         unit tests on every supported Python
+#   integration  real PostgreSQL + MariaDB service containers
 
 on:
-  pull_request:
-    branches: [ main, develop ]
+  push:
+    branches:
+        - '**'
+    # Only run when something the package or its tests depend on changed.
+    paths:
+      - "fuelrod_backup/**"
+      - "tests/**"
+      - "pyproject.toml"
+      - "poetry.lock"
+      - "poetry.toml"
+      # Doc tests compare README, docs/ and .backup.example with the code, so edits there must run CI too.
+      - "README.md"
+      - "docs/**"
+      - ".backup.example"
+      - ".github/workflows/ci.yml"
   workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref_name }}
+  cancel-in-progress: true
 
 jobs:
   lint:
-    name: lint
+    name: Lint
     runs-on: ubuntu-latest
-    concurrency:
-      group: lint-${{ github.head_ref || github.ref_name }}
-      cancel-in-progress: true
 
     steps:
       - uses: actions/checkout@v7
