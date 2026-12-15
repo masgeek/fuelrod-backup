@@ -148,6 +148,8 @@ MSSQL_BACKUP_DIR=/var/opt/mssql/backups
 # PUSH_INCLUDE=
 # PUSH_LATEST=1
 # Delete local files after a successful push? Set false if you also pull into this folder
+# PUSH_SKIP_UPLOADED=true
+# PUSH_SKIP_EXISTING=true
 # PUSH_DELETE_LOCAL=true
 # Remote size limit: push/sync prunes the oldest remote backups to fit it; `fuelrod-backup quota` reports usage
 # PUSH_QUOTA=50G

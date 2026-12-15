@@ -481,6 +481,20 @@ are deleted, as long as the base reached a destination:
 
 Restoring still needs the base and increments on disk: `pull` them first.
 
+### Not uploading the same files again
+
+`push` / `sync` skip what the destination already has, in two layers:
+
+- **`PUSH_SKIP_UPLOADED`** (default on): files that the local ledger (`.pushed.json`) shows at this destination with
+  the same size are left out before rclone starts. Nothing new means rclone isn't started at all.
+- **`PUSH_SKIP_EXISTING`** (default on): rclone runs with `--ignore-existing`, so a name the destination already holds
+  is never sent again, even when the remote does not keep modification times (the usual cause of full re-uploads;
+  rclone's default check compares size *and* date). Dump names contain their timestamp, so a name is one backup.
+
+`push --dry-run` marks every file `new` or `already uploaded`; `push --force` sends everything again (use it after
+wiping a destination). A file whose size changed is uploaded again. To see why rclone itself would re-send a file, run
+`rclone copy <BASE_DIR> <remote> --dry-run -vv --include "<name>"`: it prints "Sizes differ" or "Modification times differ".
+
 ### Switching an engine off (`DISABLED_ENGINES`)
 
 `DISABLED_ENGINES=["mssql"]` (a JSON list of `postgres`, `mariadb`, `mssql`; `init connection` offers a checkbox)

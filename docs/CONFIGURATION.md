@@ -107,6 +107,8 @@ fails when it is out of date; regenerate it with `python -m fuelrod_backup.setti
 | `PUSH_TPSLIMIT` | `10` | Remote API calls per second (0 = unlimited); a low value keeps providers such as Google Drive from flagging the account | `init --section push` |
 | `PUSH_TRANSFERS` | `4` | Files uploaded in parallel | `init --section push` |
 | `PUSH_STREAMS` | `4` | Connections used to upload one large file (S3 multipart concurrency); raise it on a fast link | `init --section push` |
+| `PUSH_SKIP_UPLOADED` | `true` | Skip files the push ledger (.pushed.json) says already reached this destination with the same size; `push --force` sends everything again | `init --section push` |
+| `PUSH_SKIP_EXISTING` | `true` | Skip files whose name already exists at the destination, whatever their date or size (dump names are unique, so this stops re-uploads when a remote does not keep modification times) | `init --section push` |
 | `PUSH_DELETE_LOCAL` | `true` | Delete local files after a successful push | `init --section push` |
 | `PUSH_QUOTA` | — | Remote size limit, e.g. 50G (blank = no quota) | `init --section quota` |
 | `PUSH_QUOTA_TARGET` | `90` | Prune down to this percent of the quota (only when `PUSH_QUOTA` is set) | `init --section quota` |

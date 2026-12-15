@@ -251,6 +251,12 @@ SETTINGS: tuple[Setting, ...] = (
     S("PUSH_STREAMS", "push", "int", "4",
       "Connections used to upload one large file (S3 multipart concurrency); raise it on a fast link",
       minimum=1, maximum=64),
+    S("PUSH_SKIP_UPLOADED", "push", "bool", "true",
+      "Skip files the push ledger (.pushed.json) says already reached this destination with the same size; "
+      "`push --force` sends everything again"),
+    S("PUSH_SKIP_EXISTING", "push", "bool", "true",
+      "Skip files whose name already exists at the destination, whatever their date or size (dump names are "
+      "unique, so this stops re-uploads when a remote does not keep modification times)"),
     S("PUSH_DELETE_LOCAL", "push", "bool", "true", "Delete local files after a successful push"),
 
     # ── quota ──
