@@ -2258,3 +2258,21 @@ class TestWalPrune:
         assert "Would remove" in result.output and len(list(folder.iterdir())) == 3
         result = CliRunner().invoke(cli.app, ["wal-prune"])
         assert "Removed" in result.output and len(list(folder.iterdir())) == 1
+
+
+class TestBareCommandRunsBackup:
+    def test_no_command_runs_backup_but_a_command_or_help_does_not(self, monkeypatch):
+        from typer.testing import CliRunner
+
+        from fuelrod_backup import cli as cli_mod
+
+        calls = []
+        monkeypatch.setattr(cli_mod, "backup", lambda **kw: calls.append(kw))
+        runner = CliRunner()
+        assert runner.invoke(cli_mod.app, []).exit_code == 0
+        assert len(calls) == 1 and calls[0] == {"as_json": False}
+        assert runner.invoke(cli_mod.app, ["--help"]).exit_code == 0
+        assert runner.invoke(cli_mod.app, ["--version"]).exit_code == 0
+        assert len(calls) == 1, "--help and --version never start a backup"
+        runner.invoke(cli_mod.app, ["list", "--help"])
+        assert len(calls) == 1, "naming another command never starts a backup"

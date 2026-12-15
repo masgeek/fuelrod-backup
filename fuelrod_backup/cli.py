@@ -28,8 +28,10 @@ def _version_callback(value: bool) -> None:
 app = typer.Typer(
     name="fuelrod-backup",
     help="Interactive database backup and restore tool (PostgreSQL, MariaDB, MSSQL).\n\n"
-         "Aliases: fr-bkp, fbkp (commands) \u2022 bk = backup, rs = restore, ls = list.",
+         "Aliases: fr-bkp, fbkp (commands) \u2022 bk = backup, rs = restore, ls = list.\n\n"
+         "With no command (just `fr-bkp`) it runs `backup`; use --help to list the commands.",
     add_completion=False,
+    invoke_without_command=True,
 )
 
 # `init` is a group: bare `init` runs the full wizard, `init incremental` a focused one.
@@ -57,6 +59,7 @@ def _force_utf8_output() -> None:
 
 @app.callback()
 def _main(
+    ctx: typer.Context,
     version: Annotated[
         bool,
         typer.Option("--version", "-V", callback=_version_callback, is_eager=True, help="Show version and exit."),
@@ -65,6 +68,8 @@ def _main(
 ) -> None:
     _force_utf8_output()
     _enable_json(as_json)
+    if ctx.invoked_subcommand is None:
+        ctx.invoke(backup, as_json=as_json)  # bare `fuelrod-backup` / `fr-bkp` is the same as `backup`
 console = register(Console())
 
 # Reusable option definitions
