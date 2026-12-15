@@ -59,7 +59,28 @@ class TestSelectLatest:
             _make(db, "app_c_inc.dump", 1),
         ]
         kept = select_latest(files, 2)
-        assert _names(kept) == ["app_b_inc.dump", "app_c_inc.dump", "app_full_base.dump"]
+        # The whole chain comes along: every increment since the base is needed to restore, not just the newest two.
+        assert _names(kept) == ["app_a_inc.dump", "app_b_inc.dump", "app_c_inc.dump", "app_full_base.dump"]
+
+    def test_newest_full_backup_needs_no_chain(self, tmp_path):
+        db = tmp_path / "postgres" / "app"
+        files = [
+            _make(db, "app_full_old.dump", 10),
+            _make(db, "app_a_inc.dump", 8),
+            _make(db, "app_full_new.dump", 2),
+        ]
+        assert _names(select_latest(files, 1)) == ["app_full_new.dump"]
+
+    def test_chain_stops_at_its_own_base(self, tmp_path):
+        db = tmp_path / "postgres" / "app"
+        files = [
+            _make(db, "app_full_1.dump", 10),
+            _make(db, "app_x_inc.dump", 9),
+            _make(db, "app_full_2.dump", 6),
+            _make(db, "app_y_inc.dump", 4),
+            _make(db, "app_z_inc.dump", 2),
+        ]
+        assert _names(select_latest(files, 1)) == ["app_full_2.dump", "app_y_inc.dump", "app_z_inc.dump"]
 
     def test_encrypted_and_compressed_artifacts_count(self, tmp_path):
         db = tmp_path / "mariadb" / "shop"

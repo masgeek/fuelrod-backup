@@ -790,6 +790,54 @@ class TestPurge:
         assert done.exit_code == 0, done.output
         assert not list((tmp_path / "postgres").glob("**/*.dump"))
 
+    def test_incremental_databases_are_skipped_entirely(self, tmp_path):
+        from fuelrod_backup.purge import build_plan
+
+        entries = self._entries(tmp_path, [30, 40])
+        for flags in ({"older_than_days": 10}, {"keep_last": 0}, {"everything": True}):
+            plan = build_plan(entries, skip_databases={("postgres", "app")}, **flags)
+            assert plan.doomed == [] and plan.skipped == [("postgres", "app")]
+
+    def test_incremental_databases_come_from_state_files_and_config(self, tmp_path):
+        from fuelrod_backup.config import Config, DbType
+        from fuelrod_backup.purge import incremental_databases
+
+        (tmp_path / "postgres" / "fromstate").mkdir(parents=True)
+        (tmp_path / "postgres" / "fromstate" / ".incremental_state.json").write_text("{}", encoding="utf-8")
+        for engine, db in (("postgres", "app"), ("postgres", "plain"), ("mariadb", "crm")):
+            (tmp_path / engine / db).mkdir(parents=True, exist_ok=True)
+        cfg = Config()
+        cfg.db_type = DbType.POSTGRES
+        cfg.incremental = True
+        cfg.incremental_databases = ["app"]
+        assert incremental_databases(tmp_path, [cfg]) == {("postgres", "fromstate"), ("postgres", "app")}
+        cfg.incremental_databases = []  # blank list = every database of that engine
+        assert incremental_databases(tmp_path, [cfg]) == {
+            ("postgres", "fromstate"), ("postgres", "app"), ("postgres", "plain"),
+        }
+        cfg.incremental = False
+        assert incremental_databases(tmp_path, [cfg]) == {("postgres", "fromstate")}
+
+    def test_cli_skips_incremental_databases_unless_asked(self, tmp_path):
+        from typer.testing import CliRunner
+
+        import fuelrod_backup.cli as cli_mod
+
+        self._entries(tmp_path, [50])
+        cfg_file = tmp_path / ".backup"
+        cfg_file.write_text(
+            f"BASE_DIR={tmp_path.as_posix()}\nDB_TYPE=postgres\nINCREMENTAL=true\n"
+            'INCREMENTAL_DATABASES=["app"]\n', encoding="utf-8",
+        )
+        run = CliRunner().invoke
+        done = run(cli_mod.app, ["purge", "--older-than", "10", "--yes", "-c", str(cfg_file)])
+        assert done.exit_code == 0, done.output
+        assert list((tmp_path / "postgres" / "app").glob("*.dump")), "an incremental database is left alone"
+        args = ["purge", "--older-than", "10", "--yes", "--include-incremental", "-c", str(cfg_file)]
+        forced = run(cli_mod.app, args)
+        assert forced.exit_code == 0, forced.output
+        assert not list((tmp_path / "postgres").glob("**/*.dump"))
+
 
 class TestIncludeGlobs:
     def test_split_globs(self):
@@ -880,7 +928,9 @@ class TestPerEngineLists:
             prompt_mod, "Choice", lambda title, checked=False, value=None: (title, checked), raising=False,
         )
         monkeypatch.setattr(prompt_mod, "checkbox", checkbox, raising=False)
-        monkeypatch.setattr(prompt_mod, "confirm", lambda *a, **k: _Ask(True), raising=False)
+        monkeypatch.setattr(
+            prompt_mod, "confirm", lambda msg, *a, **k: _Ask("never be backed up" not in msg), raising=False,
+        )
         monkeypatch.setattr(
             "fuelrod_backup.adapters.get_adapter",
             lambda c: type("A", (), {
@@ -1726,3 +1776,127 @@ class TestPgDumpInitDetection:
         assert st.suggestion(st.BY_KEY["PG_DUMP_JOBS"]) is None
         assert st.suggestion(st.BY_KEY["PG_DUMP_LEVEL"])[0] == "1"
         assert st.suggestion(st.BY_KEY["KEEP_DAYS"]) is None
+
+
+class TestExcludeDatabases:
+    def _cfg(self, **kw):
+        from fuelrod_backup.config import Config
+
+        cfg = Config()
+        for k, v in kw.items():
+            setattr(cfg, k, v)
+        return cfg
+
+    def _adapter(self, names):
+        from unittest.mock import MagicMock
+
+        a = MagicMock()
+        a.list_databases.return_value = names
+        return a
+
+    def test_excluded_databases_are_left_out(self):
+        from fuelrod_backup.backup import _resolve_databases
+
+        cfg = self._cfg(exclude_databases=["scratch"])
+        assert _resolve_databases(None, cfg, self._adapter(["app", "scratch"])) == (["app"], None)
+
+    def test_exclusion_wins_over_backup_databases(self):
+        from fuelrod_backup.backup import _resolve_databases
+
+        cfg = self._cfg(backup_databases=["app", "scratch"], exclude_databases=["scratch"])
+        assert _resolve_databases(None, cfg, self._adapter(["app", "scratch", "x"]))[0] == ["app"]
+
+    def test_explicit_db_overrides_config_but_not_cli_exclusion(self):
+        from fuelrod_backup.backup import _resolve_databases
+
+        cfg = self._cfg(exclude_databases=["scratch"])
+        assert _resolve_databases(["scratch"], cfg, self._adapter([]))[0] == ["scratch"]
+        cfg = self._cfg(exclude_databases_cli=["scratch"])
+        names, err = _resolve_databases(["app", "scratch"], cfg, self._adapter([]))
+        assert names == ["app"] and err is None
+        names, err = _resolve_databases(["scratch"], cfg, self._adapter([]))
+        assert names == [] and err
+
+    def test_excluding_everything_is_an_error(self):
+        from fuelrod_backup.backup import _resolve_databases
+
+        names, err = _resolve_databases(None, self._cfg(exclude_databases=["a"]), self._adapter(["a"]))
+        assert names == [] and "excluded" in err
+
+    def test_per_engine_keys_are_loaded(self, tmp_path, clean_env, no_config_console):
+        from fuelrod_backup.config import load_config
+
+        f = tmp_path / ".backup"
+        f.write_text(
+            'DB_PASSWORD=x\nDB_TYPE=postgres\nBACKUP_EXCLUDE_DATABASES=["a"]\nMY_BACKUP_EXCLUDE_DATABASES=["b"]\n',
+            encoding="utf-8",
+        )
+        assert load_config(f).exclude_databases == ["a"]
+        assert load_config(f, db_type_override="mariadb").exclude_databases == ["b"]
+
+
+class TestPerDatabaseSchemas:
+    def test_parse_schema_map(self):
+        from fuelrod_backup.config import parse_schema_map
+
+        assert parse_schema_map("") == {}
+        assert parse_schema_map('{"app":["public","public"],"crm":["sales"]}') == {"app": ["public"], "crm": ["sales"]}
+        for bad in ('["x"]', '{"app":"public"}', "{bad"):
+            with pytest.raises(ValueError):
+                parse_schema_map(bad)
+
+    def test_each_database_uses_its_own_schemas(self):
+        from unittest.mock import MagicMock
+
+        from fuelrod_backup.backup import tracked_signature
+        from fuelrod_backup.config import Config
+
+        cfg = Config()
+        cfg.incremental_schemas = ["shared"]
+        cfg.incremental_schema_map = {"app": ["public"]}
+        adapter = MagicMock()
+        adapter.table_change_signature.return_value = {"public.t": 1, "shared.s": 2, "sales.o": 3}
+        assert tracked_signature(adapter, "app", cfg) == {"public.t": 1}
+        assert tracked_signature(adapter, "other", cfg) == {"shared.s": 2}
+        cfg.incremental_schemas = []
+        assert tracked_signature(adapter, "other", cfg) == {"public.t": 1, "shared.s": 2, "sales.o": 3}
+
+    def test_init_asks_for_every_database(self, tmp_path, monkeypatch):
+        from types import SimpleNamespace
+
+        from fuelrod_backup import cli as cli_mod
+
+        class Ask:
+            def __init__(self, v):
+                self.v = v
+
+            def ask(self):
+                return self.v
+
+        asked = []
+        schemas = {"app": ["public", "audit"], "crm": ["sales", "hr"]}
+        picks = {"app": ["public"], "crm": ["sales", "hr"]}
+
+        def checkbox(message, choices):
+            name = message.split(":")[0]
+            asked.append(name)
+            return Ask(picks[name])
+
+        out = tmp_path / ".backup"
+        out.write_text(
+            'DB_PASSWORD=x\nINCREMENTAL=true\nINCREMENTAL_DATABASES=["app","crm"]\nINCREMENTAL_SCHEMAS=["old"]\n',
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(
+            "fuelrod_backup.adapters.get_adapter",
+            lambda c: SimpleNamespace(
+                check_connection=lambda: None, list_databases=lambda: ["app", "crm"],
+                get_user_schemas=lambda db: schemas[db],
+            ),
+        )
+        q = SimpleNamespace(checkbox=checkbox, Choice=lambda title, checked=False, value=None: title, text=None)
+        cli_mod._configure_incremental_schemas(q, out, "postgres")
+        text = out.read_text(encoding="utf-8")
+        assert asked == ["app", "crm"]
+        assert 'INCREMENTAL_DB_SCHEMAS={"app":["public"],"crm":["sales","hr"]}' in text
+        assert "INCREMENTAL_SCHEMAS=" not in text

@@ -29,6 +29,7 @@ def _proc(stdout: str = "", stderr: str = "", code: int = 0):
 
 def _cfg(tmp_path) -> Config:
     cfg = Config()
+    cfg.pull_latest = 0  # these tests cover every file; the default is the newest backup only
     cfg.base_dir = str(tmp_path / "local")
     return cfg
 
@@ -396,6 +397,8 @@ def test_pull_delete_settings_load_from_config():
     from fuelrod_backup.config import _load_pull
 
     cfg = Config()
+
+    cfg.pull_latest = 0  # these tests cover every file; the default is the newest backup only
     values = {"PULL_DELETE_REMOTE": "true", "PULL_KEEP_REMOTE": "3"}
     _load_pull(cfg, lambda key, default="": values.get(key, default))
     assert cfg.pull_delete_remote is True and cfg.pull_keep_remote == 3
@@ -488,3 +491,90 @@ class TestPullPicker:
         files = [pull.RemoteFile("app_1.dump", 1, 0), pull.RemoteFile("app_2.dump", 1, 0)]
         chosen, _ = pull._wanted(files, ctx, "postgres/app")
         assert [f.path for f in chosen] == ["app_2.dump"]
+
+
+class TestPullDefaultsToTheNewestBackup:
+    def test_default_config_pulls_one_backup_per_database(self, rclone, tmp_path):
+        cfg = Config()
+        cfg.base_dir = str(tmp_path / "local")
+        assert cfg.pull_latest == 1
+        run_pull(cfg, remote="s3:bucket/backups")
+        fetched = sorted(p for _s, _d, listing in rclone.copies for p in listing)
+        assert fetched == ["app_3.dump", "bill_1.dump", "shop_1.sql"]
+
+    def test_latest_zero_pulls_everything(self, rclone, tmp_path):
+        assert _pull(tmp_path, latest=0) == 0
+        assert len(sorted(p for _s, _d, listing in rclone.copies for p in listing)) == 5
+
+    def test_incremental_database_comes_with_its_whole_chain(self):
+        from fuelrod_backup.quota import RemoteFile
+        from fuelrod_backup.storage import select_latest
+
+        now = time.time()
+        files = [
+            RemoteFile("app/app_1.dump", 9, now - 9 * DAY),
+            RemoteFile("app/app_2.dump", 9, now - 5 * DAY),
+            RemoteFile("app/app_2_inc.dump", 1, now - 4 * DAY),
+            RemoteFile("app/app_3_inc.dump", 1, now - 3 * DAY),
+            RemoteFile("app/app_4_inc.dump", 1, now - 1 * DAY),
+            RemoteFile("shop/shop_1.sql", 5, now - 2 * DAY),
+            RemoteFile("shop/shop_2.sql", 5, now - 1 * DAY),
+        ]
+        kept = sorted(f.path for f in select_latest(files, 1))
+        assert kept == [
+            "app/app_2.dump", "app/app_2_inc.dump", "app/app_3_inc.dump", "app/app_4_inc.dump", "shop/shop_2.sql",
+        ]
+
+    def test_second_default_pull_stops_at_the_manifest(self, rclone, tmp_path):
+        from fuelrod_backup.manifest import fingerprint
+        from fuelrod_backup.quota import RemoteFile
+
+        rows = [
+            {"path": "postgres/app/app_3.dump", "size": 100, "mtime": int(time.time())},
+            {"path": "postgres/billing/bill_1.dump", "size": 50, "mtime": int(time.time())},
+        ]
+        fp = fingerprint(RemoteFile(r["path"], r["size"], r["mtime"]) for r in rows)
+        rclone.manifest = {"version": 1, "fingerprint": fp, "files": rows}
+        cfg = Config()
+        cfg.base_dir = str(tmp_path / "local")
+        assert run_pull(cfg, remote="s3:bucket/backups") == 0
+        first_copies, first_listings = len(rclone.copies), rclone.listings
+        assert first_copies >= 1
+        assert run_pull(cfg, remote="s3:bucket/backups") == 0
+        assert len(rclone.copies) == first_copies and rclone.listings == first_listings, "nothing listed or downloaded"
+
+
+class TestPullRefreshesTheLocalManifest:
+    def _cfg_manifest(self, tmp_path):
+        cfg = _cfg(tmp_path)
+        cfg.manifest = True
+        return cfg
+
+    def test_manifest_lists_new_and_already_downloaded_files(self, rclone, tmp_path):
+        from fuelrod_backup.manifest import read_local
+
+        cfg = self._cfg_manifest(tmp_path)
+        existing = tmp_path / "local" / "postgres" / "old" / "old_1.dump"
+        existing.parent.mkdir(parents=True)
+        existing.write_bytes(b"x" * 7)
+        run_pull(cfg, remote="s3:bucket/backups", latest=1)
+        paths = {f.path for f in read_local(tmp_path / "local") or []}
+        assert "postgres/old/old_1.dump" in paths, "a file that was already there stays listed"
+        assert {"postgres/app/app_3.dump", "postgres/billing/bill_1.dump", "mariadb/shop/shop_1.sql"} <= paths
+
+    def test_a_missing_manifest_is_created_even_when_nothing_is_new(self, rclone, tmp_path):
+        from fuelrod_backup.manifest import read_local
+
+        cfg = self._cfg_manifest(tmp_path)
+        run_pull(cfg, remote="s3:bucket/backups", latest=1)
+        (tmp_path / "local" / "manifest.json").unlink()
+        run_pull(cfg, remote="s3:bucket/backups", latest=1)
+        assert read_local(tmp_path / "local") is not None
+
+    def test_dry_run_and_manifest_off_write_nothing(self, rclone, tmp_path):
+        cfg = self._cfg_manifest(tmp_path)
+        run_pull(cfg, remote="s3:bucket/backups", dry_run=True)
+        assert not (tmp_path / "local").exists()
+        cfg.manifest = False
+        run_pull(cfg, remote="s3:bucket/backups", latest=1)
+        assert not (tmp_path / "local" / "manifest.json").exists()

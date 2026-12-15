@@ -283,6 +283,7 @@ class TestFocusedInitCommands:
             "INCREMENTAL": "init incremental", "INCREMENTAL_KEEP": "init incremental",
             "INCREMENTAL_DATABASES": "init incremental", "BACKUP_DATABASES": "init databases",
             "INCREMENTAL_SCHEMAS": "init incremental", "MYSQL_BINLOG_CMD": "init incremental",
+            "INCREMENTAL_DB_SCHEMAS": "init incremental", "BACKUP_EXCLUDE_DATABASES": "init databases",
             "RESTORE_DIRS": "init restore",
         }
         for key, command in dedicated.items():
