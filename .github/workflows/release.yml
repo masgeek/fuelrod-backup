@@ -34,7 +34,7 @@ jobs:
         id: app-token
         uses: actions/create-github-app-token@v3
         with:
-          app-id: ${{ vars.APP_ID }}
+          client-id: ${{ vars.APP_CLIENT_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
 
       - uses: actions/checkout@v7
@@ -42,6 +42,11 @@ jobs:
           # fetch-depth: 0 is required - the tag action needs full commit history
           # and all existing tags to compute the next semver bump correctly.
           fetch-depth: 0
+          # Always release from the tip of main, never from the commit the PR event pointed at.
+          # Release runs are serialised, so by the time a queued run starts, the run before it may
+          # already have pushed its version-bump commit; checking out the stale event commit made the
+          # bump collide with it (pyproject.toml conflict) and fail the job.
+          ref: main
           # App token allows the version-bump commit to push back to main without
           # violating branch protection. Requires the app to be granted
           # "bypass branch protection" under Settings -> Branches -> main rule.
@@ -50,26 +55,46 @@ jobs:
       - name: Fetch tags
         run: git fetch --tags
 
+      - name: Check for releasable changes
+        id: changes
+        # Two PRs merged back to back (e.g. a feature PR plus the auto-opened "Next release" PR) queue
+        # two runs. The second finds nothing new beyond the first release commit and must not cut an
+        # empty patch release.
+        run: |
+          last=$(git describe --tags --abbrev=0 2>/dev/null || true)
+          if [ -n "$last" ] && git diff --quiet "$last" HEAD -- . ':!pyproject.toml'; then
+            echo "Nothing to release since $last."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: actions/setup-python@v7
+        if: steps.changes.outputs.skip != 'true'
         with:
           python-version: "3.15"
 
       - name: Install Poetry
+        if: steps.changes.outputs.skip != 'true'
         uses: snok/install-poetry@v1
         with:
           virtualenvs-in-project: true
           version: 2.5.3
 
       - name: Install dependencies
+        if: steps.changes.outputs.skip != 'true'
         run: poetry install
 
       - name: Lint
+        if: steps.changes.outputs.skip != 'true'
         run: poetry run ruff check .
 
       - name: Test
+        if: steps.changes.outputs.skip != 'true'
         run: poetry run pytest -q
 
       - name: Generate tag
+        if: steps.changes.outputs.skip != 'true'
         id: tag_version
         uses: masgeek/github-tag-action@release
         with:
@@ -78,31 +103,29 @@ jobs:
           create_annotated_tag: true
 
       - name: Sync pyproject.toml version to tag
+        if: steps.changes.outputs.skip != 'true'
         # Keeps the version in pyproject.toml consistent with the Git tag so that
         # the published PyPI wheel and sdist carry the correct version string.
         run: poetry version ${{ steps.tag_version.outputs.new_tag }}
 
       - name: Commit version bump
+        if: steps.changes.outputs.skip != 'true'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          # Rebase on latest main before committing to avoid non-fast-forward push.
-          # pyproject.toml is only modified in the working tree at this point --
-          # stash it, rebase, pop, then stage. Staging before the stash is wrong
-          # because stash pop restores files as unstaged, leaving nothing to commit.
-          git stash push -m "version bump"
-          git pull --rebase origin main
-          git stash pop
-
           git add pyproject.toml
-
           git commit -m "chore: release ${{ steps.tag_version.outputs.new_tag }}"
+          # main was checked out at its tip and releases are serialised, so this is a fast-forward;
+          # the rebase only guards against someone pushing to main while this run was building.
+          git pull --rebase origin main
           git push origin HEAD:main
 
       - name: Build
+        if: steps.changes.outputs.skip != 'true'
         run: poetry build
 
       - name: Create GitHub Release
+        if: steps.changes.outputs.skip != 'true'
         uses: ncipollo/release-action@v1.21.0
         with:
           token: ${{ steps.app-token.outputs.token }}
@@ -114,6 +137,7 @@ jobs:
           allowUpdates: true
 
       - name: Publish to PyPI
+        if: steps.changes.outputs.skip != 'true'
         run: poetry publish
         env:
           POETRY_PYPI_TOKEN_PYPI: ${{ secrets.PYPI_API_TOKEN }}
