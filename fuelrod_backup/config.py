@@ -67,6 +67,9 @@ class Config:
     push_quota: str = ""           # PUSH_QUOTA — size limit for the remote backup path, e.g. 50G ("" = off)
     push_quota_target: int = 90    # PUSH_QUOTA_TARGET — prune down to this percent of the quota
     push_quota_keep: int = 1       # PUSH_QUOTA_KEEP — newest backups per database that are never pruned
+    wal_prune: bool = True          # WAL_PRUNE — prune WAL_ARCHIVE_DIR after PostgreSQL backups (needs a folder)
+    wal_archive_dir: str = ""       # WAL_ARCHIVE_DIR — where archive_command copies WAL segments
+    wal_keep_days: int = 7          # WAL_KEEP_DAYS — keep segments newer than this (0 = keep everything)
     push_skip_uploaded: bool = True  # PUSH_SKIP_UPLOADED — never re-send files the push ledger says already arrived
     push_skip_existing: bool = True  # PUSH_SKIP_EXISTING — rclone --ignore-existing: skip names the destination holds
     push_delete_local: bool = True # PUSH_DELETE_LOCAL — delete local files after a successful push (false = keep them)
@@ -405,6 +408,12 @@ def _load_pull(cfg: Config, get) -> None:
         cfg.pull_keep_remote = 0
     cfg.push_remote = get("PUSH_REMOTE", "").strip()
     cfg.push_delete_local = get("PUSH_DELETE_LOCAL", "true").strip().lower() not in ("false", "0", "no", "off")
+    cfg.wal_prune = get("WAL_PRUNE", "true").strip().lower() not in ("false", "0", "no", "off")
+    cfg.wal_archive_dir = get("WAL_ARCHIVE_DIR", "").strip()
+    try:
+        cfg.wal_keep_days = min(3650, max(0, int(get("WAL_KEEP_DAYS", "7"))))
+    except ValueError:
+        cfg.wal_keep_days = 7
     cfg.push_skip_uploaded = get("PUSH_SKIP_UPLOADED", "true").strip().lower() not in ("false", "0", "no", "off")
     cfg.push_skip_existing = get("PUSH_SKIP_EXISTING", "true").strip().lower() not in ("false", "0", "no", "off")
     cfg.push_quota = get("PUSH_QUOTA", "").strip()

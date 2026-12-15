@@ -94,6 +94,7 @@ fuelrod-backup verify    [OPTIONS]
 fuelrod-backup doctor     [OPTIONS]
 fuelrod-backup incremental check [OPTIONS]   # alias: inc check
 fuelrod-backup incremental scan  [OPTIONS]   # alias: inc scan
+fuelrod-backup wal-prune        [OPTIONS]   # prune the PostgreSQL WAL archive (WAL_ARCHIVE_DIR)
 fuelrod-backup migrate    [OPTIONS]
 fuelrod-backup n8n-backup  [OPTIONS]
 fuelrod-backup n8n-restore [OPTIONS]
@@ -480,6 +481,19 @@ are deleted, as long as the base reached a destination:
   times. Older readers ignore the extra field.
 
 Restoring still needs the base and increments on disk: `pull` them first.
+
+### Pruning the PostgreSQL WAL archive
+
+`fuelrod-backup wal-prune` (also run automatically after every PostgreSQL backup when `WAL_PRUNE=true`, the default)
+trims the folder your `archive_command` copies WAL segments into. Set it with `WAL_ARCHIVE_DIR` (`init storage` asks);
+until a folder is set nothing happens. Segments older than `WAL_KEEP_DAYS` (default 7, `0` = keep everything) are
+deleted, following the `pg_archivecleanup` rule: for each timeline everything *before* the oldest segment still wanted
+goes, and the newest segment is always kept. Compressed segments (`.gz`, `.lz4`, `.zst`, …) and the `.backup` labels
+of removed segments are handled; `.history`, `.partial`, other files and sub-folders are never touched, and it never
+touches the server's own `pg_wal`. The folder must be local and separate from `BASE_DIR`. `--dry-run` lists what would
+go, `--keep-days N` and `--dir PATH` override the settings, and a pruning problem is only a warning after a backup.
+Keep WAL for at least as long as your oldest physical base backup is needed: this tool's `pg_dump` backups do not
+use WAL, but point-in-time recovery from a `pg_basebackup` does.
 
 ### Not uploading the same files again
 

@@ -3600,6 +3600,56 @@ def pull_cmd(
         raise typer.Exit(code=code)
 
 
+@app.command("wal-prune")
+def wal_prune_cmd(
+        directory: Annotated[
+            Path | None,
+            typer.Option("--dir", help="WAL archive folder (default: WAL_ARCHIVE_DIR)."),
+        ] = None,
+        keep_days: Annotated[
+            int | None,
+            typer.Option("--keep-days", "-k", min=0, help="Keep segments newer than N days (default: WAL_KEEP_DAYS)."),
+        ] = None,
+        dry_run: Annotated[
+            bool,
+            typer.Option("--dry-run", "-d", help="List what would be removed; delete nothing."),
+        ] = False,
+        as_json: Annotated[bool, _JSON_OPT] = False,
+        config_file: Annotated[Path | None, _CONFIG_OPT] = None,
+) -> None:
+    """Prune a PostgreSQL WAL archive folder (it also runs after every PostgreSQL backup).
+
+    Removes WAL segments older than WAL_KEEP_DAYS from the folder archive_command writes to, keeping the newest
+    segment of every timeline. Only WAL file names are touched, never the server's pg_wal.
+    """
+    from .fileutil import human_size
+    from .wal import WalError, check_directory, prune
+
+    _enable_json(as_json)
+    cfg = load_config(config_file, db_type_override="postgres")
+    days = cfg.wal_keep_days if keep_days is None else keep_days
+    try:
+        folder = check_directory(directory or cfg.wal_archive_dir, cfg.base_dir)
+    except WalError as exc:
+        _fail(str(exc), EXIT_USAGE)
+    if days <= 0:
+        _fail("WAL_KEEP_DAYS is 0 (keep everything); pass --keep-days N to prune.", EXIT_USAGE)
+    plan = prune(folder, days, dry_run=dry_run)
+    if json_enabled():
+        emit({"command": "wal-prune", "dry_run": dry_run, **plan.to_dict()})
+        return
+    verb = "Would remove" if dry_run else "Removed"
+    console.print(
+        f"{verb} [bold]{len(plan.remove)}[/] WAL file(s) ({human_size(plan.freed)}) from {folder}; "
+        f"kept {plan.kept} segment(s) from the last {days} day(s)."
+    )
+    if dry_run:
+        for p in plan.remove[:20]:
+            console.print(f"  [dim]{p.name}[/]")
+        if len(plan.remove) > 20:
+            console.print(f"  [dim]… and {len(plan.remove) - 20} more[/]")
+
+
 @app.command("sync")
 def sync_cmd(
         remote: Annotated[

@@ -872,6 +872,24 @@ def _cleanup_old(base_dir: str, days: int, protect: set[str] | None = None) -> N
 #  Public entry point
 # ──────────────────────────────────────────────────────────────────────────────
 
+def _prune_wal(cfg: Config) -> None:
+    """PostgreSQL: trim the WAL archive after a backup. A problem here is a warning, never a failed backup."""
+    from .wal import WalError, prune_after_backup
+
+    try:
+        plan = prune_after_backup(cfg)
+    except (WalError, OSError) as exc:
+        warn(f"WAL pruning skipped: {exc}")
+        return
+    if plan and plan.remove and not json_enabled():
+        from .fileutil import human_size
+
+        console.print(
+            f"  [dim]WAL archive: removed {len(plan.remove)} segment file(s) "
+            f"({human_size(plan.freed)}), kept {plan.kept} from the last {plan.keep_days} day(s)[/]"
+        )
+
+
 def run_backup(cfg: Config, **kwargs) -> None:
     """Main backup workflow, serialised per engine by a run lock."""
     from .lock import LockError, run_lock
@@ -1010,6 +1028,7 @@ def _run_backup(
 
     _cleanup_cfg(cfg)
     _write_manifest(cfg)
+    _prune_wal(cfg)
 
     try:
         run_hook(cfg.hook_post_backup, "post_backup", hook_ctx)
