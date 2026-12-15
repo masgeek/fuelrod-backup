@@ -223,6 +223,32 @@ def in_section(name: str) -> list[Setting]:
     return [s for s in SETTINGS if s.group == name]
 
 
+# One focused `init <name>` command per feature area: (title, setting keys). Settings that belong to
+# a dedicated interactive flow (init databases / incremental / push / pull / sync) are not repeated here.
+INIT_COMMANDS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "connection": ("Database connection and client tools", (
+        "DB_TYPE", "DB_USERNAME", "DB_PASSWORD", "DB_HOST", "DB_PORT", "USE_DOCKER", "SERVICE",
+        "CONNECTION_TIMEOUT", "MSSQL_BACKUP_DIR",
+        "PG_DUMP_CMD", "PG_RESTORE_CMD", "PSQL_CMD", "MYSQL_DUMP_CMD", "MYSQL_CMD", "MYSQL_BINLOG_CMD",
+    )),
+    "storage": ("Backup folder, compression and retention", (
+        "BASE_DIR", "COMPRESS_FILE", "MANIFEST", "KEEP_DAYS", "KEEP_LAST", "RETENTION",
+    )),
+    "backup": ("Backup hooks and size warning", ("SIZE_WARN_RATIO", "PRE_BACKUP_HOOK", "POST_BACKUP_HOOK")),
+    "encryption": ("Encryption at rest", tuple(s.key for s in SETTINGS if s.group == "encryption")),
+    "notifications": ("Notifications", tuple(s.key for s in SETTINGS if s.group == "notifications")),
+    "quota": ("Remote quota", tuple(s.key for s in SETTINGS if s.group == "quota")),
+    "monitoring": ("Monitoring (Cronitor)", tuple(s.key for s in SETTINGS if s.group == "monitoring")),
+    "n8n": ("n8n volume backup", tuple(s.key for s in SETTINGS if s.group == "n8n")),
+    "rclone": ("rclone executable", tuple(s.key for s in SETTINGS if s.group == "rclone")),
+}
+# Commands that ask about a destination first and then these extra tuning settings.
+INIT_EXTRAS: dict[str, tuple[str, ...]] = {
+    "push": tuple(s.key for s in SETTINGS if s.group == "push"),
+    "pull": tuple(s.key for s in SETTINGS if s.group == "pull"),
+}
+
+
 def _is_set(value: str | None, expected: str) -> bool:
     if expected == "*":
         return bool((value or "").strip())
