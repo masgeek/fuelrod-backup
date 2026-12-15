@@ -545,7 +545,7 @@ class TestIncrementalDatabaseSelection:
 
 class TestIncrementalDatabaseCli:
     def test_incremental_db_option_enables_exactly_those_databases(self):
-        from fuelrod_backup.cli import _apply_incremental_dbs
+        from fuelrod_backup.commands.backup_restore import _apply_incremental_dbs
 
         cfg = Config()
         _apply_incremental_dbs(cfg, [])
@@ -1615,7 +1615,7 @@ class TestIncrementalSchemas:
         assert changed_here.dumped == ["fuelrod.a"]
 
     def test_config_and_cli_flag(self, tmp_path, monkeypatch, clean_env, no_config_console):
-        from fuelrod_backup.cli import _apply_incremental_dbs
+        from fuelrod_backup.commands.backup_restore import _apply_incremental_dbs
         from fuelrod_backup.config import Config, load_config
 
         f = tmp_path / ".backup"
@@ -1992,7 +1992,7 @@ class TestReplaceRecentBackups:
     def test_cli_flags(self):
         from types import SimpleNamespace
 
-        from fuelrod_backup.cli import _apply_replace_window
+        from fuelrod_backup.commands.backup_restore import _apply_replace_window
 
         cfg = SimpleNamespace(replace_window=0)
         _apply_replace_window(cfg, None, None)
