@@ -1457,12 +1457,19 @@ def _print_incremental_check(results: list[dict]) -> None:
         if not result["databases"]:
             continue
         table = Table(show_header=True, header_style="bold")
-        for col in ("Database", "Status", "Next run", "Detail"):
+        for col in ("Database", "Incremental", "Status", "Next run", "Detail"):
             table.add_column(col)
         for d in result["databases"]:
             color = style.get(d["status"], "white")
-            table.add_row(d["database"], f"[{color}]{d['status']}[/]", d["next_run"], d["detail"])
+            mark = "[green]● applied[/]" if d["applied"] else "[dim]○ not applied[/]"
+            table.add_row(d["database"], mark, f"[{color}]{d['status']}[/]", d["next_run"], d["detail"])
         console.print(table)
+        applied = [d["database"] for d in result["databases"] if d["applied"]]
+        scope = "from INCREMENTAL_DATABASES" if result["listed"] else "INCREMENTAL_DATABASES is empty: every database"
+        console.print(
+            f"  Incremental is applied to {len(applied)} of {len(result['databases'])} database(s)"
+            + (f" ({scope}): {', '.join(applied)}" if applied else "") + "."
+        )
 
 
 @app.command("verify")

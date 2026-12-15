@@ -27,10 +27,16 @@ class DbReadiness:
     chain_depth: int | None = None
     hints: list[str] = field(default_factory=list)
 
+    @property
+    def applied(self) -> bool:
+        """Incremental backups are switched on for this database (whatever state its chain is in)."""
+        return self.status not in (EXCLUDED, DISABLED)
+
     def as_dict(self) -> dict:
         return {
-            "database": self.database, "status": self.status, "next_run": self.next_run, "detail": self.detail,
-            "base": self.base, "chain_depth": self.chain_depth, "hints": self.hints,
+            "database": self.database, "applied": self.applied, "status": self.status,
+            "next_run": self.next_run, "detail": self.detail, "base": self.base,
+            "chain_depth": self.chain_depth, "hints": self.hints,
         }
 
 
@@ -140,6 +146,7 @@ def check_engine(cfg: Config, adapter: DbAdapter, databases: list[str]) -> dict:
         "engine": cfg.db_type.value,
         "supported": adapter.supports_incremental,
         "enabled": cfg.incremental,
+        "listed": list(cfg.incremental_databases),  # empty = every database
         "prerequisites": prereqs,
         "databases": [r.as_dict() for r in rows],
     }
