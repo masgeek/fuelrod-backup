@@ -285,7 +285,7 @@ class TestScheduleCommand:
 
         def configs(engines):
             monkeypatch.setattr(
-                cli_mod, "load_all_configs",
+                "fuelrod_backup.commands.schedule.load_all_configs",
                 lambda config_file=None: [SimpleNamespace(db_type=SimpleNamespace(value=e)) for e in engines],
             )
 

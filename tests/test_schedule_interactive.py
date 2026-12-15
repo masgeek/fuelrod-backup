@@ -244,10 +244,10 @@ def wizard_env(monkeypatch):
     monkeypatch.setattr(sched, "remove_job", lambda job, engine=None, **kw: remove(job, engine, windows=False, **kw))
     monkeypatch.setattr(cli_mod.Path, "mkdir", lambda *a, **k: None)
     engines = ["postgres", "mariadb"]
-    monkeypatch.setattr(cli_mod, "load_all_configs",
+    monkeypatch.setattr("fuelrod_backup.commands.schedule.load_all_configs",
                         lambda cf=None: [SimpleNamespace(db_type=SimpleNamespace(value=e)) for e in engines])
     cfg = SimpleNamespace(cronitor_api_key="")
-    monkeypatch.setattr(cli_mod, "load_config", lambda *a, **k: cfg)
+    monkeypatch.setattr("fuelrod_backup.commands.schedule.load_config", lambda *a, **k: cfg)
     return SimpleNamespace(crontab=crontab, cfg=cfg)
 
 
