@@ -17,7 +17,7 @@ import subprocess
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from fnmatch import fnmatchcase
 from pathlib import Path
 
@@ -673,91 +673,103 @@ def _finish_pull(
     return EXIT_OK
 
 
-def run_pull(
-    cfg: Config,
-    *,
-    remote: str | None = None,
-    dest: str | Path | None = None,
-    engines: list[str] | None = None,
-    databases: list[str] | None = None,
-    include_patterns: list[str] | None = None,
-    since: int | None = None,
-    workers: int = 4,
-    transfers: int = 4,
-    checkers: int = 8,
-    bwlimit: str | None = None,
-    dry_run: bool = False,
-    overwrite: bool = False,
-    ignore_history: bool = False,
-    delete_remote: bool | None = None,
-    keep_remote: int | None = None,
-    verify: bool = False,
-    yes: bool = False,
-    use_manifest: bool = True,
-    exclude_patterns: list[str] | None = None,
-    latest: int | None = None,
-    streams: int | None = None,
-    pick: bool = False,
-) -> int:
+@dataclass
+class PullOptions:
+    """Every knob of one pull run; ``run_pull`` accepts them as keyword arguments."""
+
+    remote: str | None = None
+    dest: str | Path | None = None
+    engines: list[str] | None = None
+    databases: list[str] | None = None
+    include_patterns: list[str] | None = None
+    since: int | None = None
+    workers: int = 4
+    transfers: int = 4
+    checkers: int = 8
+    bwlimit: str | None = None
+    dry_run: bool = False
+    overwrite: bool = False
+    ignore_history: bool = False
+    delete_remote: bool | None = None
+    keep_remote: int | None = None
+    verify: bool = False
+    yes: bool = False
+    use_manifest: bool = True
+    exclude_patterns: list[str] | None = None
+    latest: int | None = None
+    streams: int | None = None
+    pick: bool = False
+
+
+def _with_config_defaults(cfg: Config, o: PullOptions) -> PullOptions:
+    """Fill the options the command line left open from the PULL_* settings."""
+    return replace(
+        o,
+        latest=cfg.pull_latest if o.latest is None else max(0, o.latest),
+        streams=cfg.pull_streams if o.streams is None else max(1, o.streams),
+        delete_remote=cfg.pull_delete_remote if o.delete_remote is None else o.delete_remote,
+        keep_remote=cfg.pull_keep_remote if o.keep_remote is None else max(0, o.keep_remote),
+        include_patterns=o.include_patterns or cfg.pull_include or None,
+    )
+
+
+def run_pull(cfg: Config, opts: PullOptions | None = None, **kwargs) -> int:
     """Download backups from *remote* into *dest* (default BASE_DIR). Returns a process exit code."""
-    target, destination = _resolve_pull_source(cfg, remote, dest, workers, transfers, checkers)
-    latest = cfg.pull_latest if latest is None else max(0, latest)
-    streams = cfg.pull_streams if streams is None else max(1, streams)
+    o = replace(opts or PullOptions(), **kwargs)
+    target, destination = _resolve_pull_source(cfg, o.remote, o.dest, o.workers, o.transfers, o.checkers)
+    o = _with_config_defaults(cfg, o)
 
     remote_path = target.location
     extra = provider_args(target.provider, cfg)
-    delete_remote = cfg.pull_delete_remote if delete_remote is None else delete_remote
-    keep_remote = cfg.pull_keep_remote if keep_remote is None else max(0, keep_remote)
-    if delete_remote and not dry_run and not yes:
+    if o.delete_remote and not o.dry_run and not o.yes:
         _die("Deleting server files after pulling needs confirmation: add --yes (or use --dry-run to preview).")
 
     key = history_key(remote_path, destination)
     history = PullHistory()
-    exclusions = _exclude_list(cfg, exclude_patterns)
-    include_patterns = include_patterns or cfg.pull_include or None
+    exclusions = _exclude_list(cfg, o.exclude_patterns)
 
     plan = _plan_pull(
         cfg, remote_path, destination, extra, history, key,
-        engines=engines, databases=databases, include_patterns=include_patterns, exclusions=exclusions,
-        since=since, latest=latest, pick=pick, overwrite=overwrite, ignore_history=ignore_history,
-        delete_remote=delete_remote, use_manifest=use_manifest,
+        engines=o.engines, databases=o.databases, include_patterns=o.include_patterns, exclusions=exclusions,
+        since=o.since, latest=o.latest, pick=o.pick, overwrite=o.overwrite, ignore_history=o.ignore_history,
+        delete_remote=o.delete_remote, use_manifest=o.use_manifest,
     )
     if plan.exit_code is not None:
         return plan.exit_code
 
-    if not dry_run:
+    if not o.dry_run:
         destination.mkdir(parents=True, exist_ok=True)
     ctx = PullContext(
         extra=extra,
         args=build_args(
-            cfg, target.provider, transfers=transfers, checkers=checkers, bwlimit=bwlimit, dry_run=dry_run,
-            streams=streams,
+            cfg, target.provider, transfers=o.transfers, checkers=o.checkers, bwlimit=o.bwlimit,
+            dry_run=o.dry_run, streams=o.streams,
         ),
-        include_patterns=list(include_patterns or []),
+        include_patterns=list(o.include_patterns or []),
         exclude_patterns=exclusions,
-        since=since,
-        overwrite=overwrite,
-        ignore_history=ignore_history,
+        since=o.since,
+        overwrite=o.overwrite,
+        ignore_history=o.ignore_history,
         history=history,
         history_key=key,
-        delete_remote=delete_remote,
-        keep_remote=keep_remote,
-        verify=verify,
-        dry_run=dry_run,
+        delete_remote=o.delete_remote,
+        keep_remote=o.keep_remote,
+        verify=o.verify,
+        dry_run=o.dry_run,
         latest=plan.latest,
         only=plan.only,
         chains=plan.chains,
     )
 
-    workers = min(workers, len(plan.jobs))
+    workers = min(o.workers, len(plan.jobs))
     if not json_enabled():
         _print_pull_banner(
-            remote_path, destination, len(plan.jobs), workers, transfers, streams, plan.latest, dry_run,
-            delete_remote, keep_remote,
+            remote_path, destination, len(plan.jobs), workers, o.transfers, o.streams, plan.latest, o.dry_run,
+            o.delete_remote, o.keep_remote,
         )
 
-    results = _run_jobs(plan.jobs, ctx, workers, delete_remote)
+    results = _run_jobs(plan.jobs, ctx, workers, o.delete_remote)
     return _finish_pull(
         cfg, results, plan, history, remote_path, destination, extra,
-        dry_run=dry_run, use_manifest=use_manifest, delete_remote=delete_remote,
+        dry_run=o.dry_run, use_manifest=o.use_manifest, delete_remote=o.delete_remote,
     )
