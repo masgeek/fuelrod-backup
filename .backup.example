@@ -35,7 +35,8 @@ CONNECTION_TIMEOUT=30
 # PUSH_TRANSFERS=4
 # PUSH_STREAMS=8
 
-# Pull speed: PULL_LATEST limits a pull to the newest N backups of each database (0 = all),
+# Pull speed: PULL_LATEST limits a pull to the newest N backups of each database (default 1; 0 = all;
+# a database backed up incrementally always comes with its whole chain),
 # PULL_TRANSFERS files are downloaded at once per database folder, and PULL_STREAMS connections
 # fetch each large file (rclone multi-thread download).
 # PULL_LATEST=1
@@ -157,6 +158,9 @@ MSSQL_BACKUP_DIR=/var/opt/mssql/backups
 # BACKUP_DATABASES=["app","crm"]
 # Lists are per engine: the plain key is for DB_TYPE, PG_ / MY_ / MS_ keys hold the other engines' lists.
 # PG_BACKUP_DATABASES=["app"]
+# PG_BACKUP_EXCLUDE_DATABASES=["scratch"]
+# MY_BACKUP_EXCLUDE_DATABASES=["test"]
+# MS_BACKUP_EXCLUDE_DATABASES=["tempdb_copy"]
 # MY_BACKUP_DATABASES=["crm"]
 # MS_BACKUP_DATABASES=["erp"]
 # PG_INCREMENTAL_DATABASES=["app"]
@@ -169,7 +173,11 @@ MSSQL_BACKUP_DIR=/var/opt/mssql/backups
 # INCREMENTAL_DATABASES=["app","crm"]
 # PostgreSQL: track only these schemas for increments (JSON list; blank = every schema). Tables in other
 # schemas are captured by each full backup, not by increments. `fuelrod-backup init incremental` maintains it.
+# Databases that are never backed up when no --db is given (per engine: PG_/MY_/MS_BACKUP_EXCLUDE_DATABASES):
+# BACKUP_EXCLUDE_DATABASES=["scratch","test"]
 # INCREMENTAL_SCHEMAS=["fuelrod"]
+# Per database instead of one list for all (wins over INCREMENTAL_SCHEMAS; `init incremental` asks per database):
+# INCREMENTAL_DB_SCHEMAS={"fuelrod":["fuelrod"],"crm":["sales","audit"]}
 
 # ── Encryption at rest ──────────────────────────────────────
 # ENCRYPT=false

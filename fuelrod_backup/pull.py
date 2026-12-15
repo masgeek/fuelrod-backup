@@ -412,6 +412,26 @@ def _exclude_list(cfg: Config, patterns: list[str] | None) -> list[str]:
     return merged
 
 
+def _refresh_local_manifest(cfg: Config, destination: Path, *, only_if_missing: bool = False) -> None:
+    """
+    Rewrite ``<destination>/manifest.json`` from what is on disk after a pull.
+
+    It is built from the whole local tree, so files that were already there (or pulled earlier) stay listed
+    and nothing is lost; the server's manifest is never copied over it (jobs only fetch files inside
+    ``<engine>/<database>`` folders).
+    """
+    from .manifest import read_local, write_local
+
+    if not cfg.manifest or not destination.is_dir():
+        return
+    if only_if_missing and read_local(destination) is not None:
+        return
+    try:
+        write_local(destination)
+    except OSError as exc:
+        warn(f"could not update manifest.json in {destination}: {exc}")
+
+
 def _nothing_new(remote_path: str, destination: Path, fp: str, count: int) -> int:
     """The server's manifest is unchanged since the last complete pull: finish without touching its folders."""
     if json_enabled():
@@ -531,11 +551,14 @@ def run_pull(
     found = read_remote(remote_path, extra) if use_manifest and not overwrite else None
     if pick:
         engines, databases, latest, only = _pick(remote_path, extra, found, engines, databases, latest)
-    unfiltered = not (engines or databases or include_patterns or exclusions or since is not None or latest or only)
+    # "Unfiltered" still allows --latest: the saved fingerprint is then kept per selection (see fp_key below).
+    unfiltered = not (engines or databases or include_patterns or exclusions or since is not None or only)
+    fp_key = f"{key}#latest={latest}" if latest else key
     if use_manifest and not overwrite:
         if found is not None:
             manifest_files, manifest_fp = found
-            if unfiltered and not ignore_history and not delete_remote and history.fingerprint(key) == manifest_fp:
+            if unfiltered and not ignore_history and not delete_remote and history.fingerprint(fp_key) == manifest_fp:
+                _refresh_local_manifest(cfg, destination, only_if_missing=True)
                 return _nothing_new(remote_path, destination, manifest_fp, len(manifest_files))
             jobs = jobs_from_manifest(
                 manifest_files, remote_path, destination, engines=engines, databases=databases,
@@ -617,6 +640,9 @@ def run_pull(
     total_deleted = sum(r.deleted for r in results)
     total_excluded = sum(r.excluded for r in results)
 
+    if not dry_run:
+        _refresh_local_manifest(cfg, destination)
+
     if not dry_run and use_manifest and manifest_fp is not None:
         if total_deleted:  # the server changed: publish a fresh manifest and remember that state instead
             try:
@@ -625,7 +651,7 @@ def run_pull(
                 warn(f"could not update the manifest on the server: {exc}")
                 manifest_fp = None
         # Only a complete, unfiltered run proves everything in the manifest has been handled.
-        history.set_fingerprint(key, manifest_fp if unfiltered and not failed else None)
+        history.set_fingerprint(fp_key, manifest_fp if unfiltered and not failed else None)
 
     if json_enabled():
         emit({
