@@ -83,6 +83,12 @@ def check_database(cfg: Config, adapter: DbAdapter, database: str, prerequisites
             changed = changed_tables(state.get("signature", {}), tracked_signature(adapter, database, cfg))
         except Exception as exc:  # noqa: BLE001 — report it, do not crash the whole check
             return DbReadiness(database, BLOCKED, "full", f"could not read table change counters: {exc}", **common)
+        if changed and depth >= cfg.incremental_keep:
+            return DbReadiness(
+                database, NEEDS_FULL, "full",
+                f"the chain is full ({depth}/{cfg.incremental_keep} increments): the next run starts a new one",
+                **common,
+            )
         if changed:
             return DbReadiness(
                 database, READY, f"increment of {len(changed)} table(s)",

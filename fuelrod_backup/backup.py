@@ -485,6 +485,12 @@ def _backup_one(
                         f"  [dim]-[/] {db} [dim]— no table changes since the last backup[/]"
                     )
                 return None
+            if _chain_depth(db_dir, base_name or "", state) >= cfg.incremental_keep:
+                # Each increment only holds what changed since the run before it, so none of them can be
+                # dropped without losing changes: the chain is capped and the next full backup replaces it.
+                state = None
+                base_name = None
+                tables = None
         elif (
             not base_name
             or _chain_depth(db_dir, base_name, state) >= cfg.incremental_keep
@@ -592,14 +598,21 @@ def _backup_one(
         if kind == "tables":
             signature = tracked_signature(adapter, db, cfg)
             if signature:
+                prior = (state or {}).get("chain_depth")
+                if not is_increment:
+                    depth = 0
+                elif isinstance(prior, int):
+                    depth = prior + 1
+                else:  # a chain recorded before depth was stored: count the increments on disk (this one included)
+                    depth = _chain_depth(db_dir, base_name or "")
                 _save_incremental_state(db_dir, {
                     "kind": "tables",
                     "base": base_name if is_increment else dump_file.name,
                     "timestamp": timestamp,
                     "tables": tables or [],
                     "signature": signature,
+                    "chain_depth": depth,
                 })
-                prune_incremental(db_dir, cfg.incremental_keep)
         elif is_increment:
             new_state = dict(state or {})
             new_state.update(state_extra)
