@@ -92,6 +92,7 @@ fuelrod-backup drop       [OPTIONS]
 fuelrod-backup create     [OPTIONS]
 fuelrod-backup verify    [OPTIONS]
 fuelrod-backup doctor     [OPTIONS]
+fuelrod-backup incremental-check [OPTIONS]
 fuelrod-backup migrate    [OPTIONS]
 fuelrod-backup n8n-backup  [OPTIONS]
 fuelrod-backup n8n-restore [OPTIONS]
@@ -252,6 +253,25 @@ fuelrod-backup restore -n -p fuelrod -d app --target-db app_restored --dry-run
 # Run it unattended (cron/CI)
 fuelrod-backup restore -n -p fuelrod -d app --target-db app_restored --yes
 ```
+
+### `incremental-check`
+
+Is a database ready for incremental backups? Per engine it checks the server prerequisites — PostgreSQL `track_counts`,
+MariaDB binary logging (`log_bin`) and `mysqlbinlog`, SQL Server (the `master` database cannot take differentials) — and
+per database the state of its backup chain: a base backup exists and is intact, the chain is not full
+(`INCREMENTAL_KEEP`), the base is still valid on the server (no newer SQL Server full backup, binary logs not purged),
+and what the next `backup` will do.
+
+| Status | Meaning |
+|---|---|
+| `ready` | next run writes an increment, or skips when nothing changed |
+| `needs-full` | fine, but the next run takes a full dump to start a new chain (reason shown) |
+| `blocked` | incremental cannot work, so every run is a full dump (fix the prerequisite) |
+| `excluded` / `disabled` | not in `INCREMENTAL_DATABASES`, or `INCREMENTAL=false` |
+
+Runs for every configured engine unless `--db-type` is given; `--db NAME` (repeatable) limits the databases, default
+`BACKUP_DATABASES` else all. Exit `3` when a database chosen for incremental backups is `blocked`; `--strict` also fails on
+`needs-full`. `--json` for machines.
 
 ### `doctor`
 

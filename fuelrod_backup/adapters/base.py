@@ -71,6 +71,17 @@ class DbAdapter(ABC):
 
     # ── incremental hooks (see incremental_kind) ──────────────────
 
+    def incremental_prerequisites(self) -> list[tuple[str, str, str]]:
+        """Server-wide requirements of the incremental strategy as ``(status, message, hint)`` rows.
+
+        *status* is ``ok`` or ``fail``; a ``fail`` means every run would fall back to a full dump.
+        """
+        return []
+
+    def incremental_blocker(self, dbname: str) -> str | None:
+        """Why *dbname* specifically can never take increments (a reason), or None when it can."""
+        return None
+
     def incremental_state_after_full(self, dbname: str, dump_file: Path) -> dict:
         """Engine state captured from a full dump (binlog coordinates, base LSN …)."""
         return {}
