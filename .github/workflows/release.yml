@@ -14,11 +14,13 @@ jobs:
   release:
     name: Tag → version → build → publish
     runs-on: ubuntu-latest
-    # Run only when a PR is actually merged into main, or on manual dispatch from main.
+    # Run only when a PR is actually merged into main (base branch checked explicitly), or on manual
+    # dispatch from main. Never from develop. The job also checks out and pushes to main only.
     # Prevents accidental releases from closed-but-not-merged PRs.
     if: |
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
-      (github.event.pull_request.merged == true)
+      (github.event_name == 'pull_request' && github.event.pull_request.merged == true &&
+       github.event.pull_request.base.ref == 'main')
     # Fixed group (not branch-scoped) so ALL release runs are serialised globally.
     # Two PRs merged in quick succession will queue, not race — the second run will
     # see the tag created by the first and compute the correct next version.
