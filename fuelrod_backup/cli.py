@@ -382,6 +382,38 @@ def _engine_cfgs(config_file: Path | None, db_type: str | None, use_docker: bool
     return cfgs
 
 
+@app.command("remotes")
+def remotes_cmd(
+        as_json: Annotated[bool, _JSON_OPT] = False,
+        config_file: Annotated[Path | None, _CONFIG_OPT] = None,
+) -> None:
+    """List the rclone remotes on this host, their type, and which settings use them."""
+    from .remotes import collect
+    from .storage import rclone_available, rclone_bin
+
+    _enable_json(as_json)
+    cfg = load_config(config_file)
+    remotes, source = collect(cfg, rclone_bin() if rclone_available() else None)
+    if json_enabled():
+        emit({"command": "remotes", "source": source, "count": len(remotes),
+              "remotes": [r.to_dict() for r in remotes]})
+        return
+    if not remotes:
+        console.print("[yellow]No rclone remotes configured. Run `rclone config` or `fuelrod-backup sync-init`.[/]")
+        return
+    from rich.table import Table
+
+    table = Table(show_header=True, header_style="bold", caption=f"source: {source}")
+    for col in ("Remote", "Type", "Used by"):
+        table.add_column(col, overflow="fold")
+    for r in remotes:
+        style = "red" if r.type == "missing" else None
+        table.add_row(f"{r.name}:", r.type, ", ".join(r.used_by) or "—", style=style)
+    console.print(table)
+    if any(r.type == "missing" for r in remotes):
+        console.print("[red]A setting points at a remote rclone does not know. Run `sync-init` or `rclone config`.[/]")
+
+
 @app.command("list")
 def list_cmd(
         engine: Annotated[
@@ -2522,7 +2554,10 @@ def sync_cmd(
         ] = None,
         list_remotes: Annotated[
             bool,
-            typer.Option("--list-remotes", help="List the rclone remotes configured on this host and exit."),
+            typer.Option(
+                "--list-remotes",
+                help="List the rclone remotes configured on this host and exit (see also `remotes`).",
+            ),
         ] = False,
         no_interactive: Annotated[
             bool,

@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -17,7 +18,7 @@ from .config import Config
 from .fileutil import human_size
 from .notify import EXIT_FAILURE, EXIT_OK, notify
 from .output import emit, json_enabled, register
-from .storage import rclone_bin
+from .storage import default_remote, parse_remote, provider_args, rclone_bin, run_rclone_process
 
 console = register(Console())
 
@@ -360,6 +361,66 @@ def check_rclone(cfg: Config, report: Report) -> None:
 
 
 
+def sync_destinations(cfg: Config) -> dict[str, list[str]]:
+    """Remote spec -> what uses it (``sync/push`` and ``pull``); a spec used twice is tested once."""
+    found: dict[str, list[str]] = {}
+    push = cfg.push_remote or default_remote(cfg)
+    if push:
+        found.setdefault(push, []).append("sync/push")
+    if cfg.pull_remote:
+        found.setdefault(cfg.pull_remote, []).append("pull")
+    return found
+
+
+def check_destinations(cfg: Config, report: Report, *, skip_connection: bool = False) -> None:
+    """Really reach each sync/push/pull destination: connect, authenticate and list its root."""
+    destinations = sync_destinations(cfg)
+    if not destinations:
+        report.add("Sync destinations", "skip", "none configured (REMOTE, S3_*, PUSH_REMOTE, PULL_REMOTE)")
+        return
+    if not shutil.which(rclone_bin()):
+        report.add("Sync destinations", "skip", "rclone not installed")
+        return
+    for spec, uses in destinations.items():
+        name = f"Destination {spec} ({', '.join(uses)})"
+        if skip_connection:
+            report.add(name, "skip", "connection tests skipped")
+            continue
+        try:
+            provider = parse_remote(spec).provider
+        except ValueError as exc:
+            report.add(name, "fail", str(exc))
+            continue
+        args = [
+            "lsd", spec,
+            "--contimeout", "10s", "--timeout", "20s", "--retries", "1", "--low-level-retries", "1",
+            *provider_args(provider, cfg),
+        ]
+        started = time.monotonic()
+        try:
+            result = run_rclone_process(args, 60)
+        except subprocess.TimeoutExpired:
+            report.add(name, "fail", "timed out after 60s", "Check the network, firewall and DNS from this host.")
+            continue
+        except OSError as exc:
+            report.add(name, "fail", f"could not run rclone: {exc}")
+            continue
+        took = f"{time.monotonic() - started:.1f}s"
+        if result.returncode == 0:
+            report.add(name, "ok", f"reachable ({took})")
+        elif result.returncode == 3:  # rclone: directory not found — the remote works, the path does not exist
+            if "pull" in uses:
+                report.add(name, "fail", "reachable, but the folder does not exist", "Nothing to pull from there.")
+            else:
+                report.add(name, "warn", f"reachable ({took}); folder does not exist yet", "Created on first sync.")
+        else:
+            lines = [ln for ln in result.stderr.decode(errors="replace").splitlines() if ln.strip()]
+            report.add(
+                name, "fail", (lines[-1] if lines else f"rclone exited {result.returncode}")[:200],
+                "Run `fuelrod-backup remotes` to see the configured remotes, or `rclone config reconnect <remote>:`.",
+            )
+
+
 def check_n8n_services(cfg: Config, report: Report) -> None:
     if not cfg.n8n_services:
         report.add("n8n services", "skip", "N8N_SERVICES is empty")
@@ -397,6 +458,7 @@ def run_doctor(cfg: Config, *, skip_connection: bool = False, collect: list | No
     check_incremental(cfg, report, skip_connection=skip_connection)
     check_encryption(cfg, report)
     check_rclone(cfg, report)
+    check_destinations(cfg, report, skip_connection=skip_connection)
     check_n8n_services(cfg, report)
 
     if json_enabled():
