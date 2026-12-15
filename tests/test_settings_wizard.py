@@ -261,6 +261,8 @@ class TestDocsStayInSync:
         }
         missing = sorted(n for n in names if f"fuelrod-backup {n}" not in readme)
         assert not missing, f"add {missing} to the CLI Commands list in README.md"
+        groups = {g.name for g in cli_mod.app.registered_groups if not g.hidden}
+        assert not sorted(n for n in groups if f"fuelrod-backup {n}" not in readme), "document every command group"
 
     def test_every_module_is_in_the_architecture_doc(self):
         doc = (ROOT / "docs" / "ARCHITECTURE.md").read_text(encoding="utf-8")
@@ -281,6 +283,7 @@ class TestFocusedInitCommands:
                 owners.setdefault(key, []).append(f"init {name}")
         dedicated = {  # asked by their own interactive flow rather than the generic per-feature loop
             "INCREMENTAL": "init incremental", "INCREMENTAL_KEEP": "init incremental",
+            "INCREMENTAL_MIN_SIZE": "init incremental",
             "INCREMENTAL_DATABASES": "init incremental", "BACKUP_DATABASES": "init databases",
             "INCREMENTAL_SCHEMAS": "init incremental", "MYSQL_BINLOG_CMD": "init incremental",
             "INCREMENTAL_DB_SCHEMAS": "init incremental", "BACKUP_EXCLUDE_DATABASES": "init databases",
