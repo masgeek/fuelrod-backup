@@ -25,7 +25,7 @@ from rich.panel import Panel
 from rich.table import Table
 
 from .config import Config
-from .fileutil import human_size
+from .fileutil import human_file_size
 from .notify import EXIT_FAILURE, EXIT_OK
 from .output import emit, error, json_enabled, register, warn
 
@@ -97,10 +97,6 @@ def _die(msg: str) -> None:
         sys.exit(EXIT_FAILURE)
     console.print(f"[bold red]ERROR:[/] {msg}")
     sys.exit(EXIT_FAILURE)
-
-
-def _human_size(path: Path) -> str:
-    return human_size(path.stat().st_size)
 
 
 def parse_remote(spec: str) -> Remote:
@@ -654,7 +650,7 @@ def _print_upload_table(base_dir: Path, files: list[Path], to_upload: list[Path]
     new = {id(f) for f in to_upload}
     for f in files:
         table.add_row(
-            str(f.relative_to(base_dir)), _human_size(f),
+            str(f.relative_to(base_dir)), human_file_size(f),
             "[green]new[/]" if id(f) in new else "[dim]already uploaded[/]",
         )
     console.print(table)

@@ -19,7 +19,7 @@ from .adapters import get_adapter
 from .adapters.base import DbAdapter
 from .config import Config
 from .crypto import CryptoError, decrypt_if_needed, is_encrypted
-from .fileutil import gunzip_to_temp, human_size
+from .fileutil import gunzip_to_temp, human_file_size
 from .notify import EXIT_ABORTED, EXIT_FAILURE, EXIT_OK, notify, report_delivery_errors
 from .output import emit, error, json_enabled, register
 from .pgdump_dir import unpacked
@@ -52,10 +52,6 @@ def _die(msg: str) -> None:
         sys.exit(EXIT_FAILURE)
     console.print(f"[bold red]ERROR:[/] {msg}")
     sys.exit(1)
-
-
-def _human_size(path: Path) -> str:
-    return human_size(path.stat().st_size)
 
 
 def _validate_resolved_path(resolved: Path, expected_base: Path) -> None:
@@ -317,7 +313,7 @@ def _step_select_file(db_dir: Path, database: str) -> Path:
     table.add_column("File", min_width=46)
     table.add_column("Size", justify="right")
     for i, f in enumerate(backups):
-        table.add_row(str(i), f.name, _human_size(f))
+        table.add_row(str(i), f.name, human_file_size(f))
     console.print(table)
 
     choices = [questionary.Choice(title=f.name, value=f) for f in backups]
@@ -1194,7 +1190,7 @@ def run_restore_noninteractive(
     console.print()
     console.print(Panel("[bold]RESTORE PLAN[/]", expand=False))
     console.print(f"  Engine      : [cyan]{cfg.db_type.value}[/]")
-    console.print(f"  Source file : [bold]{backup_file.name}[/]  ({_human_size(backup_file)})")
+    console.print(f"  Source file : [bold]{backup_file.name}[/]  ({human_file_size(backup_file)})")
     console.print(f"  Target DB   : [bold]{target_db}[/]")
     if adapter.supports_schemas:
         console.print(f"  Schemas     : {', '.join(selected_schemas) or 'all'}")
