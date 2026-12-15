@@ -920,7 +920,7 @@ class TestPerEngineLists:
         assert load_config(f).backup_databases == ["new"]
 
     def test_list_key_for_picks_the_right_form(self):
-        from fuelrod_backup.cli import _list_key_for
+        from fuelrod_backup.commands.config_files import _list_key_for
 
         assert _list_key_for("postgres", "BACKUP_DATABASES", {"DB_TYPE": "postgres"}) == "BACKUP_DATABASES"
         assert _list_key_for("mariadb", "BACKUP_DATABASES", {"DB_TYPE": "postgres"}) == "MY_BACKUP_DATABASES"
