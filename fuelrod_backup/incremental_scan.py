@@ -12,6 +12,7 @@ CANDIDATE = "candidate"        # big enough and verified: safe to switch on
 UNVERIFIED = "unverified"      # big enough, but incremental backups cannot work yet (reason given)
 BELOW = "below-threshold"      # no schema reaches the threshold
 UNSUPPORTED = "unsupported"    # this engine cannot report schema sizes
+SKIPPED = "skipped"            # verified, but the user ticked no schema for it
 
 
 @dataclass
@@ -30,6 +31,7 @@ class DbScan:
     status: str
     schemas: list[SchemaRow] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)
+    unit: str = "schema"  # "database" for engines whose increments cover the whole database (MariaDB, SQL Server)
 
     @property
     def candidates(self) -> list[str]:
@@ -41,13 +43,14 @@ class DbScan:
 
     def to_dict(self) -> dict:
         return {
-            "database": self.database, "status": self.status, "candidate_schemas": self.candidates,
+            "database": self.database, "status": self.status, "unit": self.unit, "candidate_schemas": self.candidates,
             "schemas": [s.to_dict() for s in self.schemas], "problems": self.problems,
         }
 
 
 def scan_database(
     cfg: Config, adapter: DbAdapter, database: str, min_bytes: int, prerequisites_ok: bool,
+    failed: list[str] | None = None,
 ) -> DbScan:
     """Size every schema of *database*; for the big ones, check that increments can really be taken."""
     if not adapter.supports_schema_sizes:
@@ -57,17 +60,22 @@ def scan_database(
     except Exception as exc:  # noqa: BLE001 — report it per database instead of aborting the whole scan
         return DbScan(database, UNVERIFIED, problems=[f"could not read schema sizes: {exc}"])
     rows = [SchemaRow(name, size, size >= min_bytes) for name, size in sizes.items()]
-    result = DbScan(database, BELOW, rows)
+    unit = "schema" if adapter.incremental_kind == "tables" else "database"
+    result = DbScan(database, BELOW, rows, unit=unit)
     if not result.candidates:
         return result
 
     problems: list[str] = []
     if not prerequisites_ok:
-        problems.append("a server prerequisite for incremental backups is missing (see the checks above)")
+        problems.append(
+            "; ".join(failed) if failed else "a server prerequisite for incremental backups is missing (see above)"
+        )
     blocker = adapter.incremental_blocker(database)
     if blocker:
         problems.append(blocker)
-    if not problems:
+    if not problems and unit == "database":
+        pass  # prerequisites (binary logging, differentials) are all there is to verify for a whole-database chain
+    elif not problems:
         try:
             wanted = set(result.candidates)
             tracked = [t for t in adapter.table_change_signature(database) if t.split(".", 1)[0] in wanted]
@@ -96,11 +104,12 @@ def scan_engine(cfg: Config, adapter: DbAdapter, databases: list[str], min_bytes
     else:
         ok = False
         prereqs.append({"status": "fail", "message": "this engine has no incremental backups", "hint": ""})
+    failed = [p["message"] for p in prereqs if p["status"] != "ok"]
     return {
         "engine": cfg.db_type.value,
         "min_size": min_bytes,
         "prerequisites": prereqs,
-        "databases": [scan_database(cfg, adapter, db, min_bytes, ok).to_dict() for db in databases],
+        "databases": [scan_database(cfg, adapter, db, min_bytes, ok, failed).to_dict() for db in databases],
     }
 
 
@@ -128,6 +137,8 @@ def plan_changes(results: list[dict], raw: dict[str, str], list_key) -> dict[str
             if entry["database"] not in names:
                 names.append(entry["database"])
             every = {s["schema"] for s in entry["schemas"]}
+            if entry.get("unit", "schema") != "schema":
+                continue  # the whole database is tracked: there is no schema list to record
             if set(entry["candidate_schemas"]) < every:
                 schema_map[entry["database"]] = list(entry["candidate_schemas"])
                 schema_changed = True

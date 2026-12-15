@@ -563,6 +563,14 @@ def load_config(config_file: Path | None = None, db_type_override: str | None = 
     else:
         try:
             cfg.db_type = DbType(_get("DB_TYPE", "postgres").lower())
+            if cfg.db_type.value in disabled_engines(raw):
+                from .output import error
+
+                error(
+                    f"{cfg.db_type.value} is disabled (DISABLED_ENGINES). Pass --db-type to use another engine, "
+                    "or remove it from DISABLED_ENGINES to enable it again."
+                )
+                raise SystemExit(2)
         except ValueError:
             cfg.db_type = DbType.POSTGRES
 
@@ -724,6 +732,26 @@ def _load_prefixed_config(
     return cfg
 
 
+def parse_disabled_engines(text: str) -> list[str]:
+    """``DISABLED_ENGINES`` -> engine names (postgres / mariadb / mssql); raises ValueError on anything else."""
+    names = [n.lower() for n in parse_db_list(text)]
+    unknown = [n for n in names if n not in _ENGINE_PREFIXES]
+    if unknown:
+        raise ValueError(f"unknown engine {', '.join(unknown)}; use postgres, mariadb or mssql")
+    return list(dict.fromkeys(names))
+
+
+def disabled_engines(raw: dict[str, str] | None = None) -> list[str]:
+    """Engines switched off with DISABLED_ENGINES (environment wins over the file); bad values disable nothing."""
+    if raw is None:
+        found = _find_config_file()
+        raw = _parse_env_file(found) if found and found.is_file() else {}
+    try:
+        return parse_disabled_engines(os.environ.get("DISABLED_ENGINES", raw.get("DISABLED_ENGINES", "")))
+    except ValueError:
+        return []
+
+
 def load_all_configs(config_file: Path | None = None) -> list[Config]:
     """Return one Config per engine that has prefixed keys in the config file.
 
@@ -746,11 +774,22 @@ def load_all_configs(config_file: Path | None = None) -> list[Config]:
         (config_file.parent / "db-backup") if config_file else (Path.cwd() / "db-backup")
     )
 
+    off = disabled_engines(raw)
     configs: list[Config] = []
+    skipped: list[str] = []
     for db_type_val, prefix in _ENGINE_PREFIXES.items():
         cfg = _load_prefixed_config(DbType(db_type_val), prefix, raw, config_file, fallback_base)
-        if cfg is not None:
-            configs.append(cfg)
+        if cfg is None:
+            continue
+        if db_type_val in off:
+            skipped.append(db_type_val)
+            continue
+        configs.append(cfg)
+    if skipped and not configs:
+        from .output import error
+
+        error(f"every configured engine is disabled (DISABLED_ENGINES: {', '.join(skipped)}); enable one to continue.")
+        raise SystemExit(2)
 
     if not configs:
         # No engine-prefixed keys found — behave like single-engine load_config
@@ -760,4 +799,6 @@ def load_all_configs(config_file: Path | None = None) -> list[Config]:
     _console.print(f"[dim]config:[/] {src}")
     engines = ", ".join(c.db_type.value for c in configs)
     _console.print(f"[dim]engines:[/] {engines}")
+    if skipped:
+        _console.print(f"[dim]disabled (DISABLED_ENGINES):[/] {', '.join(skipped)}")
     return configs

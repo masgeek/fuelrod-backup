@@ -49,6 +49,8 @@ CONNECTION_TIMEOUT=30
 
 # Engine: postgres | mariadb | mssql
 DB_TYPE=postgres
+# Switch engines off without deleting their settings (multi-engine runs skip them):
+# DISABLED_ENGINES=["mssql"]
 
 # Connection
 DB_USERNAME=postgres
@@ -172,7 +174,8 @@ MSSQL_BACKUP_DIR=/var/opt/mssql/backups
 # MY_INCREMENTAL_DATABASES=["crm"]
 # MS_INCREMENTAL_DATABASES=["erp"]
 # INCREMENTAL=false
-# Schemas this big are suggested for incremental backups by `incremental scan` (PostgreSQL):
+# Schemas (PostgreSQL) or databases (MariaDB, SQL Server) this big are suggested for incremental backups by
+# `incremental scan`:
 # INCREMENTAL_MIN_SIZE=400M
 # INCREMENTAL_KEEP=5
 # Limit incremental backups to these databases (JSON list; blank = every database).
