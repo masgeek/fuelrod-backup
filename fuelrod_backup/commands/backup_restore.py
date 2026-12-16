@@ -245,6 +245,22 @@ def restore(
                 help="After restoring the chosen base dump, apply every newer _inc dump in order.",
             ),
         ] = False,
+        upto: Annotated[
+            str | None,
+            typer.Option(
+                "--incremental-upto",
+                help="Apply the chain only up to this increment (file name from the database folder) to restore "
+                     "to an earlier point; implies --incremental-chain. Without it, interactive restore asks.",
+            ),
+        ] = None,
+        only: Annotated[
+            bool,
+            typer.Option(
+                "--incremental-only",
+                help="Restore just the increment given as --file, on its own: no base, no earlier increments, "
+                     "nothing dropped. The target database must already exist (not available for SQL Server).",
+            ),
+        ] = False,
         force: Annotated[
             bool,
             typer.Option("--force", help="Restore even if the target database has active connections."),
@@ -315,6 +331,13 @@ def restore(
             _fail("--db is required with --no-interactive.", EXIT_USAGE)
     elif len(databases) > 1 and not no_interactive:
         _fail("Interactive restore handles one database at a time.", EXIT_USAGE)
+    if (upto or only) and len(databases) > 1:
+        _fail("--incremental-upto / --incremental-only name one file, so they work with a single --db.", EXIT_USAGE)
+    if only and (upto or chain):
+        _fail("--incremental-only restores one increment alone; drop --incremental-chain / --incremental-upto.",
+              EXIT_USAGE)
+    if only and no_interactive and not file_name:
+        _fail("--incremental-only needs --file naming the increment.", EXIT_USAGE)
 
     picked: dict[str, str] = {}
 
@@ -367,6 +390,8 @@ def restore(
         dry_run=dry_run,
         yes=yes,
         incremental_chain=chain,
+        incremental_upto=upto,
+        increment_only=only,
         force=force,
         safety_dump=safety_dump,
     )

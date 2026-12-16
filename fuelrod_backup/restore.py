@@ -502,15 +502,17 @@ def _step_restore_options_pg() -> tuple[list[str], list[str], int, bool]:
     return scope_args, clean_args, jobs, dry_run
 
 
-def _step_target_db(database: str, dry_run: bool, adapter: DbAdapter) -> str:
-    """Step 7: confirm target database, drop/recreate if needed."""
+def _step_target_db(database: str, dry_run: bool, adapter: DbAdapter, *, existing_only: bool = False) -> str:
+    """Step 7: confirm target database, drop/recreate if needed (``existing_only``: must exist, left untouched)."""
     _section("Step 7 — Target Database")
 
     target = questionary.text(
         "Restore into database name", default=database
     ).ask() or database
 
-    if not dry_run:
+    if existing_only:
+        _require_existing_target(adapter, target)
+    elif not dry_run:
         if adapter.db_exists(target):
             drop_it = questionary.select(
                 "Action",
@@ -530,6 +532,24 @@ def _step_target_db(database: str, dry_run: bool, adapter: DbAdapter) -> str:
 # ──────────────────────────────────────────────────────────────────────────────
 #  Execute restore (PostgreSQL-specific)
 # ──────────────────────────────────────────────────────────────────────────────
+
+def _require_existing_target(adapter: DbAdapter, target: str) -> None:
+    """A single increment is applied onto a database that already holds its base: it is never created or dropped."""
+    if not _target_exists(adapter, target):
+        _die(f"Database '{target}' does not exist. A single increment is applied onto an existing database; "
+             "restore its base (or use --incremental-upto) to create it.")
+
+
+def _check_single_increment(adapter: DbAdapter, backup_file: Path) -> None:
+    """Refuse what cannot be restored on its own: a non-increment file, or an engine whose increments need the base."""
+    if not _is_increment(backup_file):
+        _die(f"--incremental-only needs an increment file (…_inc.<ext>); {backup_file.name} is a full backup.")
+    if not adapter.supports_incremental:
+        _die(f"{adapter.__class__.__name__} has no incremental backups.")
+    if adapter.incremental_kind == "differential":
+        _die("A differential backup cannot be restored alone: SQL Server needs its base restored first "
+             "(use --incremental-upto to restore the base and this differential).")
+
 
 def _guard_target(
         cfg: Config,
@@ -737,12 +757,14 @@ def _perform_restore(
         interactive: bool = True,
         force: bool = False,
         safety_dump: bool = False,
+        increment_only: bool = False,
 ) -> None:
     """
     Run the engine-specific restore and print the post-restore report.
 
     *extra_files* are applied after the main dump, oldest first — used to layer
-    an incremental chain on top of its base.
+    an incremental chain on top of its base. With *increment_only*, *backup_file*
+    is an increment applied on its own onto the existing target (no base, nothing dropped).
     """
     _guard_target(cfg, adapter, target_db, interactive=interactive, force=force, safety_dump=safety_dump)
 
@@ -779,13 +801,16 @@ def _perform_restore(
                 if plan.jobs > 1:
                     incremental_args += ["-j", str(plan.jobs)]
 
-                schemas_to_ensure = plan.selected_schemas or _parse_schemas_from_toc(plan.toc)
-                if schemas_to_ensure:
-                    progress.update(task, description=f"[cyan]Ensuring {len(schemas_to_ensure)} schema(s)…[/]")
-                    adapter.ensure_schemas(target_db, schemas_to_ensure)
+                if increment_only:
+                    extra_files = [backup_file]  # applied below, onto what the database already holds
+                else:
+                    schemas_to_ensure = plan.selected_schemas or _parse_schemas_from_toc(plan.toc)
+                    if schemas_to_ensure:
+                        progress.update(task, description=f"[cyan]Ensuring {len(schemas_to_ensure)} schema(s)…[/]")
+                        adapter.ensure_schemas(target_db, schemas_to_ensure)
 
-                progress.update(task, description=f"[cyan]Running pg_restore ({backup_file.name})…[/]")
-                _execute_pg_restore_v2(backup_file, target_db, restore_args, cfg)
+                    progress.update(task, description=f"[cyan]Running pg_restore ({backup_file.name})…[/]")
+                    _execute_pg_restore_v2(backup_file, target_db, restore_args, cfg)
             elif extra_files:
                 # Engine-native chains (MSSQL differential, MariaDB binlog) are
                 # applied as a single unit, because the base may need to be left
@@ -812,7 +837,7 @@ def _perform_restore(
                     no_owner=no_owner,
                 )
 
-            if adapter.supports_toc and plan.schema_remap:
+            if adapter.supports_toc and plan.schema_remap and not increment_only:
                 for src, dst in plan.schema_remap.items():
                     progress.update(task, description=f"[cyan]Remapping {src} → {dst}…[/]")
                     try:
@@ -881,6 +906,8 @@ class RestoreOptions:
     dry_run: bool = False
     yes: bool = False
     incremental_chain: bool = False
+    incremental_upto: str | None = None  # stop the chain at this increment (implies incremental_chain)
+    increment_only: bool = False  # apply just the chosen increment onto the existing target database
     force: bool = False
     safety_dump: bool = False
 
@@ -1018,14 +1045,23 @@ def _run_restore(cfg: Config, o: RestoreOptions) -> None:
 
     # Step 4 — Select backup file from that folder only
     backup_file = _step_select_file(db_dir, database)
-    backup_file = _increment_base(backup_file)
+    picked = _is_increment(backup_file)
+    single = o.increment_only or bool(
+        picked and not (o.incremental_upto or o.incremental_chain) and _ask_alone(adapter)
+    )
+    chain: list[Path] = []
+    if single:
+        _check_single_increment(adapter, backup_file)
+    else:
+        backup_file = _increment_base(backup_file)
+        upto = o.incremental_upto or (picked.name if picked else None)
 
-    if o.incremental_chain:
-        _die("--incremental-chain requires --no-interactive (the base file must be explicit).")
-
-    # Resolve the chain from the artifact on disk, before decryption copies the
-    # base to a temporary directory away from its increments.
-    chain = _resolve_chain(backup_file, o.incremental_chain, adapter)
+        # Resolve the chain from the artifact on disk, before decryption copies the
+        # base to a temporary directory away from its increments.
+        if upto or o.incremental_chain:
+            chain = _resolve_chain(backup_file, True, adapter, upto)
+        else:
+            chain = _ask_chain(backup_file, adapter)
 
     if is_encrypted(backup_file):
         console.print(f"  [cyan]Encrypted[/] artifact — decrypting with {cfg.encrypt_tool}…")
@@ -1034,7 +1070,8 @@ def _run_restore(cfg: Config, o: RestoreOptions) -> None:
     plan = _analyse_interactively(adapter, backup_file, database)
 
     # Step 7 — Target database
-    target_db = _step_target_db(database, plan.dry_run, adapter)
+    target_db = _step_target_db(database, plan.dry_run, adapter, existing_only=single)
+    _guard_binlog_target(adapter, [backup_file] if single else chain, database, target_db)
     _print_restore_summary(cfg, adapter, backup_file, target_db, plan)
 
     if plan.dry_run:
@@ -1053,7 +1090,7 @@ def _run_restore(cfg: Config, o: RestoreOptions) -> None:
 
     _perform_restore(
         cfg, adapter, backup_file, target_db, plan,
-        extra_files=chain, interactive=True, safety_dump=o.safety_dump,
+        extra_files=chain, interactive=True, safety_dump=o.safety_dump, increment_only=single,
     )
 
 
@@ -1139,12 +1176,20 @@ def run_restore_noninteractive(cfg: Config, opts: RestoreOptions | None = None, 
         _die(f"Database directory not found: {db_dir}")
 
     backup_file = _resolve_backup_file(db_dir, o.database, o.file_name)
-    backup_file = _increment_base(backup_file)
+    picked = _is_increment(backup_file)
     target_db = o.target or o.database
-    # Resolve the chain from the artifact on disk: decryption copies the base to a
-    # temporary directory, away from the increments that sit next to the original.
-    chain = _resolve_chain(backup_file, o.incremental_chain, adapter)
-    _guard_binlog_target(adapter, chain, o.database, target_db)
+    single = o.increment_only
+    chain: list[Path] = []
+    if single:
+        _check_single_increment(adapter, backup_file)
+        _guard_binlog_target(adapter, [backup_file], o.database, target_db)
+    else:
+        backup_file = _increment_base(backup_file)
+        upto = o.incremental_upto or (picked.name if picked else None)
+        # Resolve the chain from the artifact on disk: decryption copies the base to a
+        # temporary directory, away from the increments that sit next to the original.
+        chain = _resolve_chain(backup_file, o.incremental_chain or bool(upto), adapter, upto)
+        _guard_binlog_target(adapter, chain, o.database, target_db)
     backup_file = _decrypt_for_restore(backup_file, cfg)
 
     plan = _derive_plan(adapter, backup_file, o)
@@ -1161,8 +1206,12 @@ def run_restore_noninteractive(cfg: Config, opts: RestoreOptions | None = None, 
         console.print(f"  Scope       : {o.scope}")
         console.print(f"  Drop first  : {'yes' if plan.clean_args else 'no'}")
         console.print(f"  No-owner    : {'yes' if o.no_owner else 'no'}")
-    console.print(f"  Increments : {len(chain) if chain else 'none'}")
-    console.print(f"  Drop target : {'yes' if _target_exists(adapter, target_db) else 'no (will be created)'}")
+    if single:
+        console.print("  Mode        : [bold]single increment[/] — applied onto the existing database, nothing dropped")
+        console.print(f"  Target DB   : {'exists' if _target_exists(adapter, target_db) else '[red]missing[/]'}")
+    else:
+        console.print(f"  Increments : {len(chain) if chain else 'none'}")
+        console.print(f"  Drop target : {'yes' if _target_exists(adapter, target_db) else 'no (will be created)'}")
     console.print()
 
     if o.dry_run:
@@ -1183,23 +1232,29 @@ def run_restore_noninteractive(cfg: Config, opts: RestoreOptions | None = None, 
             )
         return
 
-    _prepare_target_db(target_db, adapter, drop_existing=o.clean and o.scope != "data")
+    if single:
+        _require_existing_target(adapter, target_db)
+    else:
+        _prepare_target_db(target_db, adapter, drop_existing=o.clean and o.scope != "data")
 
     _perform_restore(
         cfg, adapter, backup_file, target_db, plan,
-        extra_files=chain, interactive=False, force=o.force, safety_dump=o.safety_dump,
+        extra_files=chain, interactive=False, force=o.force, safety_dump=o.safety_dump, increment_only=single,
     )
 
 
-def _resolve_chain(backup_file: Path, wanted: bool, adapter: DbAdapter) -> list[Path]:
-    """Incremental dumps to layer on top of *backup_file*, oldest first."""
-    if not wanted:
+def _resolve_chain(backup_file: Path, wanted: bool, adapter: DbAdapter, upto: str | None = None) -> list[Path]:
+    """Incremental dumps to layer on top of *backup_file*, oldest first (stopping at *upto* when given)."""
+    if not (wanted or upto):
         return []
     if not adapter.supports_incremental:
         _die(f"{adapter.__class__.__name__} has no incremental backups — dropping the flag.")
     from .backup import incremental_chain
 
-    chain = incremental_chain(backup_file.parent, backup_file, adapter.incremental_kind)
+    try:
+        chain = incremental_chain(backup_file.parent, backup_file, adapter.incremental_kind, upto)
+    except ValueError as exc:
+        _die(str(exc))
     if not chain:
         console.print("  [dim]No incremental dumps newer than this base — restoring the base only.[/]")
     else:
@@ -1229,6 +1284,50 @@ def _guard_binlog_target(
         )
 
 
+def _is_increment(backup_file: Path) -> Path | None:
+    """The file itself when it is an increment artifact (``_inc.<ext>``), else None."""
+    return backup_file if "_inc." in backup_file.name else None
+
+
+def _ask_alone(adapter: DbAdapter) -> bool:
+    """Interactive: an increment was picked — restore it alone, or its base plus the chain up to it?"""
+    if not adapter.supports_incremental or adapter.incremental_kind == "differential":
+        return False  # a differential is useless without its base
+    return bool(questionary.select(
+        "You picked an increment. How should it be restored?",
+        choices=[
+            questionary.Choice("Its base plus every increment up to it (point-in-time)", value=False),
+            questionary.Choice("This increment alone, onto the existing database", value=True),
+        ],
+    ).ask())
+
+
+def _ask_chain(backup_file: Path, adapter: DbAdapter) -> list[Path]:
+    """Interactive: offer the increments of *backup_file*'s chain and return the ones to apply (may be empty)."""
+    if not adapter.supports_incremental:
+        return []
+    from .backup import incremental_candidates
+
+    candidates = incremental_candidates(backup_file.parent, backup_file)
+    if not candidates:
+        return []
+    differential = adapter.incremental_kind == "differential"
+    choices = [questionary.Choice(title="Base only (no increments)", value=None)]
+    for i, inc in enumerate(candidates, 1):
+        title = f"{'Apply' if differential else 'Up to'} {inc.name}"
+        choices.append(questionary.Choice(
+            title=f"{title}  (newest)" if i == len(candidates) else f"{title}  ({i} of {len(candidates)})",
+            value=inc.name,
+        ))
+    answer = questionary.select(
+        f"{len(candidates)} increment(s) follow {backup_file.name}. Restore to which point?",
+        choices=choices, default=choices[-1],
+    ).ask()
+    if answer is None:
+        return []
+    return _resolve_chain(backup_file, True, adapter, answer)
+
+
 def _increment_base(backup_file: Path) -> Path:
     """Swap an increment artifact for the base backup its chain needs."""
     if "_inc." not in backup_file.name:
@@ -1239,7 +1338,7 @@ def _increment_base(backup_file: Path) -> Path:
     base = state.get("base") if state else None
     if not base or not (backup_file.parent / base).is_file():
         _die(f"{backup_file.name} is an increment and its base backup is missing.")
-    console.print(f"  [cyan]Increment selected[/] — restoring from its base [bold]{base}[/]")
+    console.print(f"  [cyan]Increment selected[/] — restoring its base [bold]{base}[/] and the chain up to it")
     return backup_file.parent / base
 
 
