@@ -21,8 +21,9 @@ from .adapters.base import DbAdapter
 from .config import Config
 from .crypto import CryptoError, decrypt_if_needed, is_encrypted
 from .fileutil import gunzip_to_temp, human_file_size
-from .notify import EXIT_ABORTED, EXIT_FAILURE, EXIT_OK, notify, report_delivery_errors
-from .output import emit, error, json_enabled, register
+from .notify import EXIT_ABORTED, EXIT_OK, notify, report_delivery_errors
+from .output import die as _die
+from .output import emit, json_enabled, register
 from .pgdump_dir import unpacked
 from .procenv import minimal_env
 
@@ -45,14 +46,6 @@ def _section(title: str) -> None:
     console.print()
     console.rule(f"[bold cyan]{title}[/]")
     console.print()
-
-
-def _die(msg: str) -> None:
-    if json_enabled():
-        error(msg)
-        sys.exit(EXIT_FAILURE)
-    console.print(f"[bold red]ERROR:[/] {msg}")
-    sys.exit(1)
 
 
 def _validate_resolved_path(resolved: Path, expected_base: Path) -> None:

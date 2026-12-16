@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import json
 import sys
-from typing import Any
+from typing import Any, NoReturn
+
+from rich.console import Console
 
 _consoles: list[Any] = []
 _json_mode = False
@@ -77,3 +79,19 @@ def error(message: str) -> None:
     keeps stdout reserved for the single JSON document.
     """
     print(f"ERROR: {message}", file=sys.stderr)
+
+
+def die(message: str) -> NoReturn:
+    """
+    Report a fatal message and exit with the failure code (1).
+
+    Human mode prints a red ERROR line on a Rich console; JSON mode writes to stderr only.
+    """
+    if _json_mode:
+        error(message)
+    else:
+        _error_console.print(f"[bold red]ERROR:[/] {message}")
+    sys.exit(1)
+
+
+_error_console = register(Console())
