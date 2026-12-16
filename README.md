@@ -802,7 +802,10 @@ folder (`pull-history.json`). So if `push` (or you) removes the local copy, the 
   inside it, and optionally test the connection (`init pull` also accepts a local or network folder). They write `PULL_REMOTE` / `PUSH_REMOTE` to your config file,
   and `init` offers to run them at the end.
 - `--rclone PATH` / `RCLONE_CMD` (config) — rclone executable to use when it is not on `PATH`, e.g. `D:/tools/rclone.exe`.
-- `--dest PATH` — local destination (default: `BASE_DIR`)
+- `--dest PATH` — local destination (default: `BASE_DIR`). On a terminal, when `RESTORE_DIRS` lists other local folders
+  and `--dest` is not given, `pull` asks which known folder to fill (or "Another folder…"); rclone remotes are not
+  offered. After a pull into a folder `restore` does not know yet it offers to add it to `RESTORE_DIRS`, so `restore`
+  and `purge` list it from then on. Scripts, `--json` and `--dry-run` are never asked.
 - `--engine, -e` / `--db, -d` — repeatable; only pull these engine / database folders
 - `--include, -i GLOB` — repeatable; rclone glob to include, e.g. `*.dump.gz`
 - `--exclude, -x GLOB` — repeatable; files that are never downloaded. A glob may match the file name (`*_inc.*`,
