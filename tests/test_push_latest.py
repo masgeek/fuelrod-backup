@@ -94,6 +94,36 @@ class TestSelectLatest:
         assert select_latest(files, 0) == files
 
 
+class TestN8nArchives:
+    """n8n volume snapshots (.tar.gz in n8n/<service>/<date>/) used to vanish from every 'newest N' push."""
+
+    def test_snapshots_are_kept_and_counted_per_service_not_per_day(self, tmp_path):
+        svc = tmp_path / "n8n" / "n8n"
+        files = [
+            _make(svc / "2026-12-13", "n8n_hot_backup_20261213_020000.tar.gz", 3),
+            _make(svc / "2026-12-14", "n8n_hot_backup_20261214_020000.tar.gz", 2),
+            _make(svc / "2026-12-15", "n8n_hot_backup_20261215_020000.tar.gz", 1),
+        ]
+        assert _names(select_latest(files, 1)) == ["n8n_hot_backup_20261215_020000.tar.gz"]
+        assert len(select_latest(files, 2)) == 2
+
+    def test_each_service_keeps_its_own_newest(self, tmp_path):
+        files = [
+            _make(tmp_path / "n8n" / "n8n" / "2026-12-15", "n8n_hot_backup_20261215_020000.tar.gz", 1),
+            _make(tmp_path / "n8n" / "redis" / "2026-12-15", "redis_hot_backup_20261215_020000.tar.gz", 1),
+        ]
+        assert _names(select_latest(files, 1)) == [f.name for f in sorted(files, key=lambda f: f.name)]
+
+
+    def test_remote_listings_are_grouped_the_same_way(self):
+        from fuelrod_backup.quota import RemoteFile
+
+        remote = [
+            RemoteFile(f"n8n/n8n/2026-12-{d}/n8n_hot_backup_202612{d}_020000.tar.gz", 1, float(d)) for d in (13, 14, 15)
+        ]
+        assert [f.path for f in select_latest(remote, 1)] == [remote[-1].path]
+
+
 class TestPushLatestUpload:
     def _setup(self, tmp_path, monkeypatch, **cfg_kw):
         base = tmp_path / "backups"
