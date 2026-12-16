@@ -226,7 +226,7 @@ def verify(
         from ..restoretest import run_restore_test
 
         cfg = _choose_cfg(config_file, engine or db_type, interactive=not as_json, loader=load_config)
-        code = run_restore_test(cfg, database=databases[0] if databases else None)
+        code = run_restore_test(cfg, database=list(databases) or None)
         if code:
             raise typer.Exit(code=code)
         return
@@ -239,7 +239,7 @@ def verify(
             here,
             engine=engine,
             project=project,
-            database=databases[0] if databases else None,
+            database=list(databases) or None,
             latest_only=latest,
             checksum=checksum,
             deep=deep,
