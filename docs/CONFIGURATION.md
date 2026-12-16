@@ -141,7 +141,7 @@ fails when it is out of date; regenerate it with `python -m fuelrod_backup.setti
 <!-- settings:end -->
 
 Value conventions: booleans are `true`/`false`; lists are `|` separated (`PULL_EXCLUDE`, `PUSH_REMOTE`) or space
-separated (`N8N_SERVICES`); `PUSH_REMOTE` / `PULL_REMOTE` accept rclone remotes (`name:path`) or, for push, local
+separated (`N8N_SERVICES`); `PUSH_REMOTE` / `PULL_REMOTE` accept rclone remotes (`name:path`) or local
 folders (`D:/OneDrive/Backups`).
 
 ## Engine-specific Variables

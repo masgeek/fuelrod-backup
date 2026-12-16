@@ -786,7 +786,7 @@ folder (`pull-history.json`). So if `push` (or you) removes the local copy, the 
 - `PULL_REMOTE` (config) — the remote to pull from by default, so a plain `pull` works (cron-friendly). Order:
   `--remote`, then `PULL_REMOTE`, then `REMOTE` / `S3_*`. `PUSH_REMOTE` is the same for `sync` / `push`.
 - `init pull` / `init push` — pick one of your configured rclone remotes (`rclone listremotes`), enter the path
-  inside it, and optionally test the connection. They write `PULL_REMOTE` / `PUSH_REMOTE` to your config file,
+  inside it, and optionally test the connection (`init pull` also accepts a local or network folder). They write `PULL_REMOTE` / `PUSH_REMOTE` to your config file,
   and `init` offers to run them at the end.
 - `--rclone PATH` / `RCLONE_CMD` (config) — rclone executable to use when it is not on `PATH`, e.g. `D:/tools/rclone.exe`.
 - `--dest PATH` — local destination (default: `BASE_DIR`)
