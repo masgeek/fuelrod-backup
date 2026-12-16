@@ -360,3 +360,127 @@ class TestForceFull:
         cfg.force_full = True
         row = plan_database("app", cfg, _adapter({}))
         assert row.action == FULL and "INCREMENTAL_DATABASES" in row.detail and "--full" not in row.detail
+
+
+
+class TestVerifyMissing:
+    """`verify --missing`: what is absent from the backups, judged from the files and the server's database list."""
+
+    def _cfg(self, tmp_path):
+        cfg = _cfg(tmp_path)
+        cfg.push_delete_local = False
+        return cfg
+
+    def _adapter(self, *dbs):
+        a = _adapter({})
+        a.list_databases.return_value = list(dbs)
+        return a
+
+    def _check(self, cfg, adapter, **kw):
+        from fuelrod_backup.completeness import check_engine
+
+        return check_engine(cfg, adapter, None, **kw)
+
+    def _findings(self, cfg, adapter, **kw):
+        found, _note = self._check(cfg, adapter, **kw)
+        return {(f.database, f.what): f for f in found}
+
+    def test_a_database_without_any_backup_is_reported(self, tmp_path):
+        cfg = self._cfg(tmp_path)
+        cfg.incremental = False
+        _backup_one("app", cfg, _adapter({}))
+        found = self._findings(cfg, self._adapter("app", "crm"))
+
+        assert ("crm", "no backup") in found and found[("crm", "no backup")].severity == "fail"
+        assert not [k for k in found if k[0] == "app" and k[1] == "no backup"]
+
+    def test_a_clean_backup_reports_nothing(self, tmp_path):
+        cfg = self._cfg(tmp_path)
+        cfg.incremental = False
+        _backup_one("app", cfg, _adapter({}))
+        assert self._check(cfg, self._adapter("app"))[0] == []
+
+    def test_excluded_and_unlisted_databases_are_not_expected(self, tmp_path):
+        cfg = self._cfg(tmp_path)
+        cfg.incremental = False
+        cfg.exclude_databases = ["scratch"]
+        cfg.backup_databases = ["app", "scratch"]
+        _backup_one("app", cfg, _adapter({}))
+        assert self._check(cfg, self._adapter("app", "scratch", "other"))[0] == []
+
+    def test_a_stale_backup_is_a_warning(self, tmp_path):
+        import time
+
+        cfg = self._cfg(tmp_path)
+        cfg.incremental = False
+        out = _backup_one("app", cfg, _adapter({}))
+        old = time.time() - 5 * 86400
+        os.utime(out, (old, old))
+        found = self._findings(cfg, self._adapter("app"))
+        assert found[("app", "stale")].severity == "warn" and "5d" in found[("app", "stale")].detail
+        assert ("app", "stale") not in self._findings(cfg, self._adapter("app"), max_age=0)
+
+    def test_a_missing_manifest_and_an_empty_file(self, tmp_path):
+        cfg = self._cfg(tmp_path)
+        cfg.incremental = False
+        out = _backup_one("app", cfg, _adapter({}))
+        next(out.parent.glob("manifest_*.txt")).unlink()
+        out.write_bytes(b"")
+        found = self._findings(cfg, self._adapter("app"))
+        assert found[("app", "manifest")].severity == "warn"
+        assert found[("app", "empty file")].severity == "fail"
+
+    def test_an_incremental_chain_missing_its_base_or_an_increment(self, tmp_path):
+        cfg, base, inc = TestForceFull()._chain(tmp_path)
+        cfg.push_delete_local = False
+        assert not [k for k in self._findings(cfg, self._adapter("app")) if k[1] in ("chain base", "increment")]
+
+        inc.unlink()
+        found = self._findings(cfg, self._adapter("app"))
+        assert found[("app", "increment")].severity == "fail" and ("app", "chain base") not in found
+
+        _backup_one("app", cfg, _adapter({"public.users": 10, "public.orders": 30}))  # a new increment on the base
+        base.unlink()
+        found = self._findings(cfg, self._adapter("app"))
+        assert found[("app", "chain base")].severity == "fail"
+
+        cfg.push_delete_local = True  # the files may simply have been moved to the destination
+        found = self._findings(cfg, self._adapter("app"))
+        assert found[("app", "chain base")].severity == "warn" and "pull" in found[("app", "chain base")].detail
+
+    def test_incremental_on_without_a_chain_is_a_warning(self, tmp_path):
+        cfg = self._cfg(tmp_path)
+        cfg.incremental = False
+        _backup_one("app", cfg, _adapter({}))
+        cfg.incremental = True
+        assert self._findings(cfg, self._adapter("app"))[("app", "chain state")].severity == "warn"
+
+    def test_an_unreachable_server_falls_back_to_the_folders(self, tmp_path):
+        cfg = self._cfg(tmp_path)
+        cfg.incremental = False
+        _backup_one("app", cfg, _adapter({}))
+        adapter = _adapter({})
+        adapter.list_databases.side_effect = RuntimeError("connection refused")
+        found, note = self._check(cfg, adapter)
+        assert found == [] and note and "connection refused" in note and "only the files" in note
+
+    def test_the_command_exit_codes(self, tmp_path, monkeypatch):
+        from typer.testing import CliRunner
+
+        from fuelrod_backup import cli
+
+        cfg = self._cfg(tmp_path)
+        cfg.incremental = False
+        _backup_one("app", cfg, _adapter({}))
+        monkeypatch.setattr("fuelrod_backup.commands.status._choose_cfg", lambda *a, **k: cfg)
+        adapters = {"dbs": ("app",)}
+        monkeypatch.setattr("fuelrod_backup.adapters.get_adapter", lambda c: self._adapter(*adapters["dbs"]))
+
+        ok = CliRunner().invoke(cli.app, ["verify", "--missing"])
+        assert ok.exit_code == 0 and "Nothing is missing" in ok.output.replace("\n", " "), ok.output
+
+        adapters["dbs"] = ("app", "crm")
+        bad = CliRunner().invoke(cli.app, ["verify", "--missing"])
+        assert bad.exit_code == 3 and "crm" in bad.output and "no backup" in bad.output
+
+        assert CliRunner().invoke(cli.app, ["verify", "--missing", "--max-age", "soon"]).exit_code == 2
