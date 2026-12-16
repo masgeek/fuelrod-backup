@@ -19,6 +19,7 @@ class DbAdapter(ABC):
       supports_roles    – engine has role/ownership semantics readable from dump (PG)
       supports_toc      – engine can read a table-of-contents from the dump (PG)
       supports_incremental – engine can take an incremental backup
+      supports_schema_sizes – schema_sizes() reports per-schema sizes (used to find incremental candidates)
       incremental_kind  – how it does so: "tables" (PG), "differential" (MSSQL),
                           "binlog" (MariaDB)
       dump_extension    – default file extension for dump files
@@ -31,6 +32,7 @@ class DbAdapter(ABC):
     supports_schema_create: bool = False
     supports_incremental: bool = False
     incremental_kind: str = ""
+    supports_schema_sizes: bool = False
     dump_extension: str = ".dump"
 
     # ──────────────────────────────────────────────────────────────
@@ -56,6 +58,10 @@ class DbAdapter(ABC):
     ) -> None:
         """Dump *dbname* to *out_file*."""
 
+    def dump_is_compressed(self) -> bool:
+        """True when the engine's own dump is already compressed, so gzip on top would only cost time."""
+        return False
+
     def table_change_signature(self, dbname: str) -> dict[str, int]:
         """Return {table: change_counter} for *dbname* (empty if unsupported)."""
         return {}
@@ -70,6 +76,17 @@ class DbAdapter(ABC):
         raise NotImplementedError(f"{type(self).__name__} does not support incremental dumps")
 
     # ── incremental hooks (see incremental_kind) ──────────────────
+
+    def incremental_prerequisites(self) -> list[tuple[str, str, str]]:
+        """Server-wide requirements of the incremental strategy as ``(status, message, hint)`` rows.
+
+        *status* is ``ok`` or ``fail``; a ``fail`` means every run would fall back to a full dump.
+        """
+        return []
+
+    def incremental_blocker(self, dbname: str) -> str | None:
+        """Why *dbname* specifically can never take increments (a reason), or None when it can."""
+        return None
 
     def incremental_state_after_full(self, dbname: str, dump_file: Path) -> dict:
         """Engine state captured from a full dump (binlog coordinates, base LSN …)."""
@@ -135,6 +152,10 @@ class DbAdapter(ABC):
 
     def get_table_count(self, dbname: str, schema: str | None = None) -> str:
         return "?"
+
+    def schema_sizes(self, dbname: str) -> dict[str, int]:
+        """Size in bytes of each user schema; engines without ``supports_schema_sizes`` return nothing."""
+        return {}
 
     def get_user_schemas(self, dbname: str) -> list[str]:
         return []

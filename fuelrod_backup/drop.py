@@ -13,8 +13,9 @@ from . import prompt as questionary
 from .adapters import get_adapter
 from .adapters.base import DbAdapter
 from .config import Config
-from .notify import EXIT_ABORTED, EXIT_FAILURE
-from .output import emit, error, json_enabled, register
+from .notify import EXIT_ABORTED
+from .output import die as _die
+from .output import emit, fail_step, json_enabled, register
 
 console = register(Console())
 
@@ -23,14 +24,6 @@ def _section(title: str) -> None:
     console.print()
     console.rule(f"[bold red]{title}[/]")
     console.print()
-
-
-def _die(msg: str) -> None:
-    if json_enabled():
-        error(msg)
-        sys.exit(EXIT_FAILURE)
-    console.print(f"[bold red]ERROR:[/] {msg}")
-    sys.exit(1)
 
 
 def _fmt(val: str) -> str:
@@ -266,8 +259,7 @@ def _drop_database(cfg: Config, adapter: DbAdapter) -> None:
                 total=1, completed=1,
             )
         except Exception as exc:
-            progress.update(task, description="[red]✗ Drop failed[/]", total=1, completed=1)
-            _die(f"Drop failed: {exc}")
+            fail_step(progress, task, "Drop failed", f"Drop failed: {exc}")
 
     console.print()
     console.print(Panel(f"[bold green]DATABASE '{db_name}' DROPPED[/]", expand=False))
@@ -354,8 +346,7 @@ def _drop_schema(cfg: Config, adapter: DbAdapter) -> None:
                 total=1, completed=1,
             )
         except Exception as exc:
-            progress.update(task, description="[red]✗ Drop failed[/]", total=1, completed=1)
-            _die(f"Drop failed: {exc}")
+            fail_step(progress, task, "Drop failed", f"Drop failed: {exc}")
 
     console.print()
     console.print(Panel(

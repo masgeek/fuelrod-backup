@@ -9,6 +9,19 @@ from ..runner import PgRunner
 from .base import DbAdapter
 
 
+def _table_pattern(qualified: str) -> str:
+    """
+    A ``schema.table`` name as a pg_dump ``-t`` pattern.
+
+    pg_dump matches a bare name only against the search path, so a table in another schema is
+    "not found" and the dump comes out empty. Each part is double-quoted so that case, dots and
+    the pattern characters ``*`` and ``?`` inside a name are taken literally.
+    """
+    schema, _, table = qualified.rpartition(".")
+    quote = lambda part: '"' + part.replace('"', '""') + '"'  # noqa: E731
+    return f"{quote(schema)}.{quote(table)}" if schema else quote(table)
+
+
 class PostgresAdapter(DbAdapter):
     supports_schemas: bool = True
     supports_roles: bool = True
@@ -16,6 +29,7 @@ class PostgresAdapter(DbAdapter):
     supports_schema_drop: bool = True
     supports_schema_create: bool = True
     supports_incremental: bool = True
+    supports_schema_sizes: bool = True
     incremental_kind: str = "tables"
     dump_extension: str = ".dump"
 
@@ -47,17 +61,58 @@ class PostgresAdapter(DbAdapter):
         restoring sequences, constraints, indexes, and ACLs.
         Schema selection is handled at restore time via pg_restore -n.
         """
-        base_args = [
+        connect = [
             "-U", self._cfg.user,
             "-h", self._cfg.host,
             "-p", str(self._cfg.port),
-            "-F", "c",
-            "-b",
-            dbname,
         ]
+        level = self._level_args()
+
+        jobs = self._cfg.pg_dump_jobs
+        if jobs > 1 and self._cfg.use_docker:
+            from ..output import warn
+
+            warn("PG_DUMP_JOBS needs host mode (a folder dump cannot stream out of `docker exec`); using one process.")
+            jobs = 1
+        if jobs > 1:
+            self._dump_parallel(dbname, out_file, connect + level, jobs)
+            return
 
         with out_file.open("wb") as f_out:
-            self._runner.pg_dump(*base_args, stdout=f_out.fileno())
+            self._runner.pg_dump(*connect, "-F", "c", "-b", *level, dbname, stdout=f_out.fileno())
+
+    def _level_args(self) -> list[str]:
+        level = self._cfg.pg_dump_level
+        return [] if level is None else ["-Z", str(level)]
+
+    def dump_is_compressed(self) -> bool:
+        """pg_dump compresses its own output unless told not to (-Z 0)."""
+        return self._cfg.pg_dump_level != 0
+
+    def _dump_parallel(self, dbname: str, out_file: Path, args: list[str], jobs: int) -> None:
+        """``pg_dump -F d -j N`` into a temporary folder next to *out_file*, then pack it into one file."""
+        import shutil
+        import tempfile
+
+        from ..pgdump_dir import pack
+
+        work = Path(tempfile.mkdtemp(prefix=f"{out_file.stem}_", suffix=".dumpdir", dir=out_file.parent))
+        try:
+            folder = work / "dump"  # pg_dump creates this itself and refuses an existing, non-empty one
+            self._runner.pg_dump(*args, "-F", "d", "-j", str(jobs), "-b", "-f", str(folder), dbname)
+            pack(folder, out_file)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+    def incremental_prerequisites(self) -> list[tuple[str, str, str]]:
+        """Changed-table detection reads pg_stat_user_tables, which only moves while track_counts is on."""
+        value = self._runner._query_one("SHOW track_counts").strip().lower()  # noqa: SLF001
+        if value == "on":
+            return [("ok", "track_counts is on (table change counters are collected)", "")]
+        return [(
+            "fail", f"track_counts is {value or 'unknown'}: table change counters are not collected",
+            "Set track_counts = on in postgresql.conf and reload the server.",
+        )]
 
     def table_change_signature(self, dbname: str) -> dict[str, int]:
         """
@@ -94,8 +149,9 @@ class PostgresAdapter(DbAdapter):
             "-b",
             dbname,
         ]
+        args += self._level_args()
         for table in tables:
-            args += ["-t", table]
+            args += ["-t", _table_pattern(table)]
 
         with out_file.open("wb") as f_out:
             self._runner.pg_dump(*args, stdout=f_out.fileno())
@@ -130,20 +186,28 @@ class PostgresAdapter(DbAdapter):
             "-v",
         ] + extra
 
+        from ..pgdump_dir import unpacked
+
+        def run(source: Path) -> None:
+            with unpacked(source) as readable:
+                if readable.is_dir():  # a parallel (directory-format) dump cannot be streamed through stdin
+                    self._runner.pg_restore(*base_args, str(readable))
+                else:
+                    with readable.open("rb") as f_in:
+                        self._runner.pg_restore(*base_args, stdin=f_in.fileno())
+
         if dump_file.suffix == ".gz":
             with tempfile.NamedTemporaryFile(suffix=".dump", delete=False) as tmp_file:
                 tmp = Path(tmp_file.name)
             try:
                 with gzip.open(dump_file, "rb") as gz_in, tmp.open("wb") as f_out:
                     shutil.copyfileobj(gz_in, f_out)
-                with tmp.open("rb") as f_in:
-                    self._runner.pg_restore(*base_args, stdin=f_in.fileno())
+                run(tmp)
             finally:
                 if tmp.exists():
                     tmp.unlink()
         else:
-            with dump_file.open("rb") as f_in:
-                self._runner.pg_restore(*base_args, stdin=f_in.fileno())
+            run(dump_file)
 
     # ── optional ───────────────────────────────────────────────────
 
@@ -152,6 +216,9 @@ class PostgresAdapter(DbAdapter):
 
     def get_user_schemas(self, dbname: str) -> list[str]:
         return self._runner.get_user_schemas(dbname)
+
+    def schema_sizes(self, dbname: str) -> dict[str, int]:
+        return self._runner.schema_sizes(dbname)
 
     def db_exists(self, dbname: str) -> bool:
         return self._runner.db_exists(dbname)

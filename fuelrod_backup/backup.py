@@ -10,6 +10,7 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
@@ -26,8 +27,9 @@ from .config import Config
 from .crypto import CryptoError, encrypt_file, validate_config
 from .fileutil import human_size
 from .lock import LockError, run_lock
-from .notify import EXIT_ABORTED, EXIT_FAILURE, EXIT_OK, notify, report_delivery_errors
-from .output import emit, error, json_enabled, register, warn
+from .notify import EXIT_ABORTED, EXIT_OK, notify, report_delivery_errors
+from .output import die as _die
+from .output import emit, json_enabled, register, warn
 
 console = register(Console())
 
@@ -61,14 +63,6 @@ def _section(title: str) -> None:
     console.print()
 
 
-def _die(msg: str) -> None:
-    if json_enabled():
-        error(msg)
-        sys.exit(EXIT_FAILURE)
-    console.print(f"[bold red]ERROR:[/] {msg}")
-    sys.exit(1)
-
-
 _SAFE_PATH_RE = re.compile(r"^[A-Za-z0-9_\- ]+$")
 
 # Sidecar written next to the dumps of a database when INCREMENTAL is enabled.
@@ -78,8 +72,13 @@ _STATE_FILE = ".incremental_state.json"
 _INCREMENT_SUFFIX = "_inc"
 
 
-def _load_incremental_state(db_dir: Path) -> dict | None:
-    """Read the incremental state sidecar, or None when absent/unreadable."""
+def _load_incremental_state(db_dir: Path, allow_pushed: bool = False) -> dict | None:
+    """
+    Read the incremental state sidecar, or None when absent/unreadable.
+
+    The recorded base must still exist locally. With *allow_pushed* it may instead be a file the push ledger says
+    reached a destination (the local copy was deleted after the push): taking the next increment needs only the state.
+    """
     path = db_dir / _STATE_FILE
     if not path.is_file():
         return None
@@ -94,15 +93,49 @@ def _load_incremental_state(db_dir: Path) -> dict | None:
         return None
     if kind != "tables" and "kind" not in state:
         return None
+    if kind == "tables" and any("." not in table for table in state["signature"]):
+        return None  # written before table names were schema-qualified: start a new chain
     # The recorded base must still exist, otherwise fall back to a full dump.
     base = state.get("base")
-    if not base or not (db_dir / base).is_file():
+    if not base:
         return None
+    if not (db_dir / base).is_file():
+        if not allow_pushed:
+            return None
+        from . import pushed
+
+        if not pushed.is_pushed(db_dir.parent.parent, f"{db_dir.parent.name}/{db_dir.name}/{base}"):
+            return None
     return state
 
 
 def _save_incremental_state(db_dir: Path, state: dict) -> None:
+    """Write the sidecar, stamping who wrote it and when, with a generation that grows on every write."""
+    import socket
+    import time
+
+    try:
+        previous = json.loads((db_dir / _STATE_FILE).read_text(encoding="utf-8"))
+        generation = int(previous.get("generation", 0) or 0) + 1
+    except (OSError, ValueError, AttributeError, TypeError):
+        generation = max(1, int(state.get("generation", 0) or 0) + 1)
+    state = {**state, "generation": generation, "host": socket.gethostname(), "updated": int(time.time())}
     (db_dir / _STATE_FILE).write_text(json.dumps(state, indent=2), encoding="utf-8")
+
+
+def tracked_signature(adapter, db: str, cfg: Config) -> dict[str, int]:
+    """
+    The per-table change counters of *db*, limited to INCREMENTAL_SCHEMAS when that is set.
+
+    Keys are ``schema.table``. A table outside the selected schemas is never reported as changed, so
+    increments leave it alone and only a full backup captures it.
+    """
+    signature = adapter.table_change_signature(db)
+    schemas = cfg.schemas_for(db)
+    if not schemas:
+        return signature
+    wanted = set(schemas)
+    return {name: count for name, count in signature.items() if name.split(".", 1)[0] in wanted}
 
 
 def changed_tables(previous: dict[str, int], current: dict[str, int]) -> list[str]:
@@ -185,7 +218,7 @@ def _protected_bases(backup_dir: Path) -> set[str]:
     if not backup_dir.is_dir():
         return protected
     for state_path in backup_dir.rglob(_STATE_FILE):
-        state = _load_incremental_state(state_path.parent)
+        state = _load_incremental_state(state_path.parent, allow_pushed=True)
         base = state.get("base") if state else None
         if base:
             protected.add(base)
@@ -198,16 +231,17 @@ def _active_chain_files(backup_dir: Path) -> set[str]:
     if not backup_dir.is_dir():
         return protected
     for state_path in backup_dir.rglob(_STATE_FILE):
-        state = _load_incremental_state(state_path.parent)
+        state = _load_incremental_state(state_path.parent, allow_pushed=True)
         if not state:
             continue
         base = state.get("base")
         if not base:
             continue
         protected.add(base)
+        protected.update(n for n in state.get("increments", []) if isinstance(n, str))
         base_path = state_path.parent / base
         if not base_path.is_file():
-            continue
+            continue  # the base is only on a destination: the state's own list names the increments
         base_mtime = base_path.stat().st_mtime
         for path in _increment_files(state_path.parent):
             if path.stat().st_mtime > base_mtime:
@@ -244,6 +278,54 @@ def incremental_chain(db_dir: Path, base_file: Path, kind: str = "tables") -> li
     if kind == "differential":
         return candidates[-1:]
     return candidates
+
+
+def _human_interval(seconds: int) -> str:
+    for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
+        if seconds % size == 0:
+            return f"{seconds // size}{unit}"
+    return f"{seconds}s"
+
+
+def _replaceable(
+    db_dir: Path, reference_mtime: float, window_seconds: int, protect: set[str], keep: Path | None = None,
+) -> list[Path]:
+    """
+    The earlier *full* backups of a database (and their manifests) made less than *window_seconds* before
+    *reference_mtime*. Increments and files of a live chain (*protect*) are never included.
+    """
+    if window_seconds <= 0 or not db_dir.is_dir():
+        return []
+    from .purge import _stamp
+
+    cutoff = reference_mtime - window_seconds
+    found: list[Path] = []
+    for old in db_dir.iterdir():
+        if (
+            old == keep or not old.is_file() or old.name in protect or "_inc." in old.name
+            or not old.name.endswith(_DUMP_PATTERNS_SUFFIXES) or old.name.startswith("manifest_")
+        ):
+            continue
+        if old.stat().st_mtime < cutoff:
+            continue
+        stamp = _stamp(old)
+        for f in (old, *(db_dir.glob(f"manifest_{stamp}.txt") if stamp else [])):
+            if f != keep and f.exists() and f not in found:
+                found.append(f)
+    return found
+
+
+def _replace_recent(db_dir: Path, new_file: Path, window_seconds: int, protect: set[str]) -> list[Path]:
+    """
+    Delete the earlier *full* backups of this database made less than *window_seconds* before *new_file*,
+    with their manifests. Increments and files of a live chain (*protect*) are never touched.
+    """
+    if window_seconds <= 0 or not new_file.exists():
+        return []
+    removed = _replaceable(db_dir, new_file.stat().st_mtime, window_seconds, protect, keep=new_file)
+    for f in removed:
+        f.unlink()
+    return removed
 
 
 def _unique_dump_path(db_dir: Path, stem: str, ext: str) -> Path:
@@ -317,27 +399,37 @@ def _resolve_databases(
     skipped with a warning; if none remain that is an error rather than a silent full backup.
     """
     if databases:
-        return list(databases), None
+        # Naming a database on the command line overrides the configured exclusions, but not --exclude-db.
+        kept = [d for d in databases if d not in cfg.exclude_databases_cli]
+        return kept, (None if kept else "every database given with --db is also given with --exclude-db")
     available = adapter.list_databases()
     if not available:
         return [], "no databases found"
+    excluded = set(cfg.exclude_databases) | set(cfg.exclude_databases_cli)
     if not cfg.backup_databases:
-        return available, None
-    present = [d for d in cfg.backup_databases if d in available]
-    for missing in (d for d in cfg.backup_databases if d not in available):
-        warn(f"BACKUP_DATABASES lists '{missing}' but it is not on the server; skipping.")
-    if not present:
-        return [], "none of the databases in BACKUP_DATABASES exist on the server"
-    return present, None
+        chosen = available
+    else:
+        chosen = [d for d in cfg.backup_databases if d in available]
+        for missing in (d for d in cfg.backup_databases if d not in available):
+            warn(f"BACKUP_DATABASES lists '{missing}' but it is not on the server; skipping.")
+        if not chosen:
+            return [], "none of the databases in BACKUP_DATABASES exist on the server"
+    skipped = [d for d in chosen if d in excluded]
+    chosen = [d for d in chosen if d not in excluded]
+    if skipped and not json_enabled():
+        console.print(f"  [dim]Skipping excluded database(s): {', '.join(skipped)}[/]")
+    if not chosen:
+        return [], "every database is excluded (BACKUP_EXCLUDE_DATABASES / --exclude-db)"
+    return chosen, None
 
 
 def _wizard_databases(cfg: Config, adapter: DbAdapter) -> list[str]:
     """Let user pick which databases to back up."""
     _section("Select Databases")
 
-    all_dbs = adapter.list_databases()
+    all_dbs = [d for d in adapter.list_databases() if d not in cfg.exclude_databases]
     if not all_dbs:
-        _die("No databases found on server.")
+        _die("No databases to back up: none on the server, or all are excluded.")
 
     table = Table(show_header=True, header_style="bold")
     table.add_column("#", style="dim", width=4)
@@ -409,6 +501,239 @@ def _wizard_schemas(cfg: Config, adapter: DbAdapter, db: str) -> list[str]:
         return []
     return selected
 
+@dataclass
+class _ChainPlan:
+    """What one database's backup will write: a full dump, or an increment on top of a chain."""
+
+    incremental: bool  # the database takes part in incremental backups
+    state: dict | None  # the chain being continued; None = start with a full dump
+    base_name: str | None
+    tables: list[str] | None  # changed tables; [] marks a file-based increment; None = full dump
+
+    @property
+    def is_increment(self) -> bool:
+        return self.tables is not None
+
+
+def _plan_chain(
+        db: str, cfg: Config, adapter: DbAdapter, db_dir: Path, kind: str, *, force_full: bool, phase, task_id,
+) -> _ChainPlan | None:
+    """Decide full dump or increment from the chain state. None means nothing changed, so nothing to dump."""
+    incremental = (
+        cfg.incremental
+        and adapter.supports_incremental
+        and (not cfg.incremental_databases or db in cfg.incremental_databases)
+    )
+    if cfg.incremental and adapter.supports_incremental and not incremental:
+        # This database was taken out of the incremental list: forget its chain so the
+        # old base and increments age out normally instead of being protected forever.
+        (db_dir / _STATE_FILE).unlink(missing_ok=True)
+    state = _load_incremental_state(db_dir, allow_pushed=True) if incremental and not force_full else None
+    if state is None and incremental and not force_full:
+        from .chains import adopt_remote_state
+
+        try:
+            state = adopt_remote_state(cfg, db_dir)
+        except Exception as exc:  # noqa: BLE001 — a destination that cannot be reached must not stop the backup
+            phase(f"[dim]{db}[/]  [dim]no remote chain state: {exc}[/]")
+            state = None
+        if state is not None:
+            phase(f"[dim]{db}[/]  [dim]continuing the incremental chain recorded on the push destination[/]")
+    tables: list[str] | None = None
+    base_name: str | None = None
+
+    if state is not None:
+        base_name = state.get("base")
+        if kind == "tables":
+            current = tracked_signature(adapter, db, cfg)
+            tables = changed_tables(state.get("signature", {}), current)
+            if not tables:
+                phase(f"[dim]{db}[/]  [dim]no changes[/]")
+                if task_id is None:
+                    console.print(
+                        f"  [dim]-[/] {db} [dim]— no table changes since the last backup[/]"
+                    )
+                return None
+            if _chain_depth(db_dir, base_name or "", state) >= cfg.incremental_keep:
+                # Each increment only holds what changed since the run before it, so none of them can be
+                # dropped without losing changes: the chain is capped and the next full backup replaces it.
+                state = None
+                base_name = None
+                tables = None
+        elif (
+            not base_name
+            or _chain_depth(db_dir, base_name, state) >= cfg.incremental_keep
+            or not adapter.can_incremental(db, state)
+        ):
+            # No usable chain: start a fresh one with a full dump.
+            state = None
+            base_name = None
+        elif not adapter.incremental_pending(db, state):
+            phase(f"[dim]{db}[/]  [dim]no changes[/]")
+            if task_id is None:
+                console.print(f"  [dim]-[/] {db} [dim]— no changes since the last backup[/]")
+            return None
+        else:
+            tables = []  # marker: this run writes an increment
+
+    return _ChainPlan(incremental=bool(incremental), state=state, base_name=base_name, tables=tables)
+
+
+def _write_backup_manifest(
+        manifest_file: Path, db: str, cfg: Config, timestamp: str, plan: _ChainPlan, kind: str,
+) -> None:
+    mode = "incremental" if plan.is_increment else "full"
+    with manifest_file.open("w") as mf:
+        mf.write(f"Database  : {db}\n")
+        mf.write(f"Engine    : {cfg.db_type.value}\n")
+        mf.write(f"Timestamp : {timestamp}\n")
+        mf.write(f"Host      : {cfg.host}:{cfg.port}\n")
+        mf.write(f"User      : {cfg.user}\n")
+        mf.write(f"Docker    : {cfg.use_docker}\n")
+        mf.write(f"Compressed: {cfg.compress}\n")
+        mf.write(f"Encrypted  : {cfg.encrypt_tool if cfg.encrypt else 'no'}\n")
+        mf.write(f"Mode      : {mode}\n")
+        if plan.base_name:
+            mf.write(f"Base      : {plan.base_name}\n")
+        if kind == "tables" and plan.is_increment:
+            if cfg.schemas_for(db):
+                mf.write(f"Schemas   : {', '.join(cfg.schemas_for(db))}\n")
+            mf.write(f"Tables    : {len(plan.tables)} changed\n")
+            for t in plan.tables:
+                mf.write(f"  - {t}\n")
+        elif plan.is_increment:
+            mf.write(f"Incremental: {kind}\n")
+
+
+def _run_dump(
+        db: str, adapter: DbAdapter, dump_file: Path, manifest_file: Path, db_dir: Path, plan: _ChainPlan, kind: str,
+        schemas: list[str] | None, phase,
+) -> dict:
+    """Write the dump or increment. Returns the engine's extra chain state.
+
+    Raises IncrementalUnavailable (after removing the partial files) when the chain became unusable mid-run.
+    """
+    state_extra: dict = {}
+    try:
+        if plan.is_increment:
+            phase(f"[cyan]{db}[/]  taking a {kind} increment…")
+            if kind == "tables":
+                adapter.backup_tables(db, dump_file, plan.tables or [])
+            else:
+                try:
+                    state_extra = adapter.backup_incremental(
+                        db,
+                        dump_file,
+                        base_file=db_dir / (plan.base_name or ""),
+                        state=plan.state or {},
+                    )
+                except IncrementalUnavailable:
+                    # The chain became unusable mid-run (e.g. logs purged): the caller starts over
+                    # with a full dump rather than shipping a broken increment.
+                    dump_file.unlink(missing_ok=True)
+                    manifest_file.unlink(missing_ok=True)
+                    raise
+        else:
+            phase(f"[cyan]{db}[/]  dumping…")
+            adapter.backup_db(
+                db,
+                dump_file,
+                include_schemas=schemas or [],
+                exclude_schemas=[],
+            )
+            if plan.incremental:
+                state_extra = adapter.incremental_state_after_full(db, dump_file)
+    except BaseException:
+        # A failed dump must not leave a zero-byte artifact (or its manifest) behind: increments are
+        # picked up by name, so one would silently corrupt the restore chain.
+        dump_file.unlink(missing_ok=True)
+        manifest_file.unlink(missing_ok=True)
+        raise
+    return state_extra
+
+
+def _compress_and_encrypt(db: str, cfg: Config, adapter: DbAdapter, dump_file: Path, phase) -> Path:
+    """Gzip (unless the engine already did) and then encrypt, so the plaintext never leaves the host."""
+    if cfg.compress and dump_file.suffix != ".bak" and adapter.dump_is_compressed() is True:
+        # pg_dump already compressed the data: gzip on top saves a few percent for a lot of CPU time.
+        phase(f"[dim]{db}[/]  [dim]already compressed by the engine; skipping gzip[/]")
+    elif cfg.compress and dump_file.suffix != ".bak":
+        phase(f"[cyan]{db}[/]  compressing…")
+        gz_file = Path(str(dump_file) + ".gz")
+        with dump_file.open("rb") as f_in, gzip.open(gz_file, "wb", compresslevel=6) as f_out:
+            shutil.copyfileobj(f_in, f_out)
+        dump_file.unlink()
+        dump_file = gz_file
+
+    # Encrypt after compression so the plaintext never leaves the host.
+    if cfg.encrypt:
+        phase(f"[cyan]{db}[/]  encrypting ({cfg.encrypt_tool})…")
+        try:
+            dump_file = encrypt_file(dump_file, cfg)
+        except CryptoError as exc:
+            _die(str(exc))
+    return dump_file
+
+
+def _record_chain_state(
+        db: str, cfg: Config, adapter: DbAdapter, db_dir: Path, dump_file: Path, plan: _ChainPlan, kind: str,
+        timestamp: str, state_extra: dict,
+) -> None:
+    """Write the chain sidecar after compression, so `base` points at the file that actually survives on disk."""
+    state, base_name, tables, is_increment = plan.state, plan.base_name, plan.tables, plan.is_increment
+    if kind == "tables":
+        signature = tracked_signature(adapter, db, cfg)
+        if signature:
+            prior = (state or {}).get("chain_depth")
+            if not is_increment:
+                depth = 0
+            elif isinstance(prior, int):
+                depth = prior + 1
+            else:  # a chain recorded before depth was stored: count the increments on disk (this one included)
+                depth = _chain_depth(db_dir, base_name or "")
+            _save_incremental_state(db_dir, {
+                "kind": "tables",
+                "base": base_name if is_increment else dump_file.name,
+                "timestamp": timestamp,
+                "tables": tables or [],
+                "signature": signature,
+                "chain_depth": depth,
+                "increments": [*(state or {}).get("increments", []), dump_file.name] if is_increment else [],
+            })
+    elif is_increment:
+        new_state = dict(state or {})
+        new_state.update(state_extra)
+        new_state["kind"] = kind
+        new_state["base"] = base_name
+        new_state["timestamp"] = timestamp
+        new_state["chain_depth"] = _chain_depth(db_dir, base_name or "", state) + 1
+        new_state["increments"] = (
+            [dump_file.name] if kind == "differential"
+            else [*(state or {}).get("increments", []), dump_file.name]
+        )
+        _save_incremental_state(db_dir, new_state)
+        if kind == "differential":
+            # Differential backups are cumulative: only the newest is useful.
+            prune_incremental(db_dir, 1, base_file=db_dir / (base_name or ""))
+    elif state_extra:
+        new_state = {
+            "kind": kind,
+            "base": dump_file.name,
+            "timestamp": timestamp,
+            "chain_depth": 0,
+            "increments": [],
+        }
+        new_state.update(state_extra)
+        _save_incremental_state(db_dir, new_state)
+        prune_obsolete_increments(db_dir, dump_file)
+    else:
+        # The engine cannot support increments (e.g. binlog disabled):
+        # drop any stale sidecar and orphaned increments so the next run
+        # starts a clean chain with a full dump.
+        (db_dir / _STATE_FILE).unlink(missing_ok=True)
+        prune_obsolete_increments(db_dir, dump_file)
+
+
 def _backup_one(
         db: str,
         cfg: Config,
@@ -426,7 +751,6 @@ def _backup_one(
     unchanged database costs nothing.
     """
 
-
     def _phase(desc: str) -> None:
         if task_id is not None:
             progress.update(task_id, description=desc)
@@ -439,169 +763,39 @@ def _backup_one(
     db_dir.mkdir(parents=True, exist_ok=True)
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    ext = adapter.dump_extension
     kind = adapter.incremental_kind
     if not isinstance(kind, str) or not kind:
         kind = "tables"
 
-    incremental = (
-        cfg.incremental
-        and adapter.supports_incremental
-        and (not cfg.incremental_databases or db in cfg.incremental_databases)
-    )
-    if cfg.incremental and adapter.supports_incremental and not incremental:
-        # This database was taken out of the incremental list: forget its chain so the
-        # old base and increments age out normally instead of being protected forever.
-        (db_dir / _STATE_FILE).unlink(missing_ok=True)
-    state = _load_incremental_state(db_dir) if incremental and not _force_full else None
-    tables: list[str] | None = None
-    base_name: str | None = None
-
-    if state is not None:
-        base_name = state.get("base")
-        if kind == "tables":
-            current = adapter.table_change_signature(db)
-            tables = changed_tables(state.get("signature", {}), current)
-            if not tables:
-                _phase(f"[dim]{db}[/]  [dim]no changes[/]")
-                if task_id is None:
-                    console.print(
-                        f"  [dim]-[/] {db} [dim]— no table changes since the last backup[/]"
-                    )
-                return None
-        elif (
-            not base_name
-            or _chain_depth(db_dir, base_name, state) >= cfg.incremental_keep
-            or not adapter.can_incremental(db, state)
-        ):
-            # No usable chain: start a fresh one with a full dump.
-            state = None
-            base_name = None
-        elif not adapter.incremental_pending(db, state):
-            _phase(f"[dim]{db}[/]  [dim]no changes[/]")
-            if task_id is None:
-                console.print(f"  [dim]-[/] {db} [dim]— no changes since the last backup[/]")
-            return None
-        else:
-            tables = []  # marker: this run writes an increment
-
-    is_increment = tables is not None
-    suffix = f"{_INCREMENT_SUFFIX}{ext}" if is_increment else ext
+    # ── Plan ───────────────────────────────────────────────────────────────────
+    plan = _plan_chain(db, cfg, adapter, db_dir, kind, force_full=_force_full, phase=_phase, task_id=task_id)
+    if plan is None:
+        return None
+    ext = adapter.dump_extension
+    suffix = f"{_INCREMENT_SUFFIX}{ext}" if plan.is_increment else ext
     dump_file = _unique_dump_path(db_dir, f"{db}_{timestamp}", suffix)
     manifest_file = db_dir / f"manifest_{timestamp}.txt"
+    _write_backup_manifest(manifest_file, db, cfg, timestamp, plan, kind)
 
-    # Write manifest
-    mode = "incremental" if is_increment else "full"
-    with manifest_file.open("w") as mf:
-        mf.write(f"Database  : {db}\n")
-        mf.write(f"Engine    : {cfg.db_type.value}\n")
-        mf.write(f"Timestamp : {timestamp}\n")
-        mf.write(f"Host      : {cfg.host}:{cfg.port}\n")
-        mf.write(f"User      : {cfg.user}\n")
-        mf.write(f"Docker    : {cfg.use_docker}\n")
-        mf.write(f"Compressed: {cfg.compress}\n")
-        mf.write(f"Encrypted  : {cfg.encrypt_tool if cfg.encrypt else 'no'}\n")
-        mf.write(f"Mode      : {mode}\n")
-        if base_name:
-            mf.write(f"Base      : {base_name}\n")
-        if kind == "tables" and is_increment:
-            mf.write(f"Tables    : {len(tables)} changed\n")
-            for t in tables:
-                mf.write(f"  - {t}\n")
-        elif is_increment:
-            mf.write(f"Incremental: {kind}\n")
-
-    state_extra: dict = {}
-    if is_increment:
-        _phase(f"[cyan]{db}[/]  taking a {kind} increment…")
-        if kind == "tables":
-            adapter.backup_tables(db, dump_file, tables or [])
-        else:
-            try:
-                state_extra = adapter.backup_incremental(
-                    db,
-                    dump_file,
-                    base_file=db_dir / (base_name or ""),
-                    state=state or {},
-                )
-            except IncrementalUnavailable:
-                # The chain became unusable mid-run (e.g. logs purged). Start over
-                # with a full dump rather than shipping a broken increment.
-                dump_file.unlink(missing_ok=True)
-                manifest_file.unlink(missing_ok=True)
-                return _backup_one(
-                    db, cfg, adapter,
-                    schemas=schemas, progress=progress, task_id=task_id,
-                    _force_full=True,
-                )
-    else:
-        _phase(f"[cyan]{db}[/]  dumping…")
-        adapter.backup_db(
-            db,
-            dump_file,
-            include_schemas=schemas or [],
-            exclude_schemas=[],
+    # ── Execute ────────────────────────────────────────────────────────────────
+    try:
+        state_extra = _run_dump(db, adapter, dump_file, manifest_file, db_dir, plan, kind, schemas, _phase)
+    except IncrementalUnavailable:
+        return _backup_one(
+            db, cfg, adapter,
+            schemas=schemas, progress=progress, task_id=task_id,
+            _force_full=True,
         )
-        if incremental:
-            state_extra = adapter.incremental_state_after_full(db, dump_file)
+    dump_file = _compress_and_encrypt(db, cfg, adapter, dump_file, _phase)
+    if plan.incremental:
+        _record_chain_state(db, cfg, adapter, db_dir, dump_file, plan, kind, timestamp, state_extra)
 
-    if cfg.compress and dump_file.suffix != ".bak":
-        _phase(f"[cyan]{db}[/]  compressing…")
-        gz_file = Path(str(dump_file) + ".gz")
-        with dump_file.open("rb") as f_in, gzip.open(gz_file, "wb", compresslevel=9) as f_out:
-            shutil.copyfileobj(f_in, f_out)
-        dump_file.unlink()
-        dump_file = gz_file
-
-    # Encrypt after compression so the plaintext never leaves the host.
-    if cfg.encrypt:
-        _phase(f"[cyan]{db}[/]  encrypting ({cfg.encrypt_tool})…")
-        try:
-            dump_file = encrypt_file(dump_file, cfg)
-        except CryptoError as exc:
-            _die(str(exc))
-
-    # State is written after compression so `base` points at the file that
-    # actually survives on disk.
-    if incremental:
-        if kind == "tables":
-            signature = adapter.table_change_signature(db)
-            if signature:
-                _save_incremental_state(db_dir, {
-                    "kind": "tables",
-                    "base": base_name if is_increment else dump_file.name,
-                    "timestamp": timestamp,
-                    "tables": tables or [],
-                    "signature": signature,
-                })
-                prune_incremental(db_dir, cfg.incremental_keep)
-        elif is_increment:
-            new_state = dict(state or {})
-            new_state.update(state_extra)
-            new_state["kind"] = kind
-            new_state["base"] = base_name
-            new_state["timestamp"] = timestamp
-            new_state["chain_depth"] = _chain_depth(db_dir, base_name or "", state) + 1
-            _save_incremental_state(db_dir, new_state)
-            if kind == "differential":
-                # Differential backups are cumulative: only the newest is useful.
-                prune_incremental(db_dir, 1, base_file=db_dir / (base_name or ""))
-        elif state_extra:
-            new_state = {
-                "kind": kind,
-                "base": dump_file.name,
-                "timestamp": timestamp,
-                "chain_depth": 0,
-            }
-            new_state.update(state_extra)
-            _save_incremental_state(db_dir, new_state)
-            prune_obsolete_increments(db_dir, dump_file)
-        else:
-            # The engine cannot support increments (e.g. binlog disabled):
-            # drop any stale sidecar and orphaned increments so the next run
-            # starts a clean chain with a full dump.
-            (db_dir / _STATE_FILE).unlink(missing_ok=True)
-            prune_obsolete_increments(db_dir, dump_file)
+    if cfg.replace_window > 0 and not plan.is_increment:
+        gone = _replace_recent(db_dir, dump_file, cfg.replace_window, _active_chain_files(db_dir))
+        replaced = [p for p in gone if not p.name.startswith("manifest_")]
+        if replaced and task_id is None and not json_enabled():
+            window = _human_interval(cfg.replace_window)
+            console.print(f"  [dim]{db}: replaced {len(replaced)} earlier backup(s) made within {window}[/]")
 
     size = dump_file.stat().st_size
     human = human_size(size)
@@ -688,6 +882,7 @@ def _cleanup_cfg(cfg: Config) -> None:
     _cleanup_old(base, cfg.days_to_keep, protect=protect)
 
 
+_DUMP_PATTERNS_SUFFIXES = (".dump", ".dump.gz", ".sql", ".sql.gz", ".bak", ".age", ".gpg", ".zip")
 _DUMP_PATTERNS = ("*.dump", "*.dump.gz", "*.sql", "*.sql.gz", "*.bak", "*.age", "*.gpg", "*.zip")
 
 
@@ -725,6 +920,24 @@ def _cleanup_old(base_dir: str, days: int, protect: set[str] | None = None) -> N
 #  Public entry point
 # ──────────────────────────────────────────────────────────────────────────────
 
+def _prune_wal(cfg: Config) -> None:
+    """PostgreSQL: trim the WAL archive after a backup. A problem here is a warning, never a failed backup."""
+    from .wal import WalError, prune_after_backup
+
+    try:
+        plan = prune_after_backup(cfg)
+    except (WalError, OSError) as exc:
+        warn(f"WAL pruning skipped: {exc}")
+        return
+    if plan and plan.remove and not json_enabled():
+        from .fileutil import human_size
+
+        console.print(
+            f"  [dim]WAL archive: removed {len(plan.remove)} segment file(s) "
+            f"({human_size(plan.freed)}), kept {plan.kept} from the last {plan.keep_days} day(s)[/]"
+        )
+
+
 def run_backup(cfg: Config, **kwargs) -> None:
     """Main backup workflow, serialised per engine by a run lock."""
     from .lock import LockError, run_lock
@@ -738,92 +951,62 @@ def run_backup(cfg: Config, **kwargs) -> None:
         _die(str(exc))
 
 
-def _run_backup(
-        cfg: Config,
-        *,
-        interactive: bool = True,
-        databases: list[str] | None = None,
-        compress: bool | None = None,
-        keep_days: int | None = None,
-        schemas: list[str] | None = None,
-) -> None:
-    """Main backup workflow."""
-    adapter = get_adapter(cfg)
-
-    if cfg.encrypt:
-        try:
-            validate_config(cfg)
-        except CryptoError as exc:
-            _die(str(exc))
-
-    # Apply CLI overrides before wizard (wizard may further override)
-    if compress is not None:
-        cfg.compress = compress
-    if keep_days is not None:
-        cfg.days_to_keep = keep_days
-
+def _select_interactively(cfg: Config, adapter: DbAdapter) -> tuple[list[str], dict[str, list[str]]]:
+    """The wizard: connection, databases, schemas, options, then a confirmation. Returns (databases, schemas per db)."""
     db_schemas: dict[str, list[str]] = {}
+    console.print(Panel(f"[bold cyan]{cfg.db_type.value.upper()} Backup Wizard[/]", expand=False))
 
-    if interactive:
-        console.print(Panel(f"[bold cyan]{cfg.db_type.value.upper()} Backup Wizard[/]", expand=False))
+    _wizard_connection(cfg, adapter)
 
-        _wizard_connection(cfg, adapter)
+    selected_dbs = _wizard_databases(cfg, adapter)
 
-        selected_dbs = _wizard_databases(cfg, adapter)
+    # Collect schemas for each selected database
+    for db in selected_dbs:
+        db_schemas[db] = _wizard_schemas(cfg, adapter, db)
 
-        # Collect schemas for each selected database
-        for db in selected_dbs:
-            db_schemas[db] = _wizard_schemas(cfg, adapter, db)
+    _wizard_options(cfg)
 
-        _wizard_options(cfg)
+    # Summary + confirm
+    _section("Summary")
+    console.print(f"  Engine      : [cyan]{cfg.db_type.value}[/]")
+    console.print(f"  Databases   : [bold]{', '.join(selected_dbs)}[/]")
+    for db in selected_dbs:
+        if db_schemas.get(db):
+            console.print(f"    - {db}: schemas {', '.join(db_schemas[db])}")
+    console.print(f"  Compress    : {cfg.compress}")
+    console.print(f"  Retention   : {cfg.days_to_keep} days")
+    console.print(f"  Output dir  : {cfg.backup_dir}")
+    console.print()
 
-        # Summary + confirm
-        _section("Summary")
-        console.print(f"  Engine      : [cyan]{cfg.db_type.value}[/]")
-        console.print(f"  Databases   : [bold]{', '.join(selected_dbs)}[/]")
-        for db in selected_dbs:
-            if db_schemas.get(db):
-                console.print(f"    - {db}: schemas {', '.join(db_schemas[db])}")
-        console.print(f"  Compress    : {cfg.compress}")
-        console.print(f"  Retention   : {cfg.days_to_keep} days")
-        console.print(f"  Output dir  : {cfg.backup_dir}")
-        console.print()
+    if not questionary.confirm("Proceed with backup?", default=True).ask():
+        console.print("[yellow]Aborted by user.[/]")
+        sys.exit(EXIT_ABORTED)
 
-        if not questionary.confirm("Proceed with backup?", default=True).ask():
-            console.print("[yellow]Aborted by user.[/]")
-            sys.exit(EXIT_ABORTED)
+    return selected_dbs, db_schemas
 
-        dbs_to_backup = selected_dbs
-    else:
-        # Non-interactive path
-        if not cfg.password:
-            _die("Password is required. Set it in .backup.")
 
-        try:
-            questionary.check_connection_with_countdown(adapter.check_connection, cfg.connection_timeout)
-        except TimeoutError as exc:
-            _die(str(exc))
-        console.print("[green]Connection OK.[/]")
+def _select_non_interactively(cfg: Config, adapter: DbAdapter, databases: list[str] | None) -> list[str]:
+    """Check the connection and resolve the database list from the options."""
+    if not cfg.password:
+        _die("Password is required. Set it in .backup.")
 
-        dbs_to_backup, problem = _resolve_databases(databases, cfg, adapter)
-        if problem:
-            _die(problem.capitalize() + ".")
-
-    if not cfg.base_dir:
-        _die("BASE_DIR is not set. Add it to .backup/.env config.")
-
-    Path(cfg.backup_dir).mkdir(parents=True, exist_ok=True)
-
-    from .hooks import HookError, run_hook
-
-    hook_ctx = {"engine": cfg.db_type.value, "backup_dir": str(cfg.backup_dir)}
     try:
-        run_hook(cfg.hook_pre_backup, "pre_backup", hook_ctx)
-    except HookError as exc:
-        _die(f"Backup aborted: {exc}")
+        questionary.check_connection_with_countdown(adapter.check_connection, cfg.connection_timeout)
+    except TimeoutError as exc:
+        _die(str(exc))
+    console.print("[green]Connection OK.[/]")
 
-    _section("Running Backup")
+    dbs_to_backup, problem = _resolve_databases(databases, cfg, adapter)
+    if problem:
+        _die(problem.capitalize() + ".")
+    return dbs_to_backup
 
+
+def _dump_databases(
+        cfg: Config, adapter: DbAdapter, dbs_to_backup: list[str], db_schemas: dict[str, list[str]],
+        schemas: list[str] | None,
+) -> list[dict]:
+    """Dump each database with a progress bar; returns one result entry per database."""
     n = len(dbs_to_backup)
     dumped: list[dict] = []
     with Progress(
@@ -859,10 +1042,58 @@ def _run_backup(
                 progress.update(task_id, description=f"[red]✗ {db}[/]", completed=1)
                 _die(f"Backup failed for '{db}': {exc}")
             progress.update(overall, advance=1, description=f"[bold cyan]{i}/{n} databases[/]")
+    return dumped
 
+
+def _run_backup(
+        cfg: Config,
+        *,
+        interactive: bool = True,
+        databases: list[str] | None = None,
+        compress: bool | None = None,
+        keep_days: int | None = None,
+        schemas: list[str] | None = None,
+) -> None:
+    """Main backup workflow."""
+    adapter = get_adapter(cfg)
+
+    if cfg.encrypt:
+        try:
+            validate_config(cfg)
+        except CryptoError as exc:
+            _die(str(exc))
+
+    # Apply CLI overrides before wizard (wizard may further override)
+    if compress is not None:
+        cfg.compress = compress
+    if keep_days is not None:
+        cfg.days_to_keep = keep_days
+
+    if interactive:
+        dbs_to_backup, db_schemas = _select_interactively(cfg, adapter)
+    else:
+        dbs_to_backup, db_schemas = _select_non_interactively(cfg, adapter, databases), {}
+
+    if not cfg.base_dir:
+        _die("BASE_DIR is not set. Add it to .backup/.env config.")
+
+    Path(cfg.backup_dir).mkdir(parents=True, exist_ok=True)
+
+    from .hooks import HookError, run_hook
+
+    hook_ctx = {"engine": cfg.db_type.value, "backup_dir": str(cfg.backup_dir)}
+    try:
+        run_hook(cfg.hook_pre_backup, "pre_backup", hook_ctx)
+    except HookError as exc:
+        _die(f"Backup aborted: {exc}")
+
+    _section("Running Backup")
+
+    dumped = _dump_databases(cfg, adapter, dbs_to_backup, db_schemas, schemas)
 
     _cleanup_cfg(cfg)
     _write_manifest(cfg)
+    _prune_wal(cfg)
 
     try:
         run_hook(cfg.hook_post_backup, "post_backup", hook_ctx)
@@ -892,119 +1123,72 @@ def _run_backup(
 #  Parallel multi-engine entry point
 # ──────────────────────────────────────────────────────────────────────────────
 
-def run_parallel_backup(
-        configs: list[Config],
+def _backup_engine(
+        cfg: Config,
+        progress: Progress,
+        task_id,
         *,
-        databases: list[str] | None = None,
-        compress: bool | None = None,
-        keep_days: int | None = None,
-        schemas: list[str] | None = None,
-) -> None:
-    """Run non-interactive backups for every engine in *configs* in parallel.
+        databases: list[str] | None,
+        compress: bool | None,
+        keep_days: int | None,
+        schemas: list[str] | None,
+) -> tuple[str, bool, str]:
+    """Back up every database of one engine for the parallel run; returns (engine, ok, error)."""
+    engine = cfg.db_type.value
+    lock_stack = ExitStack()
 
-    Each engine's output is prefixed with ``[engine]`` so interleaved lines
-    remain readable.  A final summary table shows pass/fail per engine.
-    """
-    if len(configs) == 1:
-        run_backup(
-            configs[0],
-            interactive=False,
-            databases=databases,
-            compress=compress,
-            keep_days=keep_days,
-            schemas=schemas,
-        )
-        return
+    def _phase(desc: str) -> None:
+        progress.update(task_id, description=desc)
 
-    def _backup_engine(
-            cfg: Config,
-            progress: Progress,
-            task_id,
-    ) -> tuple[str, bool, str]:
-        engine = cfg.db_type.value
-        lock_stack = ExitStack()
+    try:
+        if compress is not None:
+            cfg.compress = compress
+        if keep_days is not None:
+            cfg.days_to_keep = keep_days
 
-        def _phase(desc: str) -> None:
-            progress.update(task_id, description=desc)
+        if not cfg.password:
+            return engine, False, "password not set — check config"
 
+        adapter = get_adapter(cfg)
+        _phase(f"[cyan]{engine}[/]  connecting…")
         try:
-            if compress is not None:
-                cfg.compress = compress
-            if keep_days is not None:
-                cfg.days_to_keep = keep_days
-
-            if not cfg.password:
-                return engine, False, "password not set — check config"
-
-            adapter = get_adapter(cfg)
-            _phase(f"[cyan]{engine}[/]  connecting…")
-            try:
-                questionary.check_connection_with_countdown(adapter.check_connection, cfg.connection_timeout)
-            except TimeoutError as exc:
-                return engine, False, str(exc)
-
-            dbs_to_backup, problem = _resolve_databases(databases, cfg, adapter)
-            if problem:
-                return engine, False, problem
-
-            if not cfg.base_dir:
-                return engine, False, "BASE_DIR not set"
-
-            lock_stack.enter_context(run_lock(cfg.base_dir, engine, "backup"))
-            Path(cfg.backup_dir).mkdir(parents=True, exist_ok=True)
-
-            n_dbs = len(dbs_to_backup)
-            progress.update(task_id, total=n_dbs, completed=0)
-            for i, db in enumerate(dbs_to_backup, 1):
-                _phase(f"[cyan]{engine}[/]  [{i}/{n_dbs}] dumping {db}…")
-                _backup_one(db, cfg, adapter, schemas=schemas)
-                progress.advance(task_id)
-
-            _cleanup_cfg(cfg)
-            _write_manifest(cfg)
-            return engine, True, ""
-
-        except LockError as exc:
+            questionary.check_connection_with_countdown(adapter.check_connection, cfg.connection_timeout)
+        except TimeoutError as exc:
             return engine, False, str(exc)
-        except subprocess.CalledProcessError as exc:
-            return engine, False, f"subprocess exit {exc.returncode}"
-        except Exception as exc:
-            return engine, False, str(exc)
-        finally:
-            lock_stack.close()
 
-    console.print(Panel(
-        f"[bold cyan]Parallel backup — {len(configs)} engine(s): "
-        f"{', '.join(c.db_type.value for c in configs)}[/]",
-        expand=False,
-    ))
+        dbs_to_backup, problem = _resolve_databases(databases, cfg, adapter)
+        if problem:
+            return engine, False, problem
 
-    with Progress(
-        SpinnerColumn(),
-        TextColumn("{task.description}", table_column=Column(min_width=44)),
-        TimeElapsedColumn(),
-        console=console,
-    ) as progress:
-        with ThreadPoolExecutor(max_workers=len(configs)) as pool:
-            task_ids = {
-                cfg: progress.add_task(f"[dim]{cfg.db_type.value}[/]  starting…", total=None)
-                for cfg in configs
-            }
-            futures = {
-                pool.submit(_backup_engine, cfg, progress, task_ids[cfg]): cfg
-                for cfg in configs
-            }
-            results: list[tuple[str, bool, str]] = []
-            for fut in as_completed(futures):
-                engine, ok, err = fut.result()
-                cfg_done = futures[fut]
-                tid = task_ids[cfg_done]
-                if ok:
-                    progress.update(tid, description=f"[green]✓ {engine}[/]")
-                else:
-                    progress.update(tid, description=f"[red]✗ {engine}  {err}[/]", total=1, completed=1)
-                results.append((engine, ok, err))
+        if not cfg.base_dir:
+            return engine, False, "BASE_DIR not set"
 
+        lock_stack.enter_context(run_lock(cfg.base_dir, engine, "backup"))
+        Path(cfg.backup_dir).mkdir(parents=True, exist_ok=True)
+
+        n_dbs = len(dbs_to_backup)
+        progress.update(task_id, total=n_dbs, completed=0)
+        for i, db in enumerate(dbs_to_backup, 1):
+            _phase(f"[cyan]{engine}[/]  [{i}/{n_dbs}] dumping {db}…")
+            _backup_one(db, cfg, adapter, schemas=schemas)
+            progress.advance(task_id)
+
+        _cleanup_cfg(cfg)
+        _write_manifest(cfg)
+        return engine, True, ""
+
+    except LockError as exc:
+        return engine, False, str(exc)
+    except subprocess.CalledProcessError as exc:
+        return engine, False, f"subprocess exit {exc.returncode}"
+    except Exception as exc:
+        return engine, False, str(exc)
+    finally:
+        lock_stack.close()
+
+
+def _report_parallel(results: list[tuple[str, bool, str]]) -> None:
+    """Print (or emit) the per-engine outcome and exit 1 when any engine failed."""
     all_ok = all(ok for _, ok, _ in results)
     console.print()
     for engine, ok, err in sorted(results):
@@ -1034,3 +1218,65 @@ def run_parallel_backup(
     else:
         console.print(Panel("[bold red]SOME ENGINES FAILED — see output above[/]", expand=False))
         sys.exit(1)
+
+
+def run_parallel_backup(
+        configs: list[Config],
+        *,
+        databases: list[str] | None = None,
+        compress: bool | None = None,
+        keep_days: int | None = None,
+        schemas: list[str] | None = None,
+) -> None:
+    """Run non-interactive backups for every engine in *configs* in parallel.
+
+    Each engine's output is prefixed with ``[engine]`` so interleaved lines
+    remain readable.  A final summary table shows pass/fail per engine.
+    """
+    if len(configs) == 1:
+        run_backup(
+            configs[0],
+            interactive=False,
+            databases=databases,
+            compress=compress,
+            keep_days=keep_days,
+            schemas=schemas,
+        )
+        return
+
+    console.print(Panel(
+        f"[bold cyan]Parallel backup — {len(configs)} engine(s): "
+        f"{', '.join(c.db_type.value for c in configs)}[/]",
+        expand=False,
+    ))
+
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("{task.description}", table_column=Column(min_width=44)),
+        TimeElapsedColumn(),
+        console=console,
+    ) as progress:
+        with ThreadPoolExecutor(max_workers=len(configs)) as pool:
+            task_ids = {
+                cfg: progress.add_task(f"[dim]{cfg.db_type.value}[/]  starting…", total=None)
+                for cfg in configs
+            }
+            futures = {
+                pool.submit(
+                    _backup_engine, cfg, progress, task_ids[cfg],
+                    databases=databases, compress=compress, keep_days=keep_days, schemas=schemas,
+                ): cfg
+                for cfg in configs
+            }
+            results: list[tuple[str, bool, str]] = []
+            for fut in as_completed(futures):
+                engine, ok, err = fut.result()
+                cfg_done = futures[fut]
+                tid = task_ids[cfg_done]
+                if ok:
+                    progress.update(tid, description=f"[green]✓ {engine}[/]")
+                else:
+                    progress.update(tid, description=f"[red]✗ {engine}  {err}[/]", total=1, completed=1)
+                results.append((engine, ok, err))
+
+    _report_parallel(results)

@@ -16,9 +16,10 @@ from rich.table import Table
 
 from . import prompt as questionary
 from .config import Config
-from .fileutil import human_size
-from .notify import EXIT_ABORTED, EXIT_FAILURE
-from .output import emit, error, json_enabled, register
+from .fileutil import human_file_size
+from .notify import EXIT_ABORTED
+from .output import die as _die
+from .output import emit, json_enabled, register
 
 console = register(Console())
 
@@ -33,14 +34,6 @@ def _section(title: str) -> None:
     console.print()
 
 
-def _die(msg: str) -> None:
-    if json_enabled():
-        error(msg)
-        sys.exit(EXIT_FAILURE)
-    console.print(f"[bold red]ERROR:[/] {msg}")
-    sys.exit(1)
-
-
 _SAFE_SERVICE_RE = re.compile(r"^[A-Za-z0-9_\-]+$")
 
 
@@ -51,10 +44,6 @@ def _validate_service(service: str) -> None:
             f"Invalid service name '{service}': only letters, digits, "
             "underscores, and hyphens are permitted."
         )
-
-
-def _human_size(path: Path) -> str:
-    return human_size(path.stat().st_size)
 
 
 def _read_summary_field(summary_file: Path, field: str) -> str | None:
@@ -152,7 +141,7 @@ def _select_backup_file(service_backup_dir: Path, service: str) -> Path:
         default=backup_choices[0],
     ).ask()
 
-    console.print(f"  Selected: [bold]{selected_backup.name}[/]  ([dim]{_human_size(selected_backup)}[/])")
+    console.print(f"  Selected: [bold]{selected_backup.name}[/]  ([dim]{human_file_size(selected_backup)}[/])")
     return selected_backup
 
 
@@ -164,7 +153,7 @@ def _is_date_dir(name: str) -> bool:
 
 def _build_backup_label(backup_file: Path) -> str:
     """Build a display label for a .tar.gz file, reading summary if present."""
-    size = _human_size(backup_file)
+    size = human_file_size(backup_file)
     # Find matching summary: same stem prefix before .tar.gz, ends with _summary_<timestamp>.txt
     # Convention: service_hot_backup_TIMESTAMP.tar.gz → backup_summary_TIMESTAMP.txt
     timestamp = _extract_timestamp_from_backup(backup_file)
@@ -220,7 +209,7 @@ def _confirm_restore(
             f"  Container   : [bold]{service}[/]",
             f"  Volume      : [bold]{volume_name}[/]",
             f"  Backup file : [bold]{backup_file.name}[/]",
-            f"  Size        : {_human_size(backup_file)}",
+            f"  Size        : {human_file_size(backup_file)}",
             f"  Dry run     : {'[yellow]yes[/]' if dry_run else '[green]no[/]'}",
         ]),
         title="[bold]Restore Plan[/]",
@@ -444,7 +433,7 @@ def run_n8n_restore(
         if not backup_file.exists():
             _die(f"Backup file not found: {backup_file}")
         if not json_enabled():
-            console.print(f"  Backup file: [bold]{backup_file.name}[/]  ([dim]{_human_size(backup_file)}[/])")
+            console.print(f"  Backup file: [bold]{backup_file.name}[/]  ([dim]{human_file_size(backup_file)}[/])")
     else:
         backup_file = _select_backup_file(service_backup_dir, service)
 

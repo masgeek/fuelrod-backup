@@ -14,9 +14,34 @@
 
 # ── Shared ──────────────────────────────────────────────────────────────────
 BASE_DIR=./db-backup
+# Extra places `restore` can read from, | separated: folders or rclone remotes (BASE_DIR is always offered);
+# restore asks which root to use. A remote must hold <engine>/<database>/<files>.
+# RESTORE_DIRS=D:\archive\db-backup | E:\usb\db-backup | s3-backup:db-backup
 COMPRESS_FILE=true
 KEEP_DAYS=7
 CONNECTION_TIMEOUT=30
+
+# PostgreSQL dump speed. PG_DUMP_JOBS>1 dumps tables in parallel (host mode only; needs temporary space
+# about the size of the dump) and packs them into one file. PG_DUMP_LEVEL is pg_dump's -Z level, 0-9:
+# lower is faster (blank = default 6); with 0 COMPRESS_FILE can compress the data instead.
+# PG_DUMP_JOBS=4
+# PG_DUMP_LEVEL=1
+
+# Push speed: PUSH_BWLIMIT caps the upload (the 2M default is the usual reason a push is slow; 0 = unlimited),
+# PUSH_TPSLIMIT limits API calls per second (keep low for Google Drive), PUSH_TRANSFERS files go up at once,
+# and PUSH_STREAMS connections carry each large file (S3 multipart).
+# PUSH_BWLIMIT=0
+# PUSH_TPSLIMIT=10
+# PUSH_TRANSFERS=4
+# PUSH_STREAMS=8
+
+# Pull speed: PULL_LATEST limits a pull to the newest N backups of each database (default 1; 0 = all;
+# a database backed up incrementally always comes with its whole chain),
+# PULL_TRANSFERS files are downloaded at once per database folder, and PULL_STREAMS connections
+# fetch each large file (rclone multi-thread download).
+# PULL_LATEST=1
+# PULL_TRANSFERS=4
+# PULL_STREAMS=8
 
 # ══════════════════════════════════════════════════════════════════════════════
 # SINGLE-ENGINE MODE  (comment out to use multi-engine mode below)
@@ -24,6 +49,8 @@ CONNECTION_TIMEOUT=30
 
 # Engine: postgres | mariadb | mssql
 DB_TYPE=postgres
+# Switch engines off without deleting their settings (multi-engine runs skip them):
+# DISABLED_ENGINES=["mssql"]
 
 # Connection
 DB_USERNAME=postgres
@@ -42,7 +69,7 @@ PG_RESTORE_CMD=pg_restore
 # MariaDB commands
 MYSQL_DUMP_CMD=mariadb-dump
 MYSQL_CMD=mysql
-MYSQL_BINLOG_CMD=mysqlbinlog
+MYSQL_BINLOG_CMD=mariadb-binlog   # incremental backups; falls back to mysqlbinlog if absent
 
 # MSSQL backup location inside container
 MSSQL_BACKUP_DIR=/var/opt/mssql/backups
@@ -72,7 +99,7 @@ MSSQL_BACKUP_DIR=/var/opt/mssql/backups
 #MY_USE_DOCKER=true
 #MY_DUMP_CMD=mariadb-dump
 #MY_CMD=mysql
-#MY_BINLOG_CMD=mysqlbinlog             # binary-log reader (MariaDB incremental backups)
+#MY_BINLOG_CMD=mariadb-binlog            # binary-log reader (MariaDB incremental backups)
 
 # ── MSSQL (MS_) ──────────────────────────────────────────────────────────────
 #MS_USERNAME=sa
@@ -87,6 +114,11 @@ MSSQL_BACKUP_DIR=/var/opt/mssql/backups
 # GFS retention profile (overrides KEEP_DAYS): newest backup of each of the last N periods
 # Keep only the newest N backups per database; older ones are deleted even if never synced (0 = off).
 # Overrides KEEP_DAYS and RETENTION.
+# A new full backup replaces this database's earlier full backups made less than this interval before it
+# (BACKUP_REPLACE_WINDOW: 15m, 90s, 2h, 1d; incremental chains are never touched; `backup --replace`,
+# `--replace-within 30m` or `--no-replace` for one run):
+# BACKUP_REPLACE=true
+# BACKUP_REPLACE_WINDOW=15m
 # KEEP_LAST=2
 # RETENTION=daily=7,weekly=4,monthly=12
 # Lifecycle hooks: PRE_BACKUP_HOOK aborts the backup on non-zero exit; POST_BACKUP_HOOK only warns
@@ -102,6 +134,8 @@ MSSQL_BACKUP_DIR=/var/opt/mssql/backups
 # Point PULL_REMOTE at the folder that holds the postgres/ mariadb/ mssql/ folders
 # PULL_REMOTE=akilimo-bkp:db-backup
 # Files pull never downloads (globs, separated by |); matches the name, the path or engine/database/file
+# Download only files matching these globs (| separated; blank = everything).
+# PULL_INCLUDE=
 # PULL_EXCLUDE=*_inc.*|manifest_*.txt|postgres/sonar/*
 # Delete the files on the server after they are verified in the local folder (pull --delete-remote needs --yes)
 # PULL_DELETE_REMOTE=false
@@ -110,8 +144,17 @@ MSSQL_BACKUP_DIR=/var/opt/mssql/backups
 # Several destinations, separated by |  (rclone remotes and/or local folders such as a OneDrive folder):
 # PUSH_REMOTE=akilimo-bkp:backups|D:/OneDrive/Backups
 # Newest backups per database that push/sync uploads (0 = all files)
-# PUSH_LATEST=3
+# Upload only files matching these globs (| separated; blank = every backup), e.g. postgres/** | *.dump.gz
+# PUSH_INCLUDE=
+# PUSH_LATEST=1
 # Delete local files after a successful push? Set false if you also pull into this folder
+# PostgreSQL: after every backup, delete old WAL segments from the folder archive_command writes to
+# (does nothing while WAL_ARCHIVE_DIR is blank; never touches the server's pg_wal)
+# WAL_PRUNE=true
+# WAL_ARCHIVE_DIR=D:/pg-wal-archive
+# WAL_KEEP_DAYS=7
+# PUSH_SKIP_UPLOADED=true
+# PUSH_SKIP_EXISTING=true
 # PUSH_DELETE_LOCAL=true
 # Remote size limit: push/sync prunes the oldest remote backups to fit it; `fuelrod-backup quota` reports usage
 # PUSH_QUOTA=50G
@@ -127,11 +170,31 @@ MSSQL_BACKUP_DIR=/var/opt/mssql/backups
 # Back up only these databases when --db is not given (JSON list; blank = every database).
 # `fuelrod-backup init databases` maintains it.
 # BACKUP_DATABASES=["app","crm"]
+# Lists are per engine: the plain key is for DB_TYPE, PG_ / MY_ / MS_ keys hold the other engines' lists.
+# PG_BACKUP_DATABASES=["app"]
+# PG_BACKUP_EXCLUDE_DATABASES=["scratch"]
+# MY_BACKUP_EXCLUDE_DATABASES=["test"]
+# MS_BACKUP_EXCLUDE_DATABASES=["tempdb_copy"]
+# MY_BACKUP_DATABASES=["crm"]
+# MS_BACKUP_DATABASES=["erp"]
+# PG_INCREMENTAL_DATABASES=["app"]
+# MY_INCREMENTAL_DATABASES=["crm"]
+# MS_INCREMENTAL_DATABASES=["erp"]
 # INCREMENTAL=false
+# Schemas (PostgreSQL) or databases (MariaDB, SQL Server) this big are suggested for incremental backups by
+# `incremental scan`:
+# INCREMENTAL_MIN_SIZE=400M
 # INCREMENTAL_KEEP=5
 # Limit incremental backups to these databases (JSON list; blank = every database).
 # Other databases get a full dump each run. `fuelrod-backup init --section backup` maintains it.
 # INCREMENTAL_DATABASES=["app","crm"]
+# PostgreSQL: track only these schemas for increments (JSON list; blank = every schema). Tables in other
+# schemas are captured by each full backup, not by increments. `fuelrod-backup init incremental` maintains it.
+# Databases that are never backed up when no --db is given (per engine: PG_/MY_/MS_BACKUP_EXCLUDE_DATABASES):
+# BACKUP_EXCLUDE_DATABASES=["scratch","test"]
+# INCREMENTAL_SCHEMAS=["fuelrod"]
+# Per database instead of one list for all (wins over INCREMENTAL_SCHEMAS; `init incremental` asks per database):
+# INCREMENTAL_DB_SCHEMAS={"fuelrod":["fuelrod"],"crm":["sales","audit"]}
 
 # ── Encryption at rest ──────────────────────────────────────
 # ENCRYPT=false
@@ -147,7 +210,7 @@ MSSQL_BACKUP_DIR=/var/opt/mssql/backups
 # NOTIFY_HOOK_SUCCESS=
 # NOTIFY_HOOK_FAILURE=
 
-# ── Off-site sync: S3 and generic remote (set with `fuelrod-backup sync-init`) ──
+# ── Off-site sync: S3 and generic remote (set with `fuelrod-backup init sync`) ──
 # S3_REMOTE=s3-backup
 # S3_BUCKET=
 # S3_PREFIX=

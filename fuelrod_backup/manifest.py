@@ -40,15 +40,23 @@ def fingerprint(files: Iterable[RemoteFile]) -> str:
     return digest.hexdigest()[:24]
 
 
-def build(files: Iterable[RemoteFile]) -> dict:
-    """Manifest document for *files* (relative paths, forward slashes)."""
+def build(files: Iterable[RemoteFile], chains: dict[str, dict] | None = None) -> dict:
+    """
+    Manifest document for *files* (relative paths, forward slashes).
+
+    *chains* is the optional incremental-chain summary (see ``chains.py``). It is not part of the fingerprint,
+    which covers the files only, and readers that do not know it simply ignore it.
+    """
     rows = sorted((f for f in files if f.path != MANIFEST_NAME), key=lambda f: f.path)
-    return {
+    document = {
         "version": VERSION,
         "generated": int(time.time()),
         "fingerprint": fingerprint(rows),
         "files": [{"path": f.path, "size": f.size, "mtime": int(f.mtime)} for f in rows],
     }
+    if chains:
+        document["chains"] = chains
+    return document
 
 
 def parse(document: object) -> list[RemoteFile] | None:
@@ -99,8 +107,10 @@ def _atomic_write(path: Path, document: dict) -> None:
 
 def write_local(base_dir: Path) -> Path:
     """Rewrite ``<base_dir>/manifest.json`` from what is on disk. Cheap: one local walk."""
+    from .chains import chains_from_states
+
     target = Path(base_dir) / MANIFEST_NAME
-    _atomic_write(target, build(scan_local(base_dir)))
+    _atomic_write(target, build(scan_local(base_dir), chains_from_states(base_dir)))
     return target
 
 
@@ -117,8 +127,10 @@ def _join(remote_path: str, name: str) -> str:
     return remote_path + name if remote_path.endswith(":") else remote_path.rstrip("/") + "/" + name
 
 
-def read_remote(remote_path: str, extra: list[str]) -> tuple[list[RemoteFile], str] | None:
-    """(files, fingerprint) from the manifest at *remote_path*, or None when absent / unusable."""
+def read_remote_full(remote_path: str, extra: list[str]) -> tuple[list[RemoteFile], str, dict[str, dict]] | None:
+    """(files, fingerprint, chains) from the manifest at *remote_path*, or None when absent / unusable."""
+    from .chains import parse_chains
+
     code, out, _err = _run_rclone(["cat", _join(remote_path, MANIFEST_NAME), *extra], timeout=120)
     if code != 0 or not out.strip():
         return None
@@ -127,7 +139,13 @@ def read_remote(remote_path: str, extra: list[str]) -> tuple[list[RemoteFile], s
     except ValueError:
         return None
     files = parse(document)
-    return (files, document["fingerprint"]) if files is not None else None
+    return (files, document["fingerprint"], parse_chains(document)) if files is not None else None
+
+
+def read_remote(remote_path: str, extra: list[str]) -> tuple[list[RemoteFile], str] | None:
+    """(files, fingerprint) from the manifest at *remote_path*, or None when absent / unusable."""
+    found = read_remote_full(remote_path, extra)
+    return (found[0], found[1]) if found is not None else None
 
 
 def upload_remote(remote_path: str, extra: list[str], document: dict) -> None:
@@ -145,9 +163,20 @@ def upload_remote(remote_path: str, extra: list[str], document: dict) -> None:
         raise StorageError(f"could not write the manifest: {lines[-1] if lines else f'exit {code}'}")
 
 
-def refresh_remote(remote_path: str, extra: list[str]) -> dict:
-    """List *remote_path* once and publish an up-to-date manifest there. Returns the document."""
+def refresh_remote(remote_path: str, extra: list[str], chains: dict[str, dict] | None = None) -> dict:
+    """
+    List *remote_path* once and publish an up-to-date manifest there. Returns the document.
+
+    *chains* (this machine's incremental chains) are merged over the ones already published, so a database this
+    machine does not back up keeps its entry; an entry whose base file is no longer on the destination is dropped.
+    """
     files = [f for f in list_remote(remote_path, extra) if f.path != MANIFEST_NAME]
-    document = build(files)
+    merged: dict[str, dict] = {}
+    if chains is not None:
+        existing = read_remote_full(remote_path, extra)
+        merged = {**(existing[2] if existing else {}), **chains}
+        listed = {f.path for f in files}
+        merged = {k: v for k, v in merged.items() if f"{k}/{v['base']}" in listed}
+    document = build(files, merged)
     upload_remote(remote_path, extra, document)
     return document

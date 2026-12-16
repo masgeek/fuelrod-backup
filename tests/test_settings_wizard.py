@@ -11,6 +11,7 @@ import typer
 
 import fuelrod_backup.cli as cli_mod
 from fuelrod_backup import settings as st
+from fuelrod_backup.commands import init_config, init_prompts
 from fuelrod_backup.config import Config, _load_ops, _load_pull, _parse_env_file
 
 SECRETISH = "placeholder-" + "value"
@@ -44,7 +45,7 @@ class TestEveryKeyHasAWizard:
     def test_every_non_core_setting_names_the_command_that_sets_it(self):
         for s in st.SETTINGS:
             if s.group == "remote":
-                assert s.wizard in ("push-init", "pull-init", "sync-init"), s.key
+                assert s.wizard in ("init push", "init pull", "init sync"), s.key
             elif s.advanced:
                 assert s.wizard == "init"
 
@@ -161,7 +162,7 @@ class TestAdvancedWizard:
         cfg.write_text("# mine\nDB_TYPE=postgres\nDB_PASSWORD=secret\nPULL_REMOTE=akilimo-bkp:db\n")
         q = FakeQ({"RETENTION": "daily=7,weekly=4", "PUSH_QUOTA": "50G", "NOTIFY_ON": "failure",
                    "NOTIFY_URL": "https://hooks.example.com/x"})
-        cli_mod._run_advanced(q, cfg, ["storage", "quota", "notifications"])
+        init_prompts._run_advanced(q, cfg, ["storage", "quota", "notifications"])
         raw = _parse_env_file(cfg)
         assert raw["RETENTION"] == "daily=7,weekly=4" and raw["PUSH_QUOTA"] == "50G"
         assert raw["NOTIFY_ON"] == "failure" and raw["NOTIFY_URL"] == "https://hooks.example.com/x"
@@ -171,16 +172,16 @@ class TestAdvancedWizard:
     def test_defaults_are_not_written_to_the_file(self, tmp_path):
         cfg = tmp_path / ".backup"
         cfg.write_text("DB_TYPE=postgres\n")
-        cli_mod._run_advanced(FakeQ({}), cfg, ["push", "pull", "storage"])
+        init_prompts._run_advanced(FakeQ({}), cfg, ["push", "pull", "storage"])
         assert cfg.read_text() == "DB_TYPE=postgres\n"  # nothing changed: all answers were the defaults
 
     def test_only_applicable_settings_are_asked(self, tmp_path):
         cfg = tmp_path / ".backup"
         q = FakeQ({"ENCRYPT": False})
-        cli_mod._run_advanced(q, cfg, ["encryption"])
+        init_prompts._run_advanced(q, cfg, ["encryption"])
         assert q.asked == ["ENCRYPT"]  # tool / recipient / files are skipped while encryption is off
         q = FakeQ({"ENCRYPT": True, "ENCRYPT_TOOL": "gpg", "ENCRYPT_RECIPIENT": "me@example.com"})
-        cli_mod._run_advanced(q, cfg, ["encryption"])
+        init_prompts._run_advanced(q, cfg, ["encryption"])
         raw = _parse_env_file(cfg)
         assert (raw["ENCRYPT"], raw["ENCRYPT_TOOL"]) == ("true", "gpg")
         assert raw["ENCRYPT_RECIPIENT"] == "me@example.com"
@@ -188,41 +189,41 @@ class TestAdvancedWizard:
     def test_invalid_answers_are_asked_again(self, tmp_path):
         cfg = tmp_path / ".backup"
         q = FakeQ({"PUSH_QUOTA": ["lots", "50G"]})
-        cli_mod._run_advanced(q, cfg, ["quota"])
+        init_prompts._run_advanced(q, cfg, ["quota"])
         assert _parse_env_file(cfg)["PUSH_QUOTA"] == "50G"
 
     def test_clearing_an_existing_value_removes_the_key(self, tmp_path):
         cfg = tmp_path / ".backup"
         cfg.write_text("RETENTION=daily=3\nBASE_DIR=/x\n")
-        cli_mod._run_advanced(FakeQ({"RETENTION": ""}), cfg, ["storage"])
+        init_prompts._run_advanced(FakeQ({"RETENTION": ""}), cfg, ["storage"])
         raw = _parse_env_file(cfg)
         assert "RETENTION" not in raw and raw["BASE_DIR"] == "/x"
 
     def test_secret_blank_keeps_the_current_value(self, tmp_path):
         setting = st.BY_KEY["DB_PASSWORD"]
-        assert cli_mod._ask_setting(FakeQ({}), setting, "old") is None
+        assert init_prompts._ask_setting(FakeQ({}), setting, "old") is None
 
     def test_declining_the_save_changes_nothing(self, tmp_path):
         cfg = tmp_path / ".backup"
         cfg.write_text("A=1\n")
         with pytest.raises(Exception):  # noqa: B017 — typer.Exit
-            cli_mod._run_advanced(FakeQ({"PUSH_LATEST": "9"}, save=False), cfg, ["push"])
+            init_prompts._run_advanced(FakeQ({"PUSH_LATEST": "9"}, save=False), cfg, ["push"])
         assert cfg.read_text() == "A=1\n"
 
     def test_picker_when_no_section_is_given(self, tmp_path):
         cfg = tmp_path / ".backup"
         q = FakeQ({"PUSH_LATEST": "9"}, sections=["push"])
-        cli_mod._run_advanced(q, cfg, None)
+        init_prompts._run_advanced(q, cfg, None)
         assert _parse_env_file(cfg)["PUSH_LATEST"] == "9"
 
     def test_no_selection_is_a_no_op(self, tmp_path):
         cfg = tmp_path / ".backup"
-        cli_mod._run_advanced(FakeQ({}, sections=[]), cfg, None)
+        init_prompts._run_advanced(FakeQ({}, sections=[]), cfg, None)
         assert not cfg.exists()
 
     def test_bool_values_are_stored_as_true_false(self, tmp_path):
         cfg = tmp_path / ".backup"
-        cli_mod._run_advanced(FakeQ({"PUSH_DELETE_LOCAL": False, "MANIFEST": False}), cfg, ["push", "storage"])
+        init_prompts._run_advanced(FakeQ({"PUSH_DELETE_LOCAL": False, "MANIFEST": False}), cfg, ["push", "storage"])
         raw = _parse_env_file(cfg)
         assert raw["PUSH_DELETE_LOCAL"] == "false" and raw["MANIFEST"] == "false"
 
@@ -231,7 +232,7 @@ class TestInitCommand:
     def test_list_json_contains_every_setting(self, tmp_path, capsys):
         cfg = tmp_path / ".backup"
         cfg.write_text(f"RETENTION=daily=7\nDB_PASSWORD={SECRETISH}\n")
-        cli_mod._print_settings(cfg, as_json=True)
+        init_config._print_settings(cfg, as_json=True)
         data = json.loads(capsys.readouterr().out)
         assert {r["key"] for r in data["settings"]} == set(st.BY_KEY)
         by_key = {r["key"]: r for r in data["settings"]}
@@ -239,11 +240,11 @@ class TestInitCommand:
         assert by_key["DB_PASSWORD"]["value"] == "***"  # never printed
         assert by_key["PUSH_QUOTA"]["value"] is None
         assert by_key["PUSH_QUOTA"]["configure_with"] == "init --section quota"
-        assert by_key["PULL_REMOTE"]["configure_with"] == "pull-init"
+        assert by_key["PULL_REMOTE"]["configure_with"] == "init pull"
 
     def test_unknown_section_is_a_usage_error(self, tmp_path):
         with pytest.raises((SystemExit, typer.Exit)):
-            cli_mod.init_config(output=tmp_path / ".backup", section=["nope"], advanced=False,
+            init_config.init_config(output=tmp_path / ".backup", section=["nope"], advanced=False,
                                 list_settings=False, as_json=False)
 
 
@@ -255,12 +256,63 @@ class TestDocsStayInSync:
 
     def test_every_command_is_in_the_readme_command_list(self):
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
-        names = {c.name or c.callback.__name__.replace("_", "-") for c in cli_mod.app.registered_commands}
+        names = {
+            c.name or c.callback.__name__.replace("_", "-")
+            for c in cli_mod.app.registered_commands if not c.hidden  # hidden = short aliases (bk, rs, ls)
+        }
         missing = sorted(n for n in names if f"fuelrod-backup {n}" not in readme)
         assert not missing, f"add {missing} to the CLI Commands list in README.md"
+        groups = {g.name for g in cli_mod.app.registered_groups if not g.hidden}
+        assert not sorted(n for n in groups if f"fuelrod-backup {n}" not in readme), "document every command group"
 
     def test_every_module_is_in_the_architecture_doc(self):
         doc = (ROOT / "docs" / "ARCHITECTURE.md").read_text(encoding="utf-8")
-        modules = sorted(p.stem for p in (ROOT / "fuelrod_backup").glob("*.py") if p.stem != "__init__")
+        skip = ("__init__", "__main__")
+        modules = sorted(p.stem for p in (ROOT / "fuelrod_backup").glob("*.py") if p.stem not in skip)
         missing = [m for m in modules if f"`{m}.py`" not in doc]
         assert not missing, f"add {missing} to the module table in docs/ARCHITECTURE.md"
+
+
+class TestFocusedInitCommands:
+    def test_every_setting_is_reachable_from_exactly_one_init_command(self):
+        owners: dict[str, list[str]] = {}
+        for name, (_title, keys) in st.INIT_COMMANDS.items():
+            for key in keys:
+                owners.setdefault(key, []).append(f"init {name}")
+        for name, keys in st.INIT_EXTRAS.items():
+            for key in keys:
+                owners.setdefault(key, []).append(f"init {name}")
+        dedicated = {  # asked by their own interactive flow rather than the generic per-feature loop
+            "INCREMENTAL": "init incremental", "INCREMENTAL_KEEP": "init incremental",
+            "INCREMENTAL_MIN_SIZE": "init incremental",
+            "INCREMENTAL_DATABASES": "init incremental", "BACKUP_DATABASES": "init databases",
+            "INCREMENTAL_SCHEMAS": "init incremental", "MYSQL_BINLOG_CMD": "init incremental",
+            "INCREMENTAL_DB_SCHEMAS": "init incremental", "BACKUP_EXCLUDE_DATABASES": "init databases",
+            "RESTORE_DIRS": "init restore",
+        }
+        for key, command in dedicated.items():
+            owners.setdefault(key, []).append(command)
+        for s in st.SETTINGS:
+            if s.wizard != "init" and s.key not in dedicated:  # per-engine lists and remote keys
+                owners.setdefault(s.key, []).append(s.wizard)
+        missing = [s.key for s in st.SETTINGS if s.key not in owners]
+        dupes = {k: v for k, v in owners.items() if len(v) > 1}
+        assert not missing, f"settings no init command asks about: {missing}"
+        assert not dupes, f"settings asked by several init commands: {dupes}"
+
+    def test_every_command_is_registered_and_listed_in_the_readme(self):
+        from pathlib import Path
+
+        readme = (Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
+        registered = {c.name for c in cli_mod.init_app.registered_commands}
+        for name in st.INIT_COMMANDS:
+            assert name in registered, name
+            assert f"fuelrod-backup init {name}" in readme, name
+
+    def test_focused_command_asks_only_its_own_keys(self, tmp_path):
+        cfg = tmp_path / ".backup"
+        q = FakeQ({"KEEP_LAST": "2", "BASE_DIR": str(tmp_path)})
+        keys = set(st.INIT_COMMANDS["storage"][1])
+        init_prompts._run_advanced(q, cfg, ["core", "storage"], only_keys=keys, title="Backup folder")
+        assert set(filter(None, q.asked)) <= keys
+        assert _parse_env_file(cfg)["KEEP_LAST"] == "2"

@@ -9,6 +9,7 @@ from unittest.mock import MagicMock
 import pytest
 import typer
 
+from fuelrod_backup.commands import backup_restore
 from fuelrod_backup.config import Config, DbType
 from fuelrod_backup.restore import (
     _list_backup_files,
@@ -130,50 +131,45 @@ class TestNonInteractiveRestore:
         return calls
 
     def test_requires_project(self, monkeypatch, tmp_path):
-        import fuelrod_backup.cli as cli_mod
         cfg = _cfg()
         cfg.base_dir = str(tmp_path)
-        monkeypatch.setattr(cli_mod, "load_config", lambda *a, **k: cfg)
+        monkeypatch.setattr("fuelrod_backup.commands.backup_restore.load_config", lambda *a, **k: cfg)
         with pytest.raises(SystemExit):
-            cli_mod.restore(no_interactive=True, databases=["app"])
+            backup_restore.restore(no_interactive=True, databases=["app"])
 
     def test_requires_db(self, monkeypatch, tmp_path):
-        import fuelrod_backup.cli as cli_mod
         cfg = _cfg()
         cfg.base_dir = str(tmp_path)
-        monkeypatch.setattr(cli_mod, "load_config", lambda *a, **k: cfg)
+        monkeypatch.setattr("fuelrod_backup.commands.backup_restore.load_config", lambda *a, **k: cfg)
         with pytest.raises((SystemExit, typer.Exit)):
-            cli_mod.restore(no_interactive=True, project="proj")
+            backup_restore.restore(no_interactive=True, project="proj")
 
     def test_plan_only_without_yes(self, monkeypatch, tmp_path):
-        import fuelrod_backup.cli as cli_mod
         cfg = _cfg()
         cfg.base_dir = str(tmp_path)
-        monkeypatch.setattr(cli_mod, "load_config", lambda *a, **k: cfg)
+        monkeypatch.setattr("fuelrod_backup.commands.backup_restore.load_config", lambda *a, **k: cfg)
         calls = self._patch(monkeypatch)
-        cli_mod.restore(no_interactive=True, project="proj", databases=["app"], yes=False)
+        backup_restore.restore(no_interactive=True, project="proj", databases=["app"], yes=False)
         assert calls[0]["interactive"] is False
         assert calls[0]["yes"] is False
         assert calls[0]["database"] == "app"
 
     def test_multiple_databases_restore_each(self, monkeypatch, tmp_path):
-        import fuelrod_backup.cli as cli_mod
         cfg = _cfg()
         cfg.base_dir = str(tmp_path)
-        monkeypatch.setattr(cli_mod, "load_config", lambda *a, **k: cfg)
+        monkeypatch.setattr("fuelrod_backup.commands.backup_restore.load_config", lambda *a, **k: cfg)
         calls = self._patch(monkeypatch)
-        cli_mod.restore(
+        backup_restore.restore(
             no_interactive=True, project="proj", databases=["one", "two"], yes=True
         )
         assert [c["database"] for c in calls] == ["one", "two"]
 
     def test_interactive_rejects_multiple_databases(self, monkeypatch, tmp_path):
-        import fuelrod_backup.cli as cli_mod
         cfg = _cfg()
         cfg.base_dir = str(tmp_path)
-        monkeypatch.setattr(cli_mod, "load_config", lambda *a, **k: cfg)
+        monkeypatch.setattr("fuelrod_backup.commands.backup_restore.load_config", lambda *a, **k: cfg)
         with pytest.raises((SystemExit, typer.Exit)):
-            cli_mod.restore(databases=["one", "two"])
+            backup_restore.restore(databases=["one", "two"])
 
 
 class TestDirectEngineDir:

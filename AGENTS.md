@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Python 3.13+ (CI covers 3.13–3.15), Poetry-managed CLI (`fuelrod-backup`, short alias `fr-bkp`).
+Python 3.13+ (CI covers 3.13–3.15), Poetry-managed CLI (`fuelrod-backup`, short aliases `fr-bkp`, `fbkp`).
 
 ## Commands
 
@@ -96,5 +96,10 @@ Integration tests skip unless `IT_PG_HOST` / `IT_MY_HOST` (plus matching `_PORT`
 - `develop` is the integration branch, `main` is release. PRs target `main`/`develop`.
 - `build` is the last stage of `CI` (the standalone build workflow was folded in); `release-pr` opens the develop→main PR via `workflow_run` after a green `CI` on `develop`; all jobs share `.github/actions/setup-poetry`; `release` runs when a PR is
   merged into `main` (and on manual dispatch).
+- The package version is derived from Git tags by `poetry-dynamic-versioning`; `pyproject.toml` only holds a `0.0.0`
+  placeholder and CI never commits a version bump. `release.yml` forces the new tag with
+  `POETRY_DYNAMIC_VERSIONING_BYPASS=<tag>` at build time, so PyPI always matches it. Locally `poetry build` gives
+  `6.1.1.dev2+g<sha>` after a tag (or `0.0.0` without the plugin: `poetry self add "poetry-dynamic-versioning[plugin]"`);
+  force any version with `POETRY_DYNAMIC_VERSIONING_BYPASS=1.2.3 poetry build`. Builds need tags (`fetch-depth: 0`).
 - Conventional Commits (`feat:`, `fix:`, `refactor:`, `chore:`, `test:`); bodies reference `VUL-nn` / issues.
 - `CLAUDE.md` only contains `@AGENTS.md` — edit this file, not both.

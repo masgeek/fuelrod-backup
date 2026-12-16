@@ -67,9 +67,9 @@ class TestState:
 
     def test_valid_state_round_trips(self, tmp_path):
         _write(tmp_path / "app_20260101_000000.dump", 100)
-        _state(tmp_path, {"base": "app_20260101_000000.dump", "signature": {"t": 1}})
+        _state(tmp_path, {"base": "app_20260101_000000.dump", "signature": {"public.t": 1}})
         loaded = _load_incremental_state(tmp_path)
-        assert loaded["signature"] == {"t": 1}
+        assert loaded["signature"] == {"public.t": 1}
 
     def test_corrupt_json_is_ignored(self, tmp_path):
         (tmp_path / ".incremental_state.json").write_text("{not json", encoding="utf-8")
@@ -81,7 +81,7 @@ class TestState:
 
     def test_vanished_base_forces_a_full_dump(self, tmp_path):
         # The increments on disk are worthless without their base.
-        _state(tmp_path, {"base": "deleted.dump", "signature": {"t": 1}})
+        _state(tmp_path, {"base": "deleted.dump", "signature": {"public.t": 1}})
         assert _load_incremental_state(tmp_path) is None
 
 
@@ -156,7 +156,7 @@ def _cfg(tmp_path: Path) -> Config:
 
 class TestBackupOne:
     def test_first_run_writes_a_full_dump_and_state(self, tmp_path):
-        adapter = _adapter({"users": 10})
+        adapter = _adapter({"public.users": 10})
         cfg = _cfg(tmp_path)
         out = _backup_one("app", cfg, adapter)
 
@@ -164,23 +164,23 @@ class TestBackupOne:
         adapter.backup_tables.assert_not_called()
         state = _load_incremental_state(tmp_path / "postgres" / "app")
         assert state["base"] == out.name
-        assert state["signature"] == {"users": 10}
+        assert state["signature"] == {"public.users": 10}
 
     def test_second_run_with_no_changes_writes_nothing(self, tmp_path):
         cfg = _cfg(tmp_path)
-        adapter = _adapter({"users": 10})
+        adapter = _adapter({"public.users": 10})
         _backup_one("app", cfg, adapter)
 
-        assert _backup_one("app", cfg, _adapter({"users": 10})) is None
+        assert _backup_one("app", cfg, _adapter({"public.users": 10})) is None
 
     def test_changed_tables_produce_an_increment(self, tmp_path):
         cfg = _cfg(tmp_path)
-        base = _backup_one("app", cfg, _adapter({"users": 10, "orders": 5}))
-        adapter = _adapter({"users": 10, "orders": 9})
+        base = _backup_one("app", cfg, _adapter({"public.users": 10, "public.orders": 5}))
+        adapter = _adapter({"public.users": 10, "public.orders": 9})
         inc = _backup_one("app", cfg, adapter)
 
         assert inc is not None and "_inc.dump" in inc.name
-        adapter.backup_tables.assert_called_once_with("app", inc, ["orders"])
+        adapter.backup_tables.assert_called_once_with("app", inc, ["public.orders"])
         # The base of the chain must not be replaced by the increment.
         state = _load_incremental_state(tmp_path / "postgres" / "app")
         assert state["base"] == base.name
@@ -188,8 +188,8 @@ class TestBackupOne:
     def test_incremental_disabled_always_takes_a_full_dump(self, tmp_path):
         cfg = _cfg(tmp_path)
         cfg.incremental = False
-        _backup_one("app", cfg, _adapter({"users": 10}))
-        out = _backup_one("app", cfg, _adapter({"users": 10}))
+        _backup_one("app", cfg, _adapter({"public.users": 10}))
+        out = _backup_one("app", cfg, _adapter({"public.users": 10}))
 
         assert out is not None and "_inc" not in out.name
 
@@ -204,20 +204,74 @@ class TestBackupOne:
     def test_compressed_increment_keeps_its_suffix(self, tmp_path):
         cfg = _cfg(tmp_path)
         cfg.compress = True
-        _backup_one("app", cfg, _adapter({"users": 10}))
-        inc = _backup_one("app", cfg, _adapter({"users": 11}))
+        _backup_one("app", cfg, _adapter({"public.users": 10}))
+        inc = _backup_one("app", cfg, _adapter({"public.users": 11}))
 
         assert inc is not None and inc.name.endswith("_inc.dump.gz")
 
     def test_manifest_records_the_base_and_tables(self, tmp_path):
         cfg = _cfg(tmp_path)
-        _backup_one("app", cfg, _adapter({"users": 10}))
-        _backup_one("app", cfg, _adapter({"users": 11}))
+        _backup_one("app", cfg, _adapter({"public.users": 10}))
+        _backup_one("app", cfg, _adapter({"public.users": 11}))
         manifest = sorted((tmp_path / "postgres" / "app").glob("manifest_*.txt"))[-1].read_text()
 
         assert "Mode      : incremental" in manifest
         assert "Tables    : 1 changed" in manifest
-        assert "  - users" in manifest
+        assert "  - public.users" in manifest
+
+    def test_full_chain_starts_a_new_base_and_never_drops_an_increment(self, tmp_path):
+        import os
+        import time
+
+        cfg = _cfg(tmp_path)
+        cfg.incremental_keep = 2
+        db_dir = tmp_path / "postgres" / "app"
+
+        first = _backup_one("app", cfg, _adapter({"public.users": 1}))
+        os.utime(first, (time.time() - 30, time.time() - 30))
+        inc1 = _backup_one("app", cfg, _adapter({"public.users": 2}))
+        os.utime(inc1, (time.time() - 20, time.time() - 20))
+        inc2 = _backup_one("app", cfg, _adapter({"public.users": 3}))
+        assert inc1.name.endswith("_inc.dump") and inc2.name.endswith("_inc.dump")
+        assert inc1.exists() and inc2.exists(), "increments inside the limit are all kept"
+        assert json.loads((db_dir / ".incremental_state.json").read_text())["chain_depth"] == 2
+
+        os.utime(inc2, (time.time() - 10, time.time() - 10))
+        new_base = _backup_one("app", cfg, _adapter({"public.users": 4}))
+        assert not new_base.name.endswith("_inc.dump"), "limit reached: a new full backup, not a third increment"
+        state = json.loads((db_dir / ".incremental_state.json").read_text())
+        assert state["base"] == new_base.name and state["chain_depth"] == 0
+
+    def test_depth_is_restored_for_state_written_without_it(self, tmp_path):
+        cfg = _cfg(tmp_path)
+        cfg.incremental_keep = 1
+        first = _backup_one("app", cfg, _adapter({"public.users": 1}))
+        db_dir = first.parent
+        state = json.loads((db_dir / ".incremental_state.json").read_text())
+        state.pop("chain_depth")
+        (db_dir / ".incremental_state.json").write_text(json.dumps(state))
+        assert _backup_one("app", cfg, _adapter({"public.users": 2})).name.endswith("_inc.dump")
+        assert not _backup_one("app", cfg, _adapter({"public.users": 3})).name.endswith("_inc.dump")
+
+    def test_failed_increment_leaves_no_artifact_behind(self, tmp_path):
+        cfg = _cfg(tmp_path)
+        _backup_one("app", cfg, _adapter({"app.orders": 1}))
+        for m in (tmp_path / "postgres" / "app").glob("manifest_*.txt"):
+            m.rename(m.with_name("manifest_20200101_000000.txt"))  # keep it apart from the next run's timestamp
+        broken = _adapter({"app.orders": 2})
+        broken.backup_tables.side_effect = RuntimeError("pg_dump failed")
+        with pytest.raises(RuntimeError):
+            _backup_one("app", cfg, broken)
+        db_dir = tmp_path / "postgres" / "app"
+        assert not list(db_dir.glob("*_inc.*"))
+        assert len(list(db_dir.glob("manifest_*.txt"))) == 1
+
+    def test_state_with_bare_table_names_starts_a_new_chain(self, tmp_path):
+        db_dir = tmp_path / "app"
+        db_dir.mkdir()
+        (db_dir / "app_20260101_000000.dump").write_text("x")
+        _state(db_dir, {"base": "app_20260101_000000.dump", "signature": {"orders": 1}})
+        assert _load_incremental_state(db_dir) is None
 
     @pytest.mark.parametrize("bad", ["../evil", "a/b", "..\\evil"])
     def test_database_name_is_still_validated(self, tmp_path, bad):

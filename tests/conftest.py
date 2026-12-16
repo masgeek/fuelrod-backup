@@ -35,6 +35,31 @@ def no_config_console(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _isolated_user_config(monkeypatch, tmp_path_factory):
+    """
+    Point every per-user config location at an empty temp dir.
+
+    A test that forgets to fake ``load_config`` (or patches the wrong module) would otherwise read the
+    developer's real ``%APPDATA%\\fuelrod-backup\\.backup`` and pass or fail depending on that machine.
+    """
+    home = tmp_path_factory.mktemp("home")
+    for var in ("APPDATA", "USERPROFILE", "HOME", "XDG_CONFIG_HOME"):
+        monkeypatch.setenv(var, str(home))
+
+
+@pytest.fixture(autouse=True)
+def _plain_help_output(monkeypatch):
+    """
+    Typer forces colour on CI (GITHUB_ACTIONS / FORCE_COLOR), which splits ``--db-type`` into escape codes
+    and breaks tests that look for option names in ``--help`` output. Tests always see plain text.
+    """
+    import typer.rich_utils as rich_utils
+
+    monkeypatch.setattr(rich_utils, "FORCE_TERMINAL", False, raising=False)
+    monkeypatch.setenv("NO_COLOR", "1")
+
+
+@pytest.fixture(autouse=True)
 def _no_real_rclone(monkeypatch):
     """
     Tests must never run a real rclone: CI has none, and a developer machine that does would hide tests
@@ -62,6 +87,6 @@ def _no_real_rclone(monkeypatch):
 
 
 def patch_rclone(monkeypatch, fake) -> None:
-    """Install *fake* as ``_run_rclone`` everywhere it is imported (storage, manifest and quota each bind it)."""
-    for module in ("storage", "manifest", "quota"):
+    """Install *fake* as ``_run_rclone`` wherever it is imported (storage, manifest, quota, chains bind it)."""
+    for module in ("storage", "manifest", "quota", "chains"):
         monkeypatch.setattr(f"fuelrod_backup.{module}._run_rclone", fake)

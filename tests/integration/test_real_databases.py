@@ -112,7 +112,7 @@ class TestPostgresIncremental:
         import psycopg
 
         from fuelrod_backup.backup import _backup_one, incremental_chain
-        from fuelrod_backup.restore import _perform_restore
+        from fuelrod_backup.restore import RestorePlan, _perform_restore
 
         def connect(dbname: str):
             return psycopg.connect(
@@ -142,8 +142,7 @@ class TestPostgresIncremental:
         try:
             _perform_restore(
                 pg_cfg, adapter, full, target,
-                toc=adapter.read_toc(full), selected_schemas=[], schema_args=[], schema_remap={},
-                scope_args=[], clean_args=[], table_args=[], role_args=["--no-owner"], jobs=1,
+                RestorePlan(toc=adapter.read_toc(full), role_args=["--no-owner"]),
                 extra_files=incremental_chain(full.parent, full, adapter.incremental_kind),
                 interactive=False, force=True,
             )

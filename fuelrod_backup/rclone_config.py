@@ -49,8 +49,10 @@ def list_remotes() -> list[str]:
     return _parser().sections()
 
 
-def remote_exists(name: str) -> bool:
-    return name in list_remotes()
+def remote_types() -> dict[str, str]:
+    """Remote name -> backend type (``s3``, ``drive``, ``sftp`` …). Only the type is read; secrets are not."""
+    parser = _parser()
+    return {name: parser.get(name, "type", fallback="?") for name in parser.sections()}
 
 
 def write_remote(name: str, section_type: str, options: dict[str, str]) -> Path:

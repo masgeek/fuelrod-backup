@@ -13,8 +13,9 @@ from . import prompt as questionary
 from .adapters import get_adapter
 from .adapters.base import DbAdapter
 from .config import Config
-from .notify import EXIT_ABORTED, EXIT_FAILURE
-from .output import emit, error, json_enabled, register
+from .notify import EXIT_ABORTED
+from .output import die as _die
+from .output import emit, fail_step, json_enabled, register
 
 console = register(Console())
 
@@ -23,14 +24,6 @@ def _section(title: str) -> None:
     console.print()
     console.rule(f"[bold green]{title}[/]")
     console.print()
-
-
-def _die(msg: str) -> None:
-    if json_enabled():
-        error(msg)
-        sys.exit(EXIT_FAILURE)
-    console.print(f"[bold red]ERROR:[/] {msg}")
-    sys.exit(1)
 
 
 def run_create(cfg: Config) -> None:
@@ -137,8 +130,7 @@ def _create_database(cfg: Config, adapter: DbAdapter) -> None:
                 total=1, completed=1,
             )
         except Exception as exc:
-            progress.update(task, description="[red]✗ Create failed[/]", total=1, completed=1)
-            _die(f"Create failed: {exc}")
+            fail_step(progress, task, "Create failed", f"Create failed: {exc}")
 
     if json_enabled():
         emit({
@@ -220,8 +212,7 @@ def _create_schema(cfg: Config, adapter: DbAdapter) -> None:
                 total=1, completed=1,
             )
         except Exception as exc:
-            progress.update(task, description="[red]✗ Create failed[/]", total=1, completed=1)
-            _die(f"Create failed: {exc}")
+            fail_step(progress, task, "Create failed", f"Create failed: {exc}")
 
     if json_enabled():
         emit({

@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 import uuid
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 
@@ -19,9 +20,11 @@ from .adapters import get_adapter
 from .adapters.base import DbAdapter
 from .config import Config
 from .crypto import CryptoError, decrypt_if_needed, is_encrypted
-from .fileutil import gunzip_to_temp, human_size
-from .notify import EXIT_ABORTED, EXIT_FAILURE, EXIT_OK, notify, report_delivery_errors
-from .output import emit, error, json_enabled, register
+from .fileutil import gunzip_to_temp, human_file_size
+from .notify import EXIT_ABORTED, EXIT_OK, notify, report_delivery_errors
+from .output import die as _die
+from .output import emit, fail_step, json_enabled, register
+from .pgdump_dir import unpacked
 from .procenv import minimal_env
 
 console = register(Console())
@@ -43,18 +46,6 @@ def _section(title: str) -> None:
     console.print()
     console.rule(f"[bold cyan]{title}[/]")
     console.print()
-
-
-def _die(msg: str) -> None:
-    if json_enabled():
-        error(msg)
-        sys.exit(EXIT_FAILURE)
-    console.print(f"[bold red]ERROR:[/] {msg}")
-    sys.exit(1)
-
-
-def _human_size(path: Path) -> str:
-    return human_size(path.stat().st_size)
 
 
 def _validate_resolved_path(resolved: Path, expected_base: Path) -> None:
@@ -173,7 +164,7 @@ def _step_connection(cfg: Config, adapter: DbAdapter) -> None:
     else:
         console.print(f"  Mode   : Direct — {cfg.host}:{cfg.port}")
     console.print(f"  User   : {cfg.user}")
-    console.print(f"  Source : {cfg.base_dir}")
+    console.print(f"  Source : {cfg.restore_root()}")
     console.print()
 
     if questionary.confirm("Override connection settings?", default=False).ask():
@@ -192,11 +183,53 @@ def _step_connection(cfg: Config, adapter: DbAdapter) -> None:
     console.print("[green]Connection OK.[/]")
 
 
+def choose_restore_root(cfg: Config, source_dir: str | None = None, interactive: bool = True) -> str:
+    """
+    Decide which backup root this restore reads from and store it in ``cfg.restore_dir``.
+
+    ``--from-dir`` wins. Otherwise BASE_DIR plus RESTORE_DIRS are the candidates; when more than one
+    exists and the run is interactive the user picks one. Non-interactive runs use BASE_DIR.
+    """
+    from .config import looks_remote
+
+    if source_dir and looks_remote(source_dir):
+        cfg.restore_dir = source_dir.strip()  # an rclone remote: its backups are downloaded once the engine is known
+        return cfg.restore_dir
+    if source_dir:
+        path = Path(source_dir).expanduser()
+        if not path.is_dir():
+            _die(f"--from-dir is not a directory: {path}")
+        cfg.restore_dir = str(path.resolve())
+        return cfg.restore_dir
+    existing = [r for r in cfg.restore_roots() if looks_remote(r) or Path(r).is_dir()]
+    if len(existing) > 1 and interactive and sys.stdin.isatty():
+        from .engine_select import available_engines
+
+        choices = []
+        for root in cfg.restore_roots():
+            remote = looks_remote(root)
+            usable = remote or Path(root).is_dir()
+            found = ", ".join(available_engines(root)) if usable else ""
+            note = f"[{found}]" if found else ("[no engine folders]" if usable else "[not found]")
+            tag = "  (BASE_DIR)" if root == cfg.base_dir else ("  (remote)" if remote else "")
+            choices.append(questionary.Choice(title=f"{root}{tag}  {note}", value=root, disabled=(
+                None if usable else "directory not found"
+            )))
+        picked = questionary.select("Restore from which backup folder?", choices=choices, default=existing[0]).ask()
+        if not picked:
+            _die("No backup folder selected.")
+        cfg.restore_dir = picked if looks_remote(picked) else str(Path(picked).resolve())
+    elif len(existing) == 1 and existing[0] != cfg.base_dir:
+        only = existing[0]  # BASE_DIR is missing; the one root that exists
+        cfg.restore_dir = only if looks_remote(only) else str(Path(only).resolve())
+    return cfg.restore_root()
+
+
 def _step_select_top_dir(cfg: Config) -> Path:
     """Step 2: pick a top-level project/group folder from BASE_DIR."""
     _section("Step 2 — Select Project Directory")
 
-    base = Path(cfg.base_dir).resolve()
+    base = Path(cfg.restore_root()).resolve()
     top_dirs = sorted([d for d in base.iterdir() if d.is_dir() and not d.is_symlink()])
     if not top_dirs:
         _die(f"No directories found in {base}")
@@ -220,7 +253,7 @@ def _step_select_top_dir(cfg: Config) -> Path:
 
 def _direct_engine_dir(cfg: Config) -> Path | None:
     """BASE_DIR/<engine> when backups are written straight under BASE_DIR (no project level)."""
-    engine_dir = Path(cfg.base_dir).resolve() / cfg.db_type.value
+    engine_dir = Path(cfg.restore_root()).resolve() / cfg.db_type.value
     return engine_dir if engine_dir.is_dir() and not engine_dir.is_symlink() else None
 
 
@@ -274,7 +307,7 @@ def _step_select_file(db_dir: Path, database: str) -> Path:
     table.add_column("File", min_width=46)
     table.add_column("Size", justify="right")
     for i, f in enumerate(backups):
-        table.add_row(str(i), f.name, _human_size(f))
+        table.add_row(str(i), f.name, human_file_size(f))
     console.print(table)
 
     choices = [questionary.Choice(title=f.name, value=f) for f in backups]
@@ -580,36 +613,38 @@ def _execute_pg_restore_v2(
             tmp_plain = gunzip_to_temp(backup_file)
             work_file = tmp_plain
 
-        if cfg.use_docker:
-            ctr_path = f"/tmp/pg_restore_{uuid.uuid4().hex}.dump"  # noqa: S108 — inside the container, unique per call
-            subprocess.run(
-                ["docker", "cp", str(work_file), f"{cfg.service}:{ctr_path}"],
-                check=True,
-                env=minimal_env(),
-            )
-            subprocess.run(
-                [
-                    "docker", "exec", "-i",
-                    "-e", "PGPASSWORD",
-                    "-e", "PGUSER",
-                    cfg.service,
-                    cfg.pg_restore_cmd,
-                    *base_args,
-                    ctr_path,
-                ],
-                env=env,
-                check=True,
-            )
-        else:
-            subprocess.run(
-                [cfg.pg_restore_cmd, *base_args, str(work_file)],
-                env=env,
-                check=True,
-            )
+        # A parallel dump is a packed folder: pg_restore takes the unpacked folder as its input path.
+        with unpacked(work_file) as source:
+            if cfg.use_docker:
+                ctr_path = f"/tmp/pg_restore_{uuid.uuid4().hex}.dump"  # noqa: S108 — in the container, unique per call
+                subprocess.run(
+                    ["docker", "cp", str(source), f"{cfg.service}:{ctr_path}"],
+                    check=True,
+                    env=minimal_env(),
+                )
+                subprocess.run(
+                    [
+                        "docker", "exec", "-i",
+                        "-e", "PGPASSWORD",
+                        "-e", "PGUSER",
+                        cfg.service,
+                        cfg.pg_restore_cmd,
+                        *base_args,
+                        ctr_path,
+                    ],
+                    env=env,
+                    check=True,
+                )
+            else:
+                subprocess.run(
+                    [cfg.pg_restore_cmd, *base_args, str(source)],
+                    env=env,
+                    check=True,
+                )
     finally:
         if ctr_path:
             subprocess.run(
-                ["docker", "exec", cfg.service, "rm", "-f", ctr_path],
+                ["docker", "exec", cfg.service, "rm", "-rf", ctr_path],
                 check=False,
                 env=minimal_env(),
             )
@@ -675,21 +710,29 @@ def _prepare_target_db(
     adapter.create_db(target)
 
 
+@dataclass
+class RestorePlan:
+    """What to restore and how, decided before anything is executed (from prompts or from options)."""
+
+    toc: str = ""
+    selected_schemas: list[str] = field(default_factory=list)
+    schema_args: list[str] = field(default_factory=list)
+    schema_remap: dict[str, str] = field(default_factory=dict)
+    scope_args: list[str] = field(default_factory=list)
+    clean_args: list[str] = field(default_factory=list)
+    table_args: list[str] = field(default_factory=list)
+    role_args: list[str] = field(default_factory=list)
+    jobs: int = 1
+    dry_run: bool = False
+
+
 def _perform_restore(
         cfg: Config,
         adapter: DbAdapter,
         backup_file: Path,
         target_db: str,
+        plan: RestorePlan,
         *,
-        toc: str,
-        selected_schemas: list[str],
-        schema_args: list[str],
-        schema_remap: dict[str, str],
-        scope_args: list[str],
-        clean_args: list[str],
-        table_args: list[str],
-        role_args: list[str],
-        jobs: int,
         extra_files: list[Path] | None = None,
         interactive: bool = True,
         force: bool = False,
@@ -721,22 +764,22 @@ def _perform_restore(
         try:
             if adapter.supports_toc:
                 restore_args: list[str] = []
-                restore_args += clean_args
-                restore_args += scope_args
-                restore_args += schema_args
-                restore_args += table_args
-                restore_args += role_args
-                if jobs > 1:
-                    restore_args += ["-j", str(jobs)]
+                restore_args += plan.clean_args
+                restore_args += plan.scope_args
+                restore_args += plan.schema_args
+                restore_args += plan.table_args
+                restore_args += plan.role_args
+                if plan.jobs > 1:
+                    restore_args += ["-j", str(plan.jobs)]
 
                 # Increments are additive on top of the base, so they carry
                 # only the narrowing options — never --clean/--if-exists,
                 # which would wipe what the base just restored.
-                incremental_args = list(schema_args) + list(role_args)
-                if jobs > 1:
-                    incremental_args += ["-j", str(jobs)]
+                incremental_args = list(plan.schema_args) + list(plan.role_args)
+                if plan.jobs > 1:
+                    incremental_args += ["-j", str(plan.jobs)]
 
-                schemas_to_ensure = selected_schemas or _parse_schemas_from_toc(toc)
+                schemas_to_ensure = plan.selected_schemas or _parse_schemas_from_toc(plan.toc)
                 if schemas_to_ensure:
                     progress.update(task, description=f"[cyan]Ensuring {len(schemas_to_ensure)} schema(s)…[/]")
                     adapter.ensure_schemas(target_db, schemas_to_ensure)
@@ -747,7 +790,7 @@ def _perform_restore(
                 # Engine-native chains (MSSQL differential, MariaDB binlog) are
                 # applied as a single unit, because the base may need to be left
                 # unrecovered (NORECOVERY) until the last increment lands.
-                no_owner = "--no-owner" in role_args
+                no_owner = "--no-owner" in plan.role_args
                 progress.update(
                     task,
                     description=f"[cyan]Restoring {backup_file.name} + {len(extra_files)} increment(s)…[/]",
@@ -756,21 +799,21 @@ def _perform_restore(
                     target_db,
                     backup_file,
                     extra_files,
-                    schemas=selected_schemas,
+                    schemas=plan.selected_schemas,
                     no_owner=no_owner,
                 )
             else:
                 progress.update(task, description=f"[cyan]Restoring {backup_file.name}…[/]")
-                no_owner = "--no-owner" in role_args
+                no_owner = "--no-owner" in plan.role_args
                 adapter.restore_db(
                     target_db,
                     backup_file,
-                    schemas=selected_schemas,
+                    schemas=plan.selected_schemas,
                     no_owner=no_owner,
                 )
 
-            if adapter.supports_toc and schema_remap:
-                for src, dst in schema_remap.items():
+            if adapter.supports_toc and plan.schema_remap:
+                for src, dst in plan.schema_remap.items():
                     progress.update(task, description=f"[cyan]Remapping {src} → {dst}…[/]")
                     try:
                         adapter.remap_schema(src, dst, target_db)
@@ -792,20 +835,21 @@ def _perform_restore(
             progress.update(task, description=f"[green]✓ Restore complete → {target_db}[/]", total=1, completed=1)
 
         except subprocess.CalledProcessError as exc:
-            progress.update(task, description="[red]✗ Restore failed[/]", total=1, completed=1)
-            _die(f"Restore failed (exit {exc.returncode}). Check output above for details.")
+            fail_step(
+                progress, task, "Restore failed",
+                f"Restore failed (exit {exc.returncode}). Check output above for details.",
+            )
         except Exception as exc:
-            progress.update(task, description="[red]✗ Restore failed[/]", total=1, completed=1)
-            _die(f"Restore failed: {exc}")
+            fail_step(progress, task, "Restore failed", f"Restore failed: {exc}")
 
     if adapter.supports_toc:
         _section("Post-Restore Report")
         table_count = adapter.get_table_count(target_db)
         console.print(f"  Tables restored : {table_count}")
-        for schema in selected_schemas:
-            effective = schema_remap.get(schema, schema)
+        for schema in plan.selected_schemas:
+            effective = plan.schema_remap.get(schema, schema)
             cnt = adapter.get_table_count(target_db, schema=effective)
-            label = f"{schema} → {effective}" if schema in schema_remap else schema
+            label = f"{schema} → {effective}" if schema in plan.schema_remap else schema
             console.print(f"    {label:<36} {cnt} tables")
 
     _notify_finished(cfg, backup_file, target_db)
@@ -821,7 +865,27 @@ def _perform_restore(
     console.print(Panel(f"[bold green]RESTORE COMPLETE → {target_db}[/]", expand=False))
 
 
-def run_restore(cfg: Config, **kwargs) -> None:
+@dataclass
+class RestoreOptions:
+    """Every knob of one restore run; ``run_restore`` accepts them as keyword arguments."""
+
+    interactive: bool = True
+    project: str | None = None
+    database: str | None = None
+    file_name: str | None = None
+    target: str | None = None
+    scope: str = "full"
+    clean: bool = True
+    schemas: list[str] | None = None
+    no_owner: bool = False
+    dry_run: bool = False
+    yes: bool = False
+    incremental_chain: bool = False
+    force: bool = False
+    safety_dump: bool = False
+
+
+def run_restore(cfg: Config, opts: RestoreOptions | None = None, **kwargs) -> None:
     """Restore a database, serialised per engine with backups by a run lock."""
     from .lock import LockError, run_lock
 
@@ -829,102 +893,15 @@ def run_restore(cfg: Config, **kwargs) -> None:
         _die(f"Backup directory not found: {cfg.base_dir}")
     try:
         with run_lock(cfg.base_dir, cfg.db_type.value, "restore"):
-            _run_restore(cfg, **kwargs)
+            _run_restore(cfg, replace(opts or RestoreOptions(), **kwargs))
     except LockError as exc:
         _die(str(exc))
 
 
-def _run_restore(
-    cfg: Config,
-    *,
-    interactive: bool = True,
-    project: str | None = None,
-    database: str | None = None,
-    file_name: str | None = None,
-    target: str | None = None,
-    scope: str = "full",
-    clean: bool = True,
-    schemas: list[str] | None = None,
-    no_owner: bool = False,
-    dry_run: bool = False,
-    yes: bool = False,
-    incremental_chain: bool = False,
-    force: bool = False,
-    safety_dump: bool = False,
-) -> None:
-    """Restore a database from a dump file.
-
-    Interactive by default. With ``interactive=False`` every prompt is replaced
-    by an explicit option, so the command is safe to run from cron or CI.
-    """
-    if not interactive:
-        run_restore_noninteractive(
-            cfg,
-            project=project,
-            database=database,
-            file_name=file_name,
-            target=target,
-            scope=scope,
-            clean=clean,
-            schemas=schemas,
-            no_owner=no_owner,
-            dry_run=dry_run,
-            yes=yes,
-            incremental_chain=incremental_chain,
-            force=force,
-            safety_dump=safety_dump,
-        )
-        return
-
-    adapter = get_adapter(cfg)
-
-    if not cfg.password:
-        _die("Password is required. Set the appropriate *_PASSWORD variable in .backup.")
-    if not cfg.base_dir or not Path(cfg.base_dir).is_dir():
-        _die(f"Backup directory not found: {cfg.base_dir}")
-
-    console.print(Panel(f"[bold cyan]{cfg.db_type.value.upper()} Restore Wizard[/]", expand=False))
-
-    # Step 1 — Connection
-    _step_connection(cfg, adapter)
-
-    # Step 2 — BASE_DIR/<engine> is what `backup` writes; use it directly when present,
-    # otherwise let the user pick a project/group folder that contains <engine>.
-    engine_dir = _direct_engine_dir(cfg)
-    if engine_dir is None:
-        top_dir = _step_select_top_dir(cfg)
-        engine_dir = _resolve_engine_dir(top_dir, cfg.db_type.value)
-    console.print(f"  Engine dir : [dim]{engine_dir}[/]")
-
-    # Step 3 — Select database folder
-    db_dir, database = _step_select_database(engine_dir)
-
-    # Step 4 — Select backup file from that folder only
-    backup_file = _step_select_file(db_dir, database)
-    backup_file = _increment_base(backup_file)
-
-    if incremental_chain:
-        _die("--incremental-chain requires --no-interactive (the base file must be explicit).")
-
-    # Resolve the chain from the artifact on disk, before decryption copies the
-    # base to a temporary directory away from its increments.
-    chain = _resolve_chain(backup_file, incremental_chain, adapter)
-
-    if is_encrypted(backup_file):
-        console.print(f"  [cyan]Encrypted[/] artifact — decrypting with {cfg.encrypt_tool}…")
-        backup_file = _decrypt_for_restore(backup_file, cfg)
-
-    # ── PostgreSQL-specific: TOC, schema, role, scope analysis ─────
-    toc = ""
-    schema_args: list[str] = []
-    table_args: list[str] = []
-    role_args: list[str] = []
-    schema_remap: dict[str, str] = {}
-    scope_args: list[str] = []
-    clean_args: list[str] = []
-    jobs = 1
-    dry_run = False
-    selected_schemas: list[str] = []
+def _analyse_interactively(adapter: DbAdapter, backup_file: Path, database: str) -> RestorePlan:
+    """Read the dump (TOC for engines that have one) and ask the engine-specific questions."""
+    toc, schema_args, table_args, role_args, schema_remap = "", [], [], [], {}
+    scope_args, clean_args, jobs, dry_run, selected_schemas = [], [], 1, False, []
 
     if adapter.supports_toc:
         _section("Analysing Dump")
@@ -939,8 +916,7 @@ def _run_restore(
                 toc = adapter.read_toc(backup_file)
                 _p.update(_t, description="[green]✓ TOC loaded[/]", total=1, completed=1)
             except subprocess.CalledProcessError as exc:
-                _p.update(_t, description="[red]✗ TOC read failed[/]", total=1, completed=1)
-                _die(f"Failed to read dump TOC: {exc}")
+                fail_step(_p, _t, "TOC read failed", f"Failed to read dump TOC: {exc}")
 
         meta_lines = [
             line.lstrip("; ") for line in toc.splitlines()
@@ -978,30 +954,90 @@ def _run_restore(
     else:
         # MariaDB / plain SQL
         dry_run = questionary.confirm("Dry run? (show plan only — no changes made)", default=False).ask()
+    return RestorePlan(
+        toc=toc, selected_schemas=selected_schemas, schema_args=schema_args, schema_remap=schema_remap,
+        scope_args=scope_args, clean_args=clean_args, table_args=table_args, role_args=role_args, jobs=jobs,
+        dry_run=dry_run,
+    )
 
-    # Step 7 — Target database
-    target_db = _step_target_db(database, dry_run, adapter)
 
-    # ── Summary ────────────────────────────────────────────────────
+def _print_restore_summary(
+        cfg: Config, adapter: DbAdapter, backup_file: Path, target_db: str, plan: RestorePlan,
+) -> None:
     console.print()
     console.print(Panel("[bold]RESTORE SUMMARY[/]", expand=False))
     console.print(f"  Engine      : [cyan]{cfg.db_type.value}[/]")
     console.print(f"  Source file : [bold]{backup_file.name}[/]")
     console.print(f"  Target DB   : [bold]{target_db}[/]")
     if adapter.supports_schemas:
-        console.print(f"  Schemas     : {', '.join(selected_schemas) or 'all'}")
-        if schema_remap:
-            for src, dst in schema_remap.items():
+        console.print(f"  Schemas     : {', '.join(plan.selected_schemas) or 'all'}")
+        if plan.schema_remap:
+            for src, dst in plan.schema_remap.items():
                 console.print(f"  Remap       : [cyan]{src}[/] → [bold]{dst}[/]")
     if adapter.supports_toc:
-        console.print(f"  Scope       : {scope_args[0].lstrip('-') if scope_args else 'full'}")
-        console.print(f"  Drop first  : {'yes' if clean_args else 'no'}")
-        console.print(f"  Workers     : {jobs}")
-        console.print(f"  No-owner    : {'yes' if '--no-owner' in role_args else 'no'}")
-    console.print(f"  Dry run     : {dry_run}")
+        console.print(f"  Scope       : {plan.scope_args[0].lstrip('-') if plan.scope_args else 'full'}")
+        console.print(f"  Drop first  : {'yes' if plan.clean_args else 'no'}")
+        console.print(f"  Workers     : {plan.jobs}")
+        console.print(f"  No-owner    : {'yes' if '--no-owner' in plan.role_args else 'no'}")
+    console.print(f"  Dry run     : {plan.dry_run}")
     console.print()
 
-    if dry_run:
+
+def _run_restore(cfg: Config, o: RestoreOptions) -> None:
+    """Restore a database from a dump file.
+
+    Interactive by default. With ``interactive=False`` every prompt is replaced
+    by an explicit option, so the command is safe to run from cron or CI.
+    """
+    if not o.interactive:
+        run_restore_noninteractive(cfg, o)
+        return
+
+    adapter = get_adapter(cfg)
+
+    if not cfg.password:
+        _die("Password is required. Set the appropriate *_PASSWORD variable in .backup.")
+    if not cfg.restore_root() or not Path(cfg.restore_root()).is_dir():
+        _die(f"Backup directory not found: {cfg.restore_root()}")
+
+    console.print(Panel(f"[bold cyan]{cfg.db_type.value.upper()} Restore Wizard[/]", expand=False))
+
+    # Step 1 — Connection
+    _step_connection(cfg, adapter)
+
+    # Step 2 — BASE_DIR/<engine> is what `backup` writes; use it directly when present,
+    # otherwise let the user pick a project/group folder that contains <engine>.
+    engine_dir = _direct_engine_dir(cfg)
+    if engine_dir is None:
+        top_dir = _step_select_top_dir(cfg)
+        engine_dir = _resolve_engine_dir(top_dir, cfg.db_type.value)
+    console.print(f"  Engine dir : [dim]{engine_dir}[/]")
+
+    # Step 3 — Select database folder
+    db_dir, database = _step_select_database(engine_dir)
+
+    # Step 4 — Select backup file from that folder only
+    backup_file = _step_select_file(db_dir, database)
+    backup_file = _increment_base(backup_file)
+
+    if o.incremental_chain:
+        _die("--incremental-chain requires --no-interactive (the base file must be explicit).")
+
+    # Resolve the chain from the artifact on disk, before decryption copies the
+    # base to a temporary directory away from its increments.
+    chain = _resolve_chain(backup_file, o.incremental_chain, adapter)
+
+    if is_encrypted(backup_file):
+        console.print(f"  [cyan]Encrypted[/] artifact — decrypting with {cfg.encrypt_tool}…")
+        backup_file = _decrypt_for_restore(backup_file, cfg)
+
+    plan = _analyse_interactively(adapter, backup_file, database)
+
+    # Step 7 — Target database
+    target_db = _step_target_db(database, plan.dry_run, adapter)
+    _print_restore_summary(cfg, adapter, backup_file, target_db, plan)
+
+    if plan.dry_run:
         if json_enabled():
             emit({
                 "command": "restore", "status": "dry_run", "engine": cfg.db_type.value,
@@ -1016,22 +1052,8 @@ def _run_restore(
         sys.exit(EXIT_ABORTED)
 
     _perform_restore(
-        cfg,
-        adapter,
-        backup_file,
-        target_db,
-        toc=toc,
-        selected_schemas=selected_schemas,
-        schema_args=schema_args,
-        schema_remap=schema_remap,
-        scope_args=scope_args,
-        clean_args=clean_args,
-        table_args=table_args,
-        role_args=role_args,
-        jobs=jobs,
-        extra_files=chain,
-        interactive=True,
-        safety_dump=safety_dump,
+        cfg, adapter, backup_file, target_db, plan,
+        extra_files=chain, interactive=True, safety_dump=o.safety_dump,
     )
 
 
@@ -1046,33 +1068,53 @@ _SCOPE_ARGS = {
 }
 
 
-def run_restore_noninteractive(
-    cfg: Config,
-    *,
-    project: str | None,
-    database: str | None,
-    file_name: str | None,
-    target: str | None,
-    scope: str,
-    clean: bool,
-    schemas: list[str] | None,
-    no_owner: bool,
-    dry_run: bool,
-    yes: bool,
-    incremental_chain: bool = False,
-    force: bool = False,
-    safety_dump: bool = False,
-) -> None:
+def _derive_plan(adapter: DbAdapter, backup_file: Path, o: RestoreOptions) -> RestorePlan:
+    """Non-interactive plan: every engine-specific choice comes from the options and from the dump itself."""
+    plan = RestorePlan()
+    if adapter.supports_toc:
+        plan.toc = _read_toc_quiet(adapter, backup_file)
+
+        if adapter.supports_schemas:
+            available = _parse_schemas_from_toc(plan.toc)
+            plan.selected_schemas = list(o.schemas) if o.schemas else available
+            if o.schemas:
+                unknown = [s for s in plan.selected_schemas if available and s not in available]
+                if unknown:
+                    _die(f"Schema(s) not present in the dump: {', '.join(unknown)}")
+                for s in plan.selected_schemas:
+                    plan.schema_args += ["-n", s]
+
+        if adapter.supports_roles and o.no_owner:
+            plan.role_args = ["--no-owner", "--no-privileges"]
+        elif adapter.supports_roles:
+            missing = [r for r in _parse_owners_from_toc(plan.toc) if not adapter.role_exists(r)]
+            if missing:
+                console.print(
+                    f"  [yellow]WARN:[/] {len(missing)} role(s) missing on target: "
+                    f"{', '.join(missing)}"
+                )
+                console.print("        Pass --no-owner to skip ownership, or create them first.")
+
+        plan.scope_args = _SCOPE_ARGS[o.scope]
+        if o.clean and o.scope != "data":
+            plan.clean_args = ["--clean", "--if-exists"]
+    elif adapter.supports_schemas and o.schemas:
+        plan.selected_schemas = list(o.schemas)
+    return plan
+
+
+def run_restore_noninteractive(cfg: Config, opts: RestoreOptions | None = None, **kwargs) -> None:
     """Restore without any prompt; every decision comes from the caller."""
+    o = replace(opts or RestoreOptions(), **kwargs)
     adapter = get_adapter(cfg)
 
     if not cfg.password:
         _die("Password is required. Set the appropriate *_PASSWORD variable in .backup.")
-    if not cfg.base_dir or not Path(cfg.base_dir).is_dir():
-        _die(f"Backup directory not found: {cfg.base_dir}")
-    if scope not in _SCOPE_ARGS:
-        _die(f"Invalid scope {scope!r}. Use one of: {', '.join(_SCOPE_ARGS)}.")
-    if not database:
+    if not cfg.restore_root() or not Path(cfg.restore_root()).is_dir():
+        _die(f"Backup directory not found: {cfg.restore_root()}")
+    if o.scope not in _SCOPE_ARGS:
+        _die(f"Invalid scope {o.scope!r}. Use one of: {', '.join(_SCOPE_ARGS)}.")
+    if not o.database:
         _die("--db is required with --no-interactive (the database folder name).")
 
     console.print(Panel(
@@ -1080,9 +1122,9 @@ def run_restore_noninteractive(
         expand=False,
     ))
 
-    base = Path(cfg.base_dir).resolve()
-    if project:
-        top_dir = (base / project).resolve()
+    base = Path(cfg.restore_root()).resolve()
+    if o.project:
+        top_dir = (base / o.project).resolve()
         _validate_resolved_path(top_dir, base)
         if not top_dir.is_dir():
             _die(f"Project directory not found: {top_dir}")
@@ -1091,81 +1133,43 @@ def run_restore_noninteractive(
         engine_dir = _direct_engine_dir(cfg)
         if engine_dir is None:
             _die(f"--project is required: no '{cfg.db_type.value}' folder directly under {base}.")
-    db_dir = (engine_dir / database).resolve()
+    db_dir = (engine_dir / o.database).resolve()
     _validate_resolved_path(db_dir, engine_dir)
     if not db_dir.is_dir():
         _die(f"Database directory not found: {db_dir}")
 
-    backup_file = _resolve_backup_file(db_dir, database, file_name)
+    backup_file = _resolve_backup_file(db_dir, o.database, o.file_name)
     backup_file = _increment_base(backup_file)
-    target_db = target or database
+    target_db = o.target or o.database
     # Resolve the chain from the artifact on disk: decryption copies the base to a
     # temporary directory, away from the increments that sit next to the original.
-    chain = _resolve_chain(backup_file, incremental_chain, adapter)
-    _guard_binlog_target(adapter, chain, database, target_db)
+    chain = _resolve_chain(backup_file, o.incremental_chain, adapter)
+    _guard_binlog_target(adapter, chain, o.database, target_db)
     backup_file = _decrypt_for_restore(backup_file, cfg)
 
-    # ── Engine-specific options, derived from the dump itself ────────────
-    toc = ""
-    selected_schemas: list[str] = []
-    schema_args: list[str] = []
-    role_args: list[str] = []
-    scope_args: list[str] = []
-    clean_args: list[str] = []
-    table_args: list[str] = []
-    jobs = 1
-
-    if adapter.supports_toc:
-        toc = _read_toc_quiet(adapter, backup_file)
-
-        if adapter.supports_schemas:
-            available = _parse_schemas_from_toc(toc)
-            selected_schemas = list(schemas) if schemas else available
-            if schemas:
-                unknown = [s for s in selected_schemas if available and s not in available]
-                if unknown:
-                    _die(f"Schema(s) not present in the dump: {', '.join(unknown)}")
-                for s in selected_schemas:
-                    schema_args += ["-n", s]
-
-        if adapter.supports_roles and no_owner:
-            role_args = ["--no-owner", "--no-privileges"]
-        elif adapter.supports_roles:
-            missing = [r for r in _parse_owners_from_toc(toc) if not adapter.role_exists(r)]
-            if missing:
-                console.print(
-                    f"  [yellow]WARN:[/] {len(missing)} role(s) missing on target: "
-                    f"{', '.join(missing)}"
-                )
-                console.print("        Pass --no-owner to skip ownership, or create them first.")
-
-        scope_args = _SCOPE_ARGS[scope]
-        if clean and scope != "data":
-            clean_args = ["--clean", "--if-exists"]
-    elif adapter.supports_schemas and schemas:
-        selected_schemas = list(schemas)
+    plan = _derive_plan(adapter, backup_file, o)
 
     # ── Plan ────────────────────────────────────────────────────────
     console.print()
     console.print(Panel("[bold]RESTORE PLAN[/]", expand=False))
     console.print(f"  Engine      : [cyan]{cfg.db_type.value}[/]")
-    console.print(f"  Source file : [bold]{backup_file.name}[/]  ({_human_size(backup_file)})")
+    console.print(f"  Source file : [bold]{backup_file.name}[/]  ({human_file_size(backup_file)})")
     console.print(f"  Target DB   : [bold]{target_db}[/]")
     if adapter.supports_schemas:
-        console.print(f"  Schemas     : {', '.join(selected_schemas) or 'all'}")
+        console.print(f"  Schemas     : {', '.join(plan.selected_schemas) or 'all'}")
     if adapter.supports_toc:
-        console.print(f"  Scope       : {scope}")
-        console.print(f"  Drop first  : {'yes' if clean_args else 'no'}")
-        console.print(f"  No-owner    : {'yes' if no_owner else 'no'}")
+        console.print(f"  Scope       : {o.scope}")
+        console.print(f"  Drop first  : {'yes' if plan.clean_args else 'no'}")
+        console.print(f"  No-owner    : {'yes' if o.no_owner else 'no'}")
     console.print(f"  Increments : {len(chain) if chain else 'none'}")
     console.print(f"  Drop target : {'yes' if _target_exists(adapter, target_db) else 'no (will be created)'}")
     console.print()
 
-    if dry_run:
+    if o.dry_run:
         console.print("[yellow]Dry run complete. No changes were made.[/]")
         return
 
-    if not yes:
+    if not o.yes:
         if json_enabled():
             emit({
                 "command": "restore", "status": "plan", "engine": cfg.db_type.value,
@@ -1179,26 +1183,11 @@ def run_restore_noninteractive(
             )
         return
 
-    _prepare_target_db(target_db, adapter, drop_existing=clean and scope != "data")
+    _prepare_target_db(target_db, adapter, drop_existing=o.clean and o.scope != "data")
 
     _perform_restore(
-        cfg,
-        adapter,
-        backup_file,
-        target_db,
-        toc=toc,
-        selected_schemas=selected_schemas,
-        schema_args=schema_args,
-        schema_remap={},
-        scope_args=scope_args,
-        clean_args=clean_args,
-        table_args=table_args,
-        role_args=role_args,
-        jobs=jobs,
-        extra_files=chain,
-        interactive=False,
-        force=force,
-        safety_dump=safety_dump,
+        cfg, adapter, backup_file, target_db, plan,
+        extra_files=chain, interactive=False, force=o.force, safety_dump=o.safety_dump,
     )
 
 
@@ -1294,7 +1283,6 @@ def _read_toc_quiet(adapter: DbAdapter, backup_file: Path) -> str:
         try:
             toc = adapter.read_toc(backup_file)
         except (subprocess.CalledProcessError, FileNotFoundError, OSError) as exc:
-            p.update(t, description="[red]✗ TOC read failed[/]", total=1, completed=1)
-            _die(f"Failed to read dump TOC: {exc}")
+            fail_step(p, t, "TOC read failed", f"Failed to read dump TOC: {exc}")
         p.update(t, description="[green]✓ TOC loaded[/]", total=1, completed=1)
         return toc

@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from fuelrod_backup import storage
+from fuelrod_backup.commands import init_prompts
 from fuelrod_backup.config import Config
 from fuelrod_backup.storage import parse_remote, resolve_destinations, run_sync
 from tests.conftest import patch_rclone
@@ -93,7 +94,7 @@ class TestPushToSeveral:
 
     def test_local_files_are_deleted_only_after_all_destinations_succeed(self, tmp_path, uploads):
         cfg = self._cfg(tmp_path)
-        run_sync(cfg, remote=["s3:a", "s3:b"], delete_local=True)
+        run_sync(cfg, remote=["s3:a", "s3:b"], delete_local=True, latest=0)
         assert list((tmp_path / "backups" / "postgres" / "app").glob("*.dump")) == []
 
     def test_a_failing_destination_keeps_local_files_but_the_others_still_run(self, tmp_path, uploads):
@@ -166,7 +167,6 @@ class TestPushInitDestinations:
         return Q()
 
     def test_collects_a_remote_and_a_local_folder(self, tmp_path, monkeypatch):
-        import fuelrod_backup.cli as cli_mod
 
         folder = tmp_path / "OneDrive" / "Backups"
         monkeypatch.setattr("fuelrod_backup.storage.rclone_available", lambda: True)
@@ -178,16 +178,15 @@ class TestPushInitDestinations:
             confirms=[False, True, True, False],
             picks=["akilimo-bkp", ""],
         )
-        cli_mod._save_remote_target(q, out, "PUSH")
+        init_prompts._save_remote_target(q, out, "PUSH")
         assert out.read_text().strip() == f"PUSH_REMOTE=akilimo-bkp:backups|{folder}"
         assert folder.is_dir()
 
     def test_keeping_current_destinations_and_adding_none(self, tmp_path, monkeypatch):
-        import fuelrod_backup.cli as cli_mod
 
         monkeypatch.setattr("fuelrod_backup.storage.rclone_available", lambda: False)
         out = tmp_path / ".backup"
         out.write_text("PUSH_REMOTE=a:x|b:y\n")
         q = self._q(texts=[""], confirms=[True, False])  # keep current, then do not add another
-        cli_mod._save_remote_target(q, out, "PUSH")
+        init_prompts._save_remote_target(q, out, "PUSH")
         assert "PUSH_REMOTE=a:x|b:y" in out.read_text()

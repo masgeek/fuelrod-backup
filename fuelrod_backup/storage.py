@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from rich.console import Console
@@ -25,9 +25,10 @@ from rich.panel import Panel
 from rich.table import Table
 
 from .config import Config
-from .fileutil import human_size
+from .fileutil import human_file_size
 from .notify import EXIT_FAILURE, EXIT_OK
-from .output import emit, error, json_enabled, register, warn
+from .output import die as _die
+from .output import emit, json_enabled, register, warn
 
 console = register(Console())
 
@@ -51,6 +52,18 @@ TRANSFER_ARGS = [
     "--retries", "3",
     "--low-level-retries", "10",
 ]
+
+
+def _speed_args(cfg: Config, provider: str, bwlimit: str | None) -> list[str]:
+    """Upload speed flags from PUSH_BWLIMIT / PUSH_TPSLIMIT / PUSH_STREAMS; later flags win over TRANSFER_ARGS."""
+    limit = (bwlimit if bwlimit is not None else cfg.push_bwlimit).strip()
+    args = ["--bwlimit", "off" if limit.lower() in ("0", "off", "none", "unlimited") else limit]
+    args += ["--tpslimit", str(cfg.push_tpslimit)]  # 0 = unlimited in rclone
+    streams = max(1, cfg.push_streams)
+    args += ["--multi-thread-streams", str(streams), "--buffer-size", "32M"]
+    if provider in ("s3", "s3compliant"):
+        args += ["--s3-upload-concurrency", str(streams), "--s3-chunk-size", "16M"]
+    return args
 
 
 @dataclass(frozen=True)
@@ -77,18 +90,6 @@ def _section(title: str) -> None:
     console.print()
     console.rule(f"[bold cyan]{title}[/]")
     console.print()
-
-
-def _die(msg: str) -> None:
-    if json_enabled():
-        error(msg)
-        sys.exit(EXIT_FAILURE)
-    console.print(f"[bold red]ERROR:[/] {msg}")
-    sys.exit(EXIT_FAILURE)
-
-
-def _human_size(path: Path) -> str:
-    return human_size(path.stat().st_size)
 
 
 def parse_remote(spec: str) -> Remote:
@@ -325,6 +326,8 @@ def _collect_files(base_dir: Path, patterns: list[str]) -> list[Path]:
         for f in base_dir.rglob(pattern):
             if f.name == "manifest.json" and f.parent == base_dir:
                 continue  # the index is regenerated at the destination, not copied as a backup
+            if f.name == ".pushed.json" and f.parent == base_dir:
+                continue  # the local push ledger never leaves this machine
             if f.is_file() and f not in seen:
                 seen.add(f)
                 result.append(f)
@@ -342,13 +345,19 @@ def _mtime(f) -> float:
     return f.mtime if hasattr(f, "mtime") else f.stat().st_mtime
 
 
-def select_latest(files: list, latest: int) -> list:
+def select_latest(files: list, latest: int, chain: dict | None = None) -> list:
     """
     Keep only the newest *latest* backups of each database folder.
 
-    Each backup's manifest travels with it, and when an incremental dump is selected its full
-    base is kept too (an increment is useless without it). Other files (state sidecars, notes)
-    are not kept. Works on local ``Path`` objects and on remote listings (``.mtime`` attribute).
+    Each backup's manifest travels with it. When the newest backup is an incremental dump, the whole
+    chain it needs comes along: its full base and every increment between that base and it (an
+    increment is useless without them), so a database backed up incrementally is the exception to
+    "newest N". Other files (state sidecars, notes) are not kept. Works on local ``Path`` objects and on
+    remote listings (``.mtime`` attribute).
+
+    *chain* is the destination manifest's record of this folder's live chain (``{"files": [base, increments…]}``).
+    When a chosen backup belongs to it, exactly those files are used instead of inferring the chain from
+    modification times, which some remotes do not preserve.
     """
     if latest <= 0:
         return list(files)
@@ -369,7 +378,15 @@ def select_latest(files: list, latest: int) -> list:
             oldest = min(_mtime(p) for p in increments)
             fulls = [f for f in artifacts if "_inc." not in f.name and _mtime(f) <= oldest]
             base = (fulls or [f for f in artifacts if "_inc." not in f.name])[-1:]
-            chosen = sorted({*chosen, *base}, key=order)
+            newest = max(_mtime(p) for p in increments)
+            floor = _mtime(base[0]) if base else oldest
+            between = [f for f in artifacts if "_inc." in f.name and floor < _mtime(f) <= newest]
+            chosen = sorted({*chosen, *base, *between}, key=order)
+        names = set(chain.get("files", [])) if chain else set()
+        if names and any(f.name in names for f in chosen):
+            chosen = sorted(
+                {*(f for f in chosen if "_inc." not in f.name), *(f for f in artifacts if f.name in names)}, key=order,
+            )
         kept.extend(chosen)
         for manifest in (f for f in group if f.name.startswith("manifest_") and f.name.endswith(".txt")):
             stamp = manifest.name[len("manifest_"):-len(".txt")]
@@ -396,14 +413,55 @@ def _refresh_local_manifest(base_dir: Path) -> None:
         warn(f"could not update manifest.json: {exc}")
 
 
-def _refresh_destination_manifest(remote_path: str, extra: list[str]) -> None:
+def _refresh_destination_manifest(remote_path: str, extra: list[str], chains: dict | None = None) -> None:
     """List the destination once and publish manifest.json there so `pull` never has to traverse it."""
     from .manifest import refresh_remote
 
     try:
-        refresh_remote(remote_path, extra)
+        refresh_remote(remote_path, extra, chains)
     except StorageError as exc:
         warn(f"could not update the manifest on {remote_path}: {exc}")
+
+
+def _rel(base_dir: Path, f: Path) -> str:
+    return f.relative_to(base_dir).as_posix()
+
+
+def _confirmed_pushed(base_dir: Path, f: Path, destinations: list[str]) -> bool:
+    """The push ledger says *f* (at its current size) reached every one of *destinations*."""
+    from . import pushed
+
+    try:
+        size = f.stat().st_size
+    except OSError:
+        return False
+    rel = _rel(Path(base_dir), f)
+    return all(pushed.is_pushed(Path(base_dir), rel, size, d) for d in destinations)
+
+
+def _record_push(base_dir: Path, remote_path: str, files: list[Path], extra: list[str]) -> None:
+    """After a successful upload: note the files in the ledger and put each database's chain state next to them."""
+    from . import pushed
+    from .chains import upload_states
+
+    pairs = []
+    for f in files:
+        try:
+            pairs.append((_rel(base_dir, f), f.stat().st_size))
+        except OSError:
+            continue
+    if not pairs:
+        return
+    try:
+        pushed.record(base_dir, remote_path, pairs)
+    except OSError as exc:
+        warn(f"could not update the push ledger: {exc}")
+        return
+    keys = {"/".join(rel.split("/")[:2]) for rel, _size in pairs if rel.count("/") >= 2}
+    try:
+        upload_states(base_dir, remote_path, extra, keys)
+    except (OSError, StorageError) as exc:
+        warn(f"could not upload the incremental state files: {exc}")
 
 
 def _upload(base_dir: Path, remote_path: str, transfer_args: list[str], count: int) -> None:
@@ -461,27 +519,296 @@ def _upload(base_dir: Path, remote_path: str, transfer_args: list[str], count: i
     console.print("[green]Upload complete.[/]")
 
 
-def _sync_one(
-        cfg: Config,
-        *,
-        remote: str | None = None,
-        dry_run: bool = False,
-        age_days: int | None = None,
-        include_patterns: list[str] | None = None,
-        delete_local: bool = True,
-        show_remotes: bool = False,
-        transfers: int | None = None,
-        checkers: int | None = None,
-        since: int | None = None,
-        until: int | None = None,
-        schemas: list[str] = [],
-        interactive: bool = True,
-        latest: int | None = None,
-        quota: str | None = None,
-        collect: list | None = None,
-        out: dict | None = None,
+# Files the interactive folder table counts; historically it also replaced the include patterns (kept as is).
+_INTERACTIVE_PATTERNS = ["*.dump", "*.dump.gz", "*.sql", "*.sql.gz", "*.zip", "*.bak"]
+
+
+def _resolve_base_dir(cfg: Config) -> Path:
+    """BASE_DIR, or ./db-backup when it is missing; exits when neither exists."""
+    base_dir = Path(cfg.base_dir).resolve()
+    if not base_dir.is_dir():
+        local_fallback = Path.cwd() / "db-backup"
+        if local_fallback.is_dir():
+            return local_fallback
+        _die(f"Backup root directory not found: {base_dir}")
+    return base_dir
+
+
+def _resolve_target(cfg: Config, remote: str | None):
+    """Parse the destination (--remote, PUSH_REMOTE, then REMOTE / S3_*); exits when there is none."""
+    if not remote and cfg.push_remote:
+        remote = cfg.push_remote  # PUSH_REMOTE: a configured rclone remote
+    spec = remote or default_remote(cfg)
+    if not spec:
+        _die("No remote configured. Pass --remote, or set PUSH_REMOTE / REMOTE / S3_* (see `init push`).")
+    try:
+        return parse_remote(spec)
+    except ValueError as exc:
+        _die(str(exc))
+
+
+def _resolve_quota_bytes(cfg: Config, quota: str | None) -> int:
+    quota_text = (quota if quota is not None else cfg.push_quota).strip()
+    if not quota_text or quota_text == "0":
+        return 0
+    from .quota import parse_size
+
+    try:
+        return parse_size(quota_text)
+    except ValueError as exc:
+        _die(str(exc))
+
+
+def _ask_folders_and_range(
+        base_dir: Path, schemas: list[str], since: int | None, until: int | None,
+) -> tuple[list[str], int | None, int | None]:
+    """Interactive step: show the backup folders, ask which to sync and the date range."""
+    from . import prompt as q
+
+    db_dirs = sorted([d for d in base_dir.iterdir() if d.is_dir() and not d.is_symlink()])
+    if not db_dirs:
+        _die(f"No backup folders found in {base_dir}")
+
+    table = Table(show_header=True, header_style="bold")
+    table.add_column("#", style="dim", width=4)
+    table.add_column("Folder", min_width=24)
+    table.add_column("Backups", justify="right")
+    for i, d in enumerate(db_dirs):
+        count = sum(len(list(d.rglob(pat))) for pat in _INTERACTIVE_PATTERNS)
+        table.add_row(str(i), d.name, str(count))
+    console.print(table)
+
+    selected = q.checkbox(
+        "Select folders to sync (Space to toggle, Enter to confirm, none = all)",
+        choices=[q.Choice(db.name, value=db.name) for db in db_dirs],
+    ).ask()
+    if selected:
+        schemas = selected
+
+    if since is None or until is None:
+        val = q.text("Date range in days (since, until) [e.g. '30, 0' for last 30 days, blank for all]",
+                     default=f"{since or ''}, {until or ''}").ask()
+        if val:
+            parts = [p.strip() for p in val.split(",")]
+            if len(parts) >= 1 and parts[0].isdigit():
+                since = int(parts[0])
+            if len(parts) >= 2 and parts[1].isdigit():
+                until = int(parts[1])
+    return schemas, since, until
+
+
+def _select_files(
+        base_dir: Path, patterns: list[str], *, since: int | None, until: int | None,
+        schemas: list[str], keep_latest: int,
+) -> list[Path]:
+    """The local backups to send: matching the patterns, inside the date range and folders, newest N per database."""
+    import time
+
+    files = _collect_files(base_dir, patterns)
+    now = time.time()
+    if since is not None:
+        cutoff = now - (since * 86400)
+        files = [f for f in files if f.stat().st_mtime >= cutoff]
+    if until is not None:
+        cutoff = now - (until * 86400)
+        files = [f for f in files if f.stat().st_mtime <= cutoff]
+    if schemas:
+        files = [f for f in files if any(s in f.parts for s in schemas)]
+    if keep_latest:
+        files = select_latest(files, keep_latest)
+    return files
+
+
+def _print_sync_header(
+        base_dir: Path, remote_path: str, provider: str, keep_latest: int, prune_text: str, dry_run: bool,
+) -> None:
+    console.print()
+    console.print(Panel(
+        "[bold cyan]Off-site Sync[/]\n"
+        f"  Local   : {base_dir}\n"
+        f"  Remote  : {remote_path}\n"
+        f"  Backend : {provider}\n"
+        f"  Latest  : {keep_latest or 'all'} backup(s) per database\n"
+        f"  Prune   : {prune_text}\n"
+        f"  Dry run : {dry_run}",
+        expand=False,
+    ))
+
+
+def _print_upload_table(base_dir: Path, files: list[Path], to_upload: list[Path], already: int) -> None:
+    table = Table(show_header=True, header_style="bold")
+    table.add_column("File", min_width=48)
+    table.add_column("Size", justify="right")
+    table.add_column("Upload")
+    new = {id(f) for f in to_upload}
+    for f in files:
+        table.add_row(
+            str(f.relative_to(base_dir)), human_file_size(f),
+            "[green]new[/]" if id(f) in new else "[dim]already uploaded[/]",
+        )
+    console.print(table)
+    console.print(f"  Total: [bold]{len(files)}[/] file(s), [bold]{len(to_upload)}[/] to upload"
+                  + (f", {already} already at this destination" if already else ""))
+
+
+def _build_transfer_args(
+        cfg: Config, provider: str, *, patterns: list[str], schemas: list[str], use_list: bool, force: bool,
+        bwlimit: str | None, transfers: int | None, checkers: int | None,
+) -> list[str]:
+    """rclone flags for the upload: provider and speed settings, overrides, and the include filters."""
+    transfer_args = list(TRANSFER_ARGS) + provider_args(provider, cfg)
+    transfer_args += _speed_args(cfg, provider, bwlimit)
+    if provider == "local":  # the bandwidth/rate limits are for network uploads
+        for flag in ("--bwlimit", "--tpslimit"):
+            while flag in transfer_args:
+                i = transfer_args.index(flag)
+                del transfer_args[i:i + 2]
+    if transfers is not None:
+        for i, arg in enumerate(transfer_args):
+            if arg == "--transfers":
+                transfer_args[i+1] = str(transfers)
+    if checkers is not None:
+        for i, arg in enumerate(transfer_args):
+            if arg == "--checkers":
+                transfer_args[i+1] = str(checkers)
+
+    if cfg.push_skip_existing and not force:
+        transfer_args.append("--ignore-existing")  # dump names are unique: a name that exists is the same backup
+
+    if not use_list:  # with --latest or skipped files the exact file list is passed via --files-from instead
+        for pat in patterns:
+            transfer_args += ["--include", pat]
+        for s in schemas:
+            transfer_args += ["--include", f"{s}/**"]
+    return transfer_args
+
+
+def _upload_files(
+        cfg: Config, provider: str, base_dir: Path, remote_path: str, transfer_args: list[str],
+        to_upload: list[Path], use_list: bool,
+) -> None:
+    """Run the upload (with an explicit file list when needed) and record what arrived in the ledger."""
+    files_from: Path | None = None
+    if use_list:
+        import tempfile
+
+        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as fh:
+            fh.write("\n".join(f.relative_to(base_dir).as_posix() for f in to_upload) + "\n")
+            files_from = Path(fh.name)
+        transfer_args += ["--files-from", str(files_from)]
+    try:
+        _upload(base_dir, remote_path, transfer_args, len(to_upload))
+    except StorageError as exc:
+        _die(f"Upload failed — no local files were deleted: {exc}")
+    finally:
+        if files_from is not None:
+            files_from.unlink(missing_ok=True)
+    _record_push(base_dir, remote_path, to_upload, provider_args(provider, cfg))
+
+
+def _delete_uploaded_locally(
+        cfg: Config, base_dir: Path, files: list[Path], remote_path: str, dry_run: bool,
 ) -> int:
+    """Delete local files the ledger confirms are at the destination; returns how many were removed."""
+    removed = 0
+    _section("Local cleanup")
+    for f in files:
+        if dry_run:
+            console.print(f"  [dim][DRY RUN] Would remove: {f}[/]")
+        elif f.exists():
+            if not _confirmed_pushed(base_dir, f, [remote_path]):
+                console.print(f"  [yellow]Kept (not recorded as uploaded): {f}[/]")
+                continue
+            f.unlink()
+            removed += 1
+            console.print(f"  [dim]Removed: {f}[/]")
+    if removed:
+        _remove_empty_local_dirs(base_dir)
+    if removed and cfg.manifest:
+        _refresh_local_manifest(base_dir)
+    return removed
+
+
+def _prune_remote_by_age(
+        cfg: Config, provider: str, remote_path: str, patterns: list[str], days: int, *,
+        dry_run: bool, transfers: int | None, checkers: int | None,
+) -> tuple[list[str], list[str]]:
+    """Delete remote files older than *days* per pattern; returns (patterns pruned, error messages)."""
+    pruned: list[str] = []
+    prune_errors: list[str] = []
+    _section(f"Pruning remote files older than {days} days")
+    for pat in patterns:
+        prune_args = [
+            *provider_args(provider, cfg),
+            "--min-age", f"{days}d",
+            "--include", pat,
+            "--tpslimit", "10",
+            "--rmdirs",
+        ]
+        p_transfers = str(transfers) if transfers is not None else "2"
+        p_checkers = str(checkers) if checkers is not None else "4"
+        prune_args += ["--transfers", p_transfers, "--checkers", p_checkers]
+        if dry_run:
+            prune_args.append("--dry-run")
+        console.print(f"  [dim]Pruning pattern: {pat}[/]")
+        try:
+            code, _stdout, err = _run_rclone(["delete", remote_path, *prune_args], timeout=1800)
+            if code != 0:
+                raise RuntimeError(err.strip().splitlines()[-1] if err.strip() else f"exit {code}")
+            pruned.append(pat)
+        except Exception as exc:
+            prune_errors.append(f"{pat}: {exc}")
+            console.print(f"  [yellow]Warning: prune failed for '{pat}': {exc}[/]")
+    return pruned, prune_errors
+
+
+def _enforce_remote_quota(
+        cfg: Config, provider: str, remote_path: str, quota_bytes: int, dry_run: bool, prune_errors: list[str],
+):
+    """Prune the remote down to the quota; failures are appended to *prune_errors*. Returns the report or None."""
+    from .quota import enforce_quota, print_report
+
+    _section("Remote quota")
+    try:
+        quota_report = enforce_quota(
+            remote_path, provider_args(provider, cfg), quota=quota_bytes,
+            target_pct=cfg.push_quota_target, keep=cfg.push_quota_keep, dry_run=dry_run,
+        )
+        print_report(quota_report)
+        if quota_report.over:
+            prune_errors.append("quota: still over the limit after pruning")
+        return quota_report
+    except StorageError as exc:
+        prune_errors.append(f"quota: {exc}")
+        console.print(f"  [yellow]Warning: quota check failed: {exc}[/]")
+        return None
+
+
+@dataclass
+class SyncOptions:
+    """Every knob of one sync/push run; ``run_sync`` accepts them as keyword arguments."""
+
+    remote: str | list[str] | None = None
+    dry_run: bool = False
+    age_days: int | None = None
+    include_patterns: list[str] | None = None
+    delete_local: bool = True
+    show_remotes: bool = False
+    transfers: int | None = None
+    checkers: int | None = None
+    bwlimit: str | None = None
+    since: int | None = None
+    until: int | None = None
+    schemas: list[str] = field(default_factory=list)
+    interactive: bool = True
+    latest: int | None = None
+    quota: str | None = None
+    force: bool = False
+
+
+def _sync_one(cfg: Config, opts: SyncOptions, *, collect: list | None = None, out: dict | None = None) -> int:
     """Sync backups to one destination (rclone remote or local folder), then prune old files there."""
+    schemas, since, until, transfers = list(opts.schemas), opts.since, opts.until, opts.transfers
 
     def _out(payload: dict) -> None:
         if collect is not None:
@@ -489,7 +816,7 @@ def _sync_one(
         else:
             emit(payload)
 
-    if show_remotes:
+    if opts.show_remotes:
         names = list_remotes()
         if json_enabled():
             emit({"command": "sync", "action": "list-remotes", "remotes": names})
@@ -504,126 +831,34 @@ def _sync_one(
     if not rclone_available():
         _die("rclone not found in PATH. Install it from https://rclone.org/install/")
 
-    if not remote and cfg.push_remote:
-        remote = cfg.push_remote  # PUSH_REMOTE: a configured rclone remote
-    spec = remote or default_remote(cfg)
-    if not spec:
-        _die("No remote configured. Pass --remote, or set PUSH_REMOTE / REMOTE / S3_* (see `push-init`).")
-    try:
-        target = parse_remote(spec)
-    except ValueError as exc:
-        _die(str(exc))
-
-    quota_text = (quota if quota is not None else cfg.push_quota).strip()
-    quota_bytes = 0
-    if quota_text and quota_text != "0":
-        from .quota import parse_size
-
-        try:
-            quota_bytes = parse_size(quota_text)
-        except ValueError as exc:
-            _die(str(exc))
+    # ── Plan: destination, limits, what to send ────────────────────────────────
+    target = _resolve_target(cfg, opts.remote)
+    provider = target.provider
+    remote_path = target.location
+    quota_bytes = _resolve_quota_bytes(cfg, opts.quota)
     # Age pruning only runs when --days is given. It used to default to 2 days, which deleted freshly
     # uploaded backups that were older than that straight away; use --days or a quota to limit the remote.
-    days = age_days if age_days is not None else 0
-    prune_by_age = age_days is not None
+    days = opts.age_days if opts.age_days is not None else 0
+    prune_by_age = opts.age_days is not None
     prune_text = f"files older than {days} days on remote" if prune_by_age else "off (set --days N or a quota)"
-    patterns = include_patterns or ["*"]
-    remote_path = target.location
-    keep_latest = cfg.push_latest if latest is None else max(0, latest)
+    patterns = opts.include_patterns or cfg.push_include or ["*"]
+    keep_latest = cfg.push_latest if opts.latest is None else max(0, opts.latest)
 
-    # 1. Resolve base directory and interactive selections
-    if interactive:
-        if not json_enabled():
-            from . import prompt as q
-            base_dir = Path(cfg.base_dir).resolve()
-            if not base_dir.is_dir():
-                # Fallback to local db-backup if the configured one is missing
-                local_fallback = Path.cwd() / "db-backup"
-                if local_fallback.is_dir():
-                    base_dir = local_fallback
-                else:
-                    _die(f"Backup root directory not found: {base_dir}")
+    base_dir = _resolve_base_dir(cfg)
+    if opts.interactive and not json_enabled():
+        schemas, since, until = _ask_folders_and_range(base_dir, schemas, since, until)
+        patterns = _INTERACTIVE_PATTERNS
 
-            db_dirs = sorted([d for d in base_dir.iterdir() if d.is_dir() and not d.is_symlink()])
-            if not db_dirs:
-                _die(f"No backup folders found in {base_dir}")
-
-            table = Table(show_header=True, header_style="bold")
-            table.add_column("#", style="dim", width=4)
-            table.add_column("Folder", min_width=24)
-            table.add_column("Backups", justify="right")
-            for i, d in enumerate(db_dirs):
-                patterns = ["*.dump", "*.dump.gz", "*.sql", "*.sql.gz", "*.zip", "*.bak"]
-                count = sum(len(list(d.rglob(pat))) for pat in patterns)
-                table.add_row(str(i), d.name, str(count))
-            console.print(table)
-
-            selected = q.checkbox(
-                "Select folders to sync (Space to toggle, Enter to confirm, none = all)",
-                choices=[q.Choice(db.name, value=db.name) for db in db_dirs],
-            ).ask()
-            if selected:
-                schemas = selected
-
-            if since is None or until is None:
-                val = q.text("Date range in days (since, until) [e.g. '30, 0' for last 30 days, blank for all]",
-                             default=f"{since or ''}, {until or ''}").ask()
-                if val:
-                    parts = [p.strip() for p in val.split(",")]
-                    if len(parts) >= 1 and parts[0].isdigit():
-                        since = int(parts[0])
-                    if len(parts) >= 2 and parts[1].isdigit():
-                        until = int(parts[1])
-        else:
-            base_dir = Path(cfg.base_dir).resolve()
-    else:
-        base_dir = Path(cfg.base_dir).resolve()
-
-    if not base_dir.is_dir():
-        # Fallback for non-interactive mode too
-        local_fallback = Path.cwd() / "db-backup"
-        if local_fallback.is_dir():
-            base_dir = local_fallback
-        else:
-            _die(f"Backup root directory not found: {base_dir}")
-
-    if target.provider == "local":
+    if provider == "local":
         dest_dir = Path(remote_path).resolve()
         if dest_dir == base_dir or base_dir in dest_dir.parents:
             _die(f"Destination {dest_dir} is inside the backup folder {base_dir}; choose a folder outside it.")
 
-    title = "Off-site Sync"
     if not json_enabled():
-        console.print()
-        console.print(Panel(
-            f"[bold cyan]{title}[/]\n"
-            f"  Local   : {base_dir}\n"
-            f"  Remote  : {remote_path}\n"
-            f"  Backend : {target.provider}\n"
-            f"  Latest  : {keep_latest or 'all'} backup(s) per database\n"
-            f"  Prune   : {prune_text}\n"
-            f"  Dry run : {dry_run}",
-            expand=False,
-        ))
+        _print_sync_header(base_dir, remote_path, provider, keep_latest, prune_text, opts.dry_run)
 
     _section("Files to sync")
-    files = _collect_files(base_dir, patterns)
-
-    import time
-    now = time.time()
-    if since is not None:
-        cutoff = now - (since * 86400)
-        files = [f for f in files if f.stat().st_mtime >= cutoff]
-    if until is not None:
-        cutoff = now - (until * 86400)
-        files = [f for f in files if f.stat().st_mtime <= cutoff]
-
-    if schemas:
-        files = [f for f in files if any(s in f.parts for s in schemas)]
-
-    if keep_latest:
-        files = select_latest(files, keep_latest)
+    files = _select_files(base_dir, patterns, since=since, until=until, schemas=schemas, keep_latest=keep_latest)
     if out is not None:
         out["files"], out["base_dir"] = files, base_dir
 
@@ -638,138 +873,71 @@ def _sync_one(
             console.print(f"  [yellow]{message}[/]")
         return EXIT_OK
 
+    # Files the ledger already shows at this destination are not sent again (unless --force).
+    to_upload = list(files)
+    if cfg.push_skip_uploaded and not opts.force:
+        to_upload = [f for f in files if not _confirmed_pushed(base_dir, f, [remote_path])]
+    already = len(files) - len(to_upload)
+    use_list = bool(keep_latest) or already > 0  # an explicit file list replaces the include patterns
+
     if not json_enabled():
-        table = Table(show_header=True, header_style="bold")
-        table.add_column("File", min_width=48)
-        table.add_column("Size", justify="right")
-        for f in files:
-            table.add_row(str(f.relative_to(base_dir)), _human_size(f))
-        console.print(table)
-        console.print(f"  Total: [bold]{len(files)}[/] file(s)")
+        _print_upload_table(base_dir, files, to_upload, already)
 
-    transfer_args = list(TRANSFER_ARGS) + provider_args(target.provider, cfg)
-    if target.provider == "local":  # the bandwidth/rate limits are for network uploads
-        for flag in ("--bwlimit", "--tpslimit"):
-            if flag in transfer_args:
-                i = transfer_args.index(flag)
-                del transfer_args[i:i + 2]
-    if transfers is not None:
-        for i, arg in enumerate(transfer_args):
-            if arg == "--transfers":
-                transfer_args[i+1] = str(transfers)
-    if checkers is not None:
-        for i, arg in enumerate(transfer_args):
-            if arg == "--checkers":
-                transfer_args[i+1] = str(checkers)
+    transfers = cfg.push_transfers if transfers is None else transfers
+    transfer_args = _build_transfer_args(
+        cfg, provider, patterns=patterns, schemas=schemas, use_list=use_list, force=opts.force,
+        bwlimit=opts.bwlimit, transfers=transfers, checkers=opts.checkers,
+    )
 
-    if not keep_latest:  # with --latest the exact file list is passed via --files-from instead
-        for pat in patterns:
-            transfer_args += ["--include", pat]
-
-        if schemas:
-            for s in schemas:
-                transfer_args += ["--include", f"{s}/**"]
-
+    # ── Execute: upload, local cleanup, remote prune, quota ────────────────────
     _section("Uploading")
-
-    removed = 0
-    if dry_run:
-        console.print(f"  [dim][DRY RUN] Would copy {base_dir}/ → {remote_path}[/]")
-        for f in files:
+    if opts.dry_run:
+        console.print(f"  [dim][DRY RUN] Would copy {len(to_upload)} file(s) {base_dir}/ → {remote_path}[/]")
+        for f in to_upload:
             console.print(f"  [dim]  {f.relative_to(base_dir)}[/]")
+        if already:
+            console.print(f"  [dim]  ({already} file(s) already uploaded are skipped; --force sends them again)[/]")
+    elif not to_upload:
+        console.print(f"  [green]Nothing new to upload:[/] all {len(files)} file(s) are already at {remote_path}.")
     else:
-        files_from: Path | None = None
-        if keep_latest:
-            import tempfile
+        _upload_files(cfg, provider, base_dir, remote_path, transfer_args, to_upload, use_list)
 
-            with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as fh:
-                fh.write("\n".join(f.relative_to(base_dir).as_posix() for f in files) + "\n")
-                files_from = Path(fh.name)
-            transfer_args += ["--files-from", str(files_from)]
-        try:
-            _upload(base_dir, remote_path, transfer_args, len(files))
-        except StorageError as exc:
-            _die(f"Upload failed — no local files were deleted: {exc}")
-        finally:
-            if files_from is not None:
-                files_from.unlink(missing_ok=True)
-
-    if delete_local:
-        _section("Local cleanup")
-        for f in files:
-            if dry_run:
-                console.print(f"  [dim][DRY RUN] Would remove: {f}[/]")
-            elif f.exists():
-                f.unlink()
-                removed += 1
-                console.print(f"  [dim]Removed: {f}[/]")
-        if removed:
-            _remove_empty_local_dirs(base_dir)
-        if removed and cfg.manifest:
-            _refresh_local_manifest(base_dir)
+    removed = _delete_uploaded_locally(cfg, base_dir, files, remote_path, opts.dry_run) if opts.delete_local else 0
 
     pruned: list[str] = []
     prune_errors: list[str] = []
     if prune_by_age:
-        _section(f"Pruning remote files older than {days} days")
-    for pat in patterns if prune_by_age else []:
-        prune_args = [
-            *provider_args(target.provider, cfg),
-            "--min-age", f"{days}d",
-            "--include", pat,
-            "--tpslimit", "10",
-            "--rmdirs",
-        ]
-        p_transfers = str(transfers) if transfers is not None else "2"
-        p_checkers = str(checkers) if checkers is not None else "4"
-        prune_args += ["--transfers", p_transfers, "--checkers", p_checkers]
-        if dry_run:
-            prune_args.append("--dry-run")
-        console.print(f"  [dim]Pruning pattern: {pat}[/]")
-        try:
-            code, _out, err = _run_rclone(["delete", remote_path, *prune_args], timeout=1800)
-            if code != 0:
-                raise RuntimeError(err.strip().splitlines()[-1] if err.strip() else f"exit {code}")
-            pruned.append(pat)
-        except Exception as exc:
-            prune_errors.append(f"{pat}: {exc}")
-            console.print(f"  [yellow]Warning: prune failed for '{pat}': {exc}[/]")
+        pruned, prune_errors = _prune_remote_by_age(
+            cfg, provider, remote_path, patterns, days,
+            dry_run=opts.dry_run, transfers=transfers, checkers=opts.checkers,
+        )
 
     quota_report = None
     if quota_bytes:
-        from .quota import enforce_quota, print_report
+        quota_report = _enforce_remote_quota(cfg, provider, remote_path, quota_bytes, opts.dry_run, prune_errors)
 
-        _section("Remote quota")
-        try:
-            quota_report = enforce_quota(
-                remote_path, provider_args(target.provider, cfg), quota=quota_bytes,
-                target_pct=cfg.push_quota_target, keep=cfg.push_quota_keep, dry_run=dry_run,
-            )
-            print_report(quota_report)
-            if quota_report.over:
-                prune_errors.append("quota: still over the limit after pruning")
-        except StorageError as exc:
-            prune_errors.append(f"quota: {exc}")
-            console.print(f"  [yellow]Warning: quota check failed: {exc}[/]")
+    if cfg.manifest and not opts.dry_run:
+        from .chains import chains_from_states
 
-    if cfg.manifest and not dry_run:
-        _refresh_destination_manifest(remote_path, provider_args(target.provider, cfg))
+        _refresh_destination_manifest(remote_path, provider_args(provider, cfg), chains_from_states(base_dir))
 
+    # ── Report ─────────────────────────────────────────────────────────────────
     status = "warn" if prune_errors else "ok"
     if json_enabled():
         _out({
             "command": "sync",
             "status": status,
             "remote": remote_path,
-            "backend": target.provider,
+            "backend": provider,
             "files": len(files),
             "latest": keep_latest,
             "quota": quota_report.to_dict() if quota_report else None,
-            "uploaded": 0 if dry_run else len(files),
+            "uploaded": 0 if opts.dry_run else len(to_upload),
+            "skipped_already_uploaded": already,
             "removed_locally": removed,
             "pruned_patterns": pruned,
             "prune_errors": prune_errors,
-            "dry_run": dry_run,
+            "dry_run": opts.dry_run,
         })
     else:
         console.print()
@@ -810,25 +978,16 @@ def resolve_destinations(cfg: Config, remote: str | list[str] | None = None) -> 
     return found
 
 
-def run_sync(
-        cfg: Config,
-        *,
-        remote: str | list[str] | None = None,
-        show_remotes: bool = False,
-        delete_local: bool = True,
-        interactive: bool = True,
-        **kwargs,
-) -> int:
+def run_sync(cfg: Config, opts: SyncOptions | None = None, **kwargs) -> int:
     """Push backups to one or several destinations. Local files are deleted only after every upload succeeded."""
-    if show_remotes:
-        return _sync_one(cfg, show_remotes=True)
-    dests = resolve_destinations(cfg, remote)
+    opts = replace(opts or SyncOptions(), **kwargs)
+    if opts.show_remotes:
+        return _sync_one(cfg, SyncOptions(show_remotes=True))
+    dests = resolve_destinations(cfg, opts.remote)
     if len(dests) <= 1:
-        return _sync_one(
-            cfg, remote=dests[0] if dests else None, delete_local=delete_local, interactive=interactive, **kwargs,
-        )
+        return _sync_one(cfg, replace(opts, remote=dests[0] if dests else None))
 
-    dry_run = bool(kwargs.get("dry_run"))
+    delete_local, interactive, dry_run = opts.delete_local, opts.interactive, opts.dry_run
     if not json_enabled():
         console.print()
         console.print(Panel(
@@ -847,8 +1006,8 @@ def run_sync(
         this: dict = {}
         try:
             code = _sync_one(
-                cfg, remote=dest, delete_local=False, interactive=False,
-                collect=collected if json_enabled() else None, out=this, **kwargs,
+                cfg, replace(opts, remote=dest, delete_local=False, interactive=False),
+                collect=collected if json_enabled() else None, out=this,
             )
         except SystemExit as exc:  # _die inside one destination must not stop the others
             code = exc.code if isinstance(exc.code, int) and exc.code else EXIT_FAILURE
@@ -864,7 +1023,7 @@ def run_sync(
                 console.print(f"\n  [yellow]Local files kept: {len(failed)} destination(s) failed.[/]")
         else:
             for f in files:
-                if f.exists():
+                if f.exists() and _confirmed_pushed(selection["base_dir"], f, dests):
                     f.unlink()
                     removed += 1
             if removed and selection.get("base_dir"):
