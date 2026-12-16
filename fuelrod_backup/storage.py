@@ -15,6 +15,7 @@ without raising, so a failed upload can never destroy the local backup.
 
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 from dataclasses import dataclass, field, replace
@@ -334,7 +335,9 @@ def _collect_files(base_dir: Path, patterns: list[str]) -> list[Path]:
     return sorted(result)
 
 
-_ARTIFACT_SUFFIXES = (".dump", ".dump.gz", ".sql", ".sql.gz", ".zip", ".bak", ".age", ".gpg")
+# n8n volume snapshots (.tar.gz) count too: without them "newest N" silently dropped every n8n archive.
+_ARTIFACT_SUFFIXES = (".dump", ".dump.gz", ".sql", ".sql.gz", ".zip", ".bak", ".age", ".gpg", ".tar.gz", ".tgz")
+_DATED_DIR = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 def _is_artifact(path: Path) -> bool:
@@ -362,9 +365,17 @@ def select_latest(files: list, latest: int, chain: dict | None = None) -> list:
     if latest <= 0:
         return list(files)
 
+    def folder(f):
+        # n8n snapshots sit in dated sub-folders (n8n/<service>/<date>/); "newest N" is per service, not per day.
+        parent = f.parent
+        if isinstance(parent, str):  # a remote listing: "n8n/n8n/2026-12-15"
+            head, _, leaf = parent.rpartition("/")
+            return head if _DATED_DIR.match(leaf) else parent
+        return parent.parent if _DATED_DIR.match(parent.name) else parent
+
     by_dir: dict = {}
     for f in files:
-        by_dir.setdefault(f.parent, []).append(f)
+        by_dir.setdefault(folder(f), []).append(f)
 
     def order(f):
         return (_mtime(f), f.name)
