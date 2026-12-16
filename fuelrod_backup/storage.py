@@ -155,8 +155,25 @@ def parse_remote(spec: str) -> Remote:
     return Remote(spec=raw, provider=provider, path=tail.strip("/"))
 
 
+def _ignore_local_size(cfg: Config | None) -> bool:
+    """
+    Whether to skip rclone's size comparison for plain folders.
+
+    Google Drive for Desktop and OneDrive (Windows) and their macOS clients report a rounded-up size right after a
+    write (9733 bytes shown as 10240), which rclone's after-copy check calls "corrupted on transfer". Linux has
+    no such client, so ``auto`` leaves the check on there; LOCAL_IGNORE_SIZE forces it either way (a FUSE mount
+    on Linux can show the same). rclone still compares hashes where both sides can give one.
+    """
+    mode = cfg.local_ignore_size if cfg is not None else "auto"
+    if mode in ("true", "false"):
+        return mode == "true"
+    return sys.platform in ("win32", "darwin")
+
+
 def provider_args(provider: str, cfg: Config | None = None) -> list[str]:
     """Provider-specific rclone flags."""
+    if provider == "local":
+        return ["--ignore-size"] if _ignore_local_size(cfg) else []
     if provider in ("s3", "s3compliant"):
         args: list[str] = []
         if cfg is None:

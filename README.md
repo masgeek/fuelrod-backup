@@ -892,6 +892,13 @@ as pushed, and the rest go on the next push (exit 0, with a warning). Every push
 `--drive-stop-on-upload-limit`, so Google Drive's daily upload limit ends the push at once (exit 1) instead of
 retrying into an account flag; the files that arrived are still recorded and nothing unconfirmed is deleted locally.
 
+**Folders managed by Google Drive for Desktop or OneDrive.** Right after a write they report a rounded-up size (a
+9,733-byte manifest shows as 10,240), which rclone reports as `corrupted on transfer: sizes differ`. With
+`LOCAL_IGNORE_SIZE=auto` (the default) copies to or from a plain folder skip the size comparison on Windows and macOS,
+where those clients exist, and keep it on Linux; set `true` or `false` to force either (a FUSE mount on Linux can need
+`true`). rclone still compares hashes where both sides can give one. For a pull from such a folder, mark it "Available
+offline" so files are not downloaded from Google on first read.
+
 ## Manifest
 
 A **global index of every backup** is kept at the root of the backup folder: `BASE_DIR/manifest.json`. It lists every
