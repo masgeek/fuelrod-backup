@@ -67,6 +67,45 @@ class MigrateRunner:
     def migrate_database(self, src_db: str, dst_db: str) -> MigrationReport:
         console.rule(f"[bold cyan]Migrating '{src_db}' → '{dst_db}'[/]")
 
+        schema, tables, generated = self._plan(src_db, dst_db)
+
+        # Write sidecar files for unsupported objects
+        self._write_sidecars(schema, dst_db)
+
+        if self._dry_run:
+            self._print_dry_run(generated)
+            return self._report
+
+        # ── 4. Ensure target DB and schema exist ──────────────────────────────
+        self._ensure_target_db(dst_db)
+
+        self._apply_pre_data(generated, dst_db)
+
+        failed = self._migrate_tables(tables, src_db, dst_db)
+
+        if not (failed and self._fail_fast):
+            self._apply_post_data(generated, dst_db)
+
+        if self._validate and not (failed and self._fail_fast):
+            self._validate_tables(tables, src_db, dst_db)
+
+        # ── 9. Write report ───────────────────────────────────────────────────
+        if self._report_file:
+            self._report.write_json(self._report_file)
+            console.print(f"  Report written: [bold]{self._report_file}[/]")
+
+        if generated.warnings:
+            console.print()
+            console.print(f"  [yellow]{len(generated.warnings)} schema warning(s):[/]")
+            for w in generated.warnings[:10]:
+                console.print(f"    • {w}")
+            if len(generated.warnings) > 10:
+                console.print(f"    … and {len(generated.warnings) - 10} more (see report)")
+
+        return self._report
+
+    def _plan(self, src_db: str, dst_db: str) -> tuple[DatabaseSchema, list, GeneratedDDL]:
+        """Extract the MariaDB schema, filter the tables and generate the PostgreSQL DDL."""
         # ── 1. Extract schema ─────────────────────────────────────────────────
         console.print("  Extracting schema from MariaDB…")
         extractor = SchemaExtractor(self._src_adapter)
@@ -100,24 +139,21 @@ class MigrateRunner:
             collation=schema.collation,
         )
         generated: GeneratedDDL = generator.generate(schema_for_gen)
+        return schema, tables, generated
 
-        # Write sidecar files for unsupported objects
-        self._write_sidecars(schema, dst_db)
+    def _print_dry_run(self, generated: GeneratedDDL) -> None:
+        """Show a preview of the generated DDL; nothing is written."""
+        console.print()
+        console.print("[bold yellow]DRY RUN — no writes.[/] Generated DDL preview:\n")
+        for stmt in generated.pre_data[:5]:
+            console.print(f"[dim]{stmt[:200]}…[/]" if len(stmt) > 200 else f"[dim]{stmt}[/]")
+        if len(generated.pre_data) > 5:
+            console.print(f"[dim]… and {len(generated.pre_data) - 5} more tables.[/]")
+        for w in generated.warnings:
+            console.print(f"  [yellow]warn:[/] {w}")
 
-        if self._dry_run:
-            console.print()
-            console.print("[bold yellow]DRY RUN — no writes.[/] Generated DDL preview:\n")
-            for stmt in generated.pre_data[:5]:
-                console.print(f"[dim]{stmt[:200]}…[/]" if len(stmt) > 200 else f"[dim]{stmt}[/]")
-            if len(generated.pre_data) > 5:
-                console.print(f"[dim]… and {len(generated.pre_data) - 5} more tables.[/]")
-            for w in generated.warnings:
-                console.print(f"  [yellow]warn:[/] {w}")
-            return self._report
-
-        # ── 4. Ensure target DB and schema exist ──────────────────────────────
-        self._ensure_target_db(dst_db)
-
+    def _apply_pre_data(self, generated: GeneratedDDL, dst_db: str):
+        """Create the tables."""
         # ── 5. Apply pre-data DDL (CREATE TABLE) ──────────────────────────────
         console.print("  Applying schema to PostgreSQL…")
         for stmt in generated.pre_data:
@@ -126,6 +162,8 @@ class MigrateRunner:
             except Exception as exc:
                 raise MigrateError(f"DDL failed: {exc}\nStatement: {stmt[:200]}") from exc
 
+    def _migrate_tables(self, tables: list, src_db: str, dst_db: str) -> bool:
+        """Copy the data (small tables in parallel, large ones one by one). Returns True when a table failed."""
         # ── 6. Migrate data ───────────────────────────────────────────────────
         console.print(f"  Migrating {len(tables)} tables (parallel={self._parallel})…")
 
@@ -200,60 +238,46 @@ class MigrateRunner:
                     failed = True
                     if self._fail_fast:
                         break
+        return failed
 
-        # ── 7. Apply post-data DDL (indexes, FKs, comments, sequence resets) ──
-        if not (failed and self._fail_fast):
-            console.print("  Applying post-data DDL (indexes, constraints, sequences)…")
-            for stmt in generated.post_data:
-                if stmt.startswith("--"):
-                    continue
-                try:
-                    self._dst_runner._execute(stmt, dbname=dst_db)
-                except Exception as exc:
-                    console.print(f"  [yellow]warn:[/] post-DDL failed (non-fatal): {exc}")
+    def _apply_post_data(self, generated: GeneratedDDL, dst_db: str) -> None:
+        """Indexes, constraints, comments and sequence resets; failures are warnings."""
+        console.print("  Applying post-data DDL (indexes, constraints, sequences)…")
+        for stmt in generated.post_data:
+            if stmt.startswith("--"):
+                continue
+            try:
+                self._dst_runner._execute(stmt, dbname=dst_db)
+            except Exception as exc:
+                console.print(f"  [yellow]warn:[/] post-DDL failed (non-fatal): {exc}")
 
-        # ── 8. Validate ───────────────────────────────────────────────────────
-        if self._validate and not (failed and self._fail_fast):
-            console.print("  Validating row counts…")
-            for tdef in tables:
-                pk_cols = [c.name for c in tdef.columns if c.key == "PRI"]
-                col_names = [c.name for c in tdef.columns]
-                col_types = [c.data_type for c in tdef.columns]
-                vr: ValidationResult = self._validator.validate_table(
-                    table=tdef.name,
-                    src_adapter=self._src_adapter,
-                    pg_runner=self._dst_runner,
-                    src_db=src_db,
-                    dst_db=dst_db,
-                    target_schema=self._target_schema,
-                    pk_cols=pk_cols,
-                    column_names=col_names,
-                    column_types=col_types,
-                    checksums=self._validate_checksums,
-                )
-                # Merge validation result back into existing TableResult
-                for existing in self._report.results:
-                    if existing.table == tdef.name:
-                        existing.count_match = vr.count_match
-                        existing.checksum_match = vr.checksum_match
-                        if vr.errors:
-                            existing.warnings.extend(vr.errors)
-                        break
-
-        # ── 9. Write report ───────────────────────────────────────────────────
-        if self._report_file:
-            self._report.write_json(self._report_file)
-            console.print(f"  Report written: [bold]{self._report_file}[/]")
-
-        if generated.warnings:
-            console.print()
-            console.print(f"  [yellow]{len(generated.warnings)} schema warning(s):[/]")
-            for w in generated.warnings[:10]:
-                console.print(f"    • {w}")
-            if len(generated.warnings) > 10:
-                console.print(f"    … and {len(generated.warnings) - 10} more (see report)")
-
-        return self._report
+    def _validate_tables(self, tables: list, src_db: str, dst_db: str) -> None:
+        """Compare row counts (and optionally checksums) and merge the result into the report."""
+        console.print("  Validating row counts…")
+        for tdef in tables:
+            pk_cols = [c.name for c in tdef.columns if c.key == "PRI"]
+            col_names = [c.name for c in tdef.columns]
+            col_types = [c.data_type for c in tdef.columns]
+            vr: ValidationResult = self._validator.validate_table(
+                table=tdef.name,
+                src_adapter=self._src_adapter,
+                pg_runner=self._dst_runner,
+                src_db=src_db,
+                dst_db=dst_db,
+                target_schema=self._target_schema,
+                pk_cols=pk_cols,
+                column_names=col_names,
+                column_types=col_types,
+                checksums=self._validate_checksums,
+            )
+            # Merge validation result back into existing TableResult
+            for existing in self._report.results:
+                if existing.table == tdef.name:
+                    existing.count_match = vr.count_match
+                    existing.checksum_match = vr.checksum_match
+                    if vr.errors:
+                        existing.warnings.extend(vr.errors)
+                    break
 
     def _ensure_target_db(self, dst_db: str) -> None:
         import psycopg
