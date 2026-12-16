@@ -92,7 +92,7 @@ def discover_artifacts(
     *,
     engine: str | None = None,
     project: str | None = None,
-    database: str | None = None,
+    database: str | list[str] | None = None,
     latest_only: bool = False,
 ) -> list[Path]:
     """
@@ -107,6 +107,7 @@ def discover_artifacts(
 
     found: list[Path] = []
     canonical = True
+    wanted = {database} if isinstance(database, str) else set(database or ())
 
     for project_dir in sorted(p for p in base_dir.iterdir() if p.is_dir()):
         if project and project_dir.name != project:
@@ -120,7 +121,7 @@ def discover_artifacts(
             if engine and engine_dir.name != engine:
                 continue
             for db_dir in sorted(d for d in engine_dir.iterdir() if d.is_dir()):
-                if database and db_dir.name != database:
+                if wanted and db_dir.name not in wanted:
                     continue
                 files = _files_in(db_dir)
                 if latest_only and files:
@@ -384,7 +385,7 @@ def run_verify(
     *,
     engine: str | None = None,
     project: str | None = None,
-    database: str | None = None,
+    database: str | list[str] | None = None,
     latest_only: bool = False,
     checksum: bool = False,
     deep: bool = False,

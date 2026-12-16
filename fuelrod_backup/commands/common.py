@@ -82,7 +82,7 @@ def _choose_backup_dirs(cfg, explicit: list[Path] | None, *, question: str, ask:
     """Which local backup folders a command works on.
 
     Explicit `--dir` values win. Otherwise BASE_DIR, and on a terminal with other local RESTORE_DIRS configured a
-    checkbox (BASE_DIR ticked) offers the rest. Cancelling exits 4; ticking nothing is a usage error.
+    single-choice list (BASE_DIR preselected) asks which one. Cancelling exits 4.
     """
     from ..config import looks_remote
     from ..notify import EXIT_ABORTED, EXIT_FAILURE
@@ -96,15 +96,13 @@ def _choose_backup_dirs(cfg, explicit: list[Path] | None, *, question: str, ask:
             from .. import prompt as q
 
             roots = [cfg.base_dir, *others] if cfg.base_dir else others
-            picked = q.checkbox(
-                question, choices=[q.Choice(r, value=r, checked=(r == cfg.base_dir)) for r in roots],
+            picked = q.select(
+                question, choices=[q.Choice(r, value=r) for r in roots], default=cfg.base_dir or None,
             ).ask()
             if picked is None:
                 console.print("[yellow]Aborted.[/]")
                 raise typer.Exit(code=EXIT_ABORTED)
-            if not picked:
-                _fail("No folder chosen.", EXIT_USAGE)
-            locations = [Path(r) for r in picked]
+            locations = [Path(picked)]
     if not locations:
         _fail("No backup folder: set BASE_DIR or pass --dir.", EXIT_FAILURE)
     for loc in locations:

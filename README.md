@@ -344,8 +344,8 @@ so it can gate a cron job or a restore drill.
 - `--deep` — fully decompress and CRC-check every archive (slow on large trees)
 - `--parallel, -j INT` — concurrent workers (default: `min(8, CPU count)`)
 - `--dir, -D PATH` — backup folder to verify instead of `BASE_DIR` (repeatable). On a terminal, with other local
-  folders in `RESTORE_DIRS` and no `--dir`, it asks which folder(s) to verify (`BASE_DIR` is ticked). Each folder is
-  verified in turn and the exit code is non-zero if any fails; `--json` needs a single folder
+  folders in `RESTORE_DIRS` and no `--dir`, it asks which one folder to verify (`BASE_DIR` is preselected). Repeating `--dir`
+  verifies each folder in turn and the exit code is non-zero if any fails; `--json` needs a single folder
 - `--restore-test` — **restore drill**: restore the newest full backup of each database into a throwaway database,
   check it has tables, then drop it (exit 3 if a drill fails)
 - `--db-type, -t` — engine for `--restore-test`
@@ -609,7 +609,7 @@ Every run names the folder it is purging. Besides the backups it also removes th
 files whose dump is already gone, and empty folders (a database folder with nothing in it, dated n8n folders, an
 engine folder once empty). That housekeeping runs even when no backup is due, needs no confirmation and is listed in
 `--dry-run`. `--dir PATH` (`-D`, repeatable) purges other backup folders instead of `BASE_DIR`; on a terminal with
-`RESTORE_DIRS` set (and no `--dir` or `--yes`) it asks which of those folders to purge. Folders are never created and
+`RESTORE_DIRS` set (and no `--dir` or `--yes`) it asks which one of those folders to purge. Folders are never created and
 rclone remotes are skipped. With `--json` and several folders the payload has a `locations` list, one entry per folder.
 
 - `--dir, -D PATH` — backup folder to purge (repeatable; default `BASE_DIR`)
@@ -831,8 +831,8 @@ folder (`pull-history.json`). So if `push` (or you) removes the local copy, the 
 - `--ignore-history` — also fetch files that were pulled before but are no longer in the local folder
 - `--delete-remote` / `--no-delete-remote` — after pulling, **delete the files on the server** that are verified to be in
   the local folder with the same size (default `PULL_DELETE_REMOTE`, false). Never touches a file whose download failed
-  or that is missing locally, and keeps the database folders themselves. Needs `--yes` (or a prompt in a terminal);
-  `--dry-run` previews it
+  or that is missing locally, and keeps the database folders themselves. Needs `--yes` (or a prompt in a terminal;
+  answering No just skips the deletion and the pull carries on, Ctrl-C aborts); `--dry-run` previews it
 - `--keep-remote N` — with `--delete-remote`, leave the newest N backups of each database on the server (default
   `PULL_KEEP_REMOTE`, 0)
 - `--verify` — with `--delete-remote`, also compare checksums (`rclone check`) before deleting

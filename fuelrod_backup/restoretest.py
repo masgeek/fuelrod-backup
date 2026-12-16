@@ -18,11 +18,12 @@ from .output import emit, error, json_enabled, register
 console = register(Console())
 
 
-def _newest_full(base_dir: str, engine: str, database: str | None) -> dict[str, Path]:
-    """Newest non-incremental backup per database for *engine*."""
+def _newest_full(base_dir: str, engine: str, database: str | list[str] | None) -> dict[str, Path]:
+    """Newest non-incremental backup per database for *engine* (all of them, or only the named ones)."""
+    wanted = {database} if isinstance(database, str) else set(database or ())
     latest: dict[str, Path] = {}
-    for entry in list_backups(base_dir, [engine], database):
-        if entry.incremental:
+    for entry in list_backups(base_dir, [engine], None):
+        if entry.incremental or (wanted and entry.database not in wanted):
             continue
         latest[entry.database] = Path(entry.file)  # entries are oldest-first, so last wins
     return latest
@@ -37,7 +38,7 @@ def _restore_into(cfg: Config, adapter, dump: Path, scratch: str) -> None:
         adapter.restore_db(scratch, dump, schemas=[], no_owner=True)
 
 
-def run_restore_test(cfg: Config, *, database: str | None = None) -> int:
+def run_restore_test(cfg: Config, *, database: str | list[str] | None = None) -> int:
     """Return a process exit code: 0 all drills passed, 3 a drill failed, 1 operational error."""
     if not cfg.base_dir or not cfg.password:
         error("BASE_DIR and the database password must be configured for --restore-test.")

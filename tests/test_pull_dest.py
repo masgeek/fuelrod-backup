@@ -40,6 +40,43 @@ def _cfg(tmp_path, *extra: str) -> Config:
     return c
 
 
+class TestDeclinedRemoteDeletion:
+    """Answering No to "Delete the pulled files on the server?" only skips the deletion; the pull still runs."""
+
+    def _run(self, monkeypatch, config_file, answer):
+        from typer.testing import CliRunner
+
+        import fuelrod_backup.cli as cli_mod
+
+        seen = {}
+        monkeypatch.setattr("fuelrod_backup.commands.common._stdin_is_tty", lambda: True)
+        monkeypatch.setattr(q, "confirm", lambda *a, **k: _Answer(answer))
+        monkeypatch.setattr(transfer, "_choose_pull_dest", lambda cfg: None)  # not the question under test
+
+        def fake_run_pull(cfg, **kw):
+            seen.update(kw)
+            return 0
+
+        monkeypatch.setattr("fuelrod_backup.pull.run_pull", fake_run_pull)
+        result = CliRunner().invoke(cli_mod.app, ["pull", "--delete-remote", "-c", str(config_file)])
+        return result, seen
+
+    def test_no_carries_on_without_deleting(self, config_file, monkeypatch):
+        result, seen = self._run(monkeypatch, config_file, False)
+        assert result.exit_code == 0, result.output
+        assert seen["delete_remote"] is False and not seen["yes"]
+        assert "Aborted" not in result.output
+
+    def test_yes_deletes(self, config_file, monkeypatch):
+        result, seen = self._run(monkeypatch, config_file, True)
+        assert result.exit_code == 0, result.output
+        assert seen["delete_remote"] is True and seen["yes"] is True
+
+    def test_cancelling_the_question_still_aborts(self, config_file, monkeypatch):
+        result, seen = self._run(monkeypatch, config_file, None)
+        assert result.exit_code == 4 and not seen
+
+
 class TestChoosePullDest:
     def test_a_single_root_means_no_question(self, tmp_path, monkeypatch):
         monkeypatch.setattr(q, "select", lambda *a, **k: pytest.fail("must not ask"))
