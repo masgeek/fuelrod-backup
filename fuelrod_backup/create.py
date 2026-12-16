@@ -15,7 +15,7 @@ from .adapters.base import DbAdapter
 from .config import Config
 from .notify import EXIT_ABORTED
 from .output import die as _die
-from .output import emit, json_enabled, register
+from .output import emit, fail_step, json_enabled, register
 
 console = register(Console())
 
@@ -130,8 +130,7 @@ def _create_database(cfg: Config, adapter: DbAdapter) -> None:
                 total=1, completed=1,
             )
         except Exception as exc:
-            progress.update(task, description="[red]✗ Create failed[/]", total=1, completed=1)
-            _die(f"Create failed: {exc}")
+            fail_step(progress, task, "Create failed", f"Create failed: {exc}")
 
     if json_enabled():
         emit({
@@ -213,8 +212,7 @@ def _create_schema(cfg: Config, adapter: DbAdapter) -> None:
                 total=1, completed=1,
             )
         except Exception as exc:
-            progress.update(task, description="[red]✗ Create failed[/]", total=1, completed=1)
-            _die(f"Create failed: {exc}")
+            fail_step(progress, task, "Create failed", f"Create failed: {exc}")
 
     if json_enabled():
         emit({

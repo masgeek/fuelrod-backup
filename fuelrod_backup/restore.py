@@ -23,7 +23,7 @@ from .crypto import CryptoError, decrypt_if_needed, is_encrypted
 from .fileutil import gunzip_to_temp, human_file_size
 from .notify import EXIT_ABORTED, EXIT_OK, notify, report_delivery_errors
 from .output import die as _die
-from .output import emit, json_enabled, register
+from .output import emit, fail_step, json_enabled, register
 from .pgdump_dir import unpacked
 from .procenv import minimal_env
 
@@ -835,11 +835,12 @@ def _perform_restore(
             progress.update(task, description=f"[green]✓ Restore complete → {target_db}[/]", total=1, completed=1)
 
         except subprocess.CalledProcessError as exc:
-            progress.update(task, description="[red]✗ Restore failed[/]", total=1, completed=1)
-            _die(f"Restore failed (exit {exc.returncode}). Check output above for details.")
+            fail_step(
+                progress, task, "Restore failed",
+                f"Restore failed (exit {exc.returncode}). Check output above for details.",
+            )
         except Exception as exc:
-            progress.update(task, description="[red]✗ Restore failed[/]", total=1, completed=1)
-            _die(f"Restore failed: {exc}")
+            fail_step(progress, task, "Restore failed", f"Restore failed: {exc}")
 
     if adapter.supports_toc:
         _section("Post-Restore Report")
@@ -915,8 +916,7 @@ def _analyse_interactively(adapter: DbAdapter, backup_file: Path, database: str)
                 toc = adapter.read_toc(backup_file)
                 _p.update(_t, description="[green]✓ TOC loaded[/]", total=1, completed=1)
             except subprocess.CalledProcessError as exc:
-                _p.update(_t, description="[red]✗ TOC read failed[/]", total=1, completed=1)
-                _die(f"Failed to read dump TOC: {exc}")
+                fail_step(_p, _t, "TOC read failed", f"Failed to read dump TOC: {exc}")
 
         meta_lines = [
             line.lstrip("; ") for line in toc.splitlines()
@@ -1283,7 +1283,6 @@ def _read_toc_quiet(adapter: DbAdapter, backup_file: Path) -> str:
         try:
             toc = adapter.read_toc(backup_file)
         except (subprocess.CalledProcessError, FileNotFoundError, OSError) as exc:
-            p.update(t, description="[red]✗ TOC read failed[/]", total=1, completed=1)
-            _die(f"Failed to read dump TOC: {exc}")
+            fail_step(p, t, "TOC read failed", f"Failed to read dump TOC: {exc}")
         p.update(t, description="[green]✓ TOC loaded[/]", total=1, completed=1)
         return toc
