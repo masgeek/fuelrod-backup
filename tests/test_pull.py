@@ -14,6 +14,7 @@ from fuelrod_backup import pull, pullhistory
 from fuelrod_backup.commands import init_prompts
 from fuelrod_backup.config import Config
 from fuelrod_backup.pull import build_args, discover_jobs, run_pull
+from fuelrod_backup.quota import RemoteFile
 
 LISTING = {
     "s3:bucket/backups": "postgres/\nmariadb/\n",
@@ -592,3 +593,51 @@ class TestPullRefreshesTheLocalManifest:
         cfg.manifest = False
         run_pull(cfg, remote="s3:bucket/backups", latest=1)
         assert not (tmp_path / "local" / "manifest.json").exists()
+
+
+class TestLocalDriveFolder:
+    """A source folder in Google Drive for Desktop streams "online only" files from Google on first read."""
+
+    def test_a_local_source_is_read_with_one_stream(self):
+        local = build_args(Config(), "local", transfers=4, checkers=8, bwlimit=None, dry_run=False, streams=8)
+        remote = build_args(Config(), "s3", transfers=4, checkers=8, bwlimit=None, dry_run=False, streams=8)
+        assert local[local.index("--multi-thread-streams") + 1] == "1"
+        assert remote[remote.index("--multi-thread-streams") + 1] == "8"
+
+    def test_online_only_attribute_is_detected(self, tmp_path, monkeypatch):
+        from types import SimpleNamespace
+
+        from fuelrod_backup.fileutil import is_online_only
+
+        f = tmp_path / "x.dump"
+        f.write_bytes(b"x")
+        assert is_online_only(f) is False
+        assert is_online_only(tmp_path / "missing.dump") is False
+        real = Path.stat
+
+        def fake_stat(self, **kw):
+            return SimpleNamespace(st_file_attributes=0x400000) if self == f else real(self, **kw)
+
+        monkeypatch.setattr(Path, "stat", fake_stat)
+        assert is_online_only(f) is True
+
+    def test_warns_once_per_pull_with_the_count_and_size(self, tmp_path, monkeypatch):
+        warnings: list[str] = []
+        monkeypatch.setattr(pull, "warn", warnings.append)
+        monkeypatch.setattr(pull, "is_online_only", lambda p: p.name.startswith("big"))
+        job = pull.PullJob(label="postgres/app", source=str(tmp_path), dest=tmp_path / "out")
+        ctx = pull.PullContext(extra=[], args=[], local_source=True)
+        files = [RemoteFile("big_1.dump", 2048, 1.0), RemoteFile("big_2.dump", 2048, 1.0), RemoteFile("s.dump", 1, 1.0)]
+        pull._warn_online_only(job, files, ctx)
+        pull._warn_online_only(job, files, ctx)
+        assert len(warnings) == 1
+        assert "2 of the files" in warnings[0] and "Available offline" in warnings[0]
+
+    def test_no_warning_when_everything_is_on_disk(self, tmp_path, monkeypatch):
+        warnings: list[str] = []
+        monkeypatch.setattr(pull, "warn", warnings.append)
+        monkeypatch.setattr(pull, "is_online_only", lambda p: False)
+        job = pull.PullJob(label="postgres/app", source=str(tmp_path), dest=tmp_path / "out")
+        ctx = pull.PullContext(extra=[], args=[], local_source=True)
+        pull._warn_online_only(job, [RemoteFile("a.dump", 1, 1.0)], ctx)
+        assert warnings == []
