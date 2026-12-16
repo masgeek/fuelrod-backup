@@ -86,7 +86,8 @@ Integration tests skip unless `IT_PG_HOST` / `IT_MY_HOST` (plus matching `_PORT`
 
 ## Docs tests gate changes
 
-- New command → add `fuelrod-backup <name>` to the README CLI list.
+- New command → add `fuelrod-backup <name>` to the README CLI list (a test reads it), and document its options in the
+  matching topic page under `docs/commands/` (the README only keeps the list and a topic index).
 - New module in `fuelrod_backup/` → add it to the module table in `docs/ARCHITECTURE.md`.
 - Config key changes → update `settings.SETTINGS`, `.backup.example`, then regenerate the settings table in
   `docs/CONFIGURATION.md` with `python -m fuelrod_backup.settings`.
