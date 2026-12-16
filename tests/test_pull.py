@@ -213,7 +213,7 @@ class TestPullInit:
         monkeypatch.setattr("fuelrod_backup.storage.rclone_available", lambda: False)
         out = tmp_path / ".backup"
         out.write_text("BASE_DIR=/x\n")
-        init_prompts._save_remote_target(self._q({"rclone remote spec": "r:backups"}), out, "PULL")
+        init_prompts._save_remote_target(self._q({"Folder": "r:backups"}), out, "PULL")
         text = out.read_text()
         assert "PULL_REMOTE=r:backups" in text and "BASE_DIR=/x" in text
 
@@ -221,8 +221,24 @@ class TestPullInit:
 
         monkeypatch.setattr("fuelrod_backup.storage.rclone_available", lambda: False)
         out = tmp_path / ".backup"
-        init_prompts._save_remote_target(self._q({"rclone remote spec": ""}), out, "PULL")
+        init_prompts._save_remote_target(self._q({"Folder": ""}), out, "PULL")
         assert not out.exists()
+
+    def test_a_local_folder_can_be_the_pull_source(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("fuelrod_backup.storage.rclone_available", lambda: True)
+        monkeypatch.setattr("fuelrod_backup.storage.list_remotes", lambda: ["akilimo-bkp"])
+        source = tmp_path / "archive"
+        source.mkdir()
+        out = tmp_path / ".backup"
+        # select() answering "" is the "A local or network folder" choice
+        init_prompts._save_remote_target(self._q({"Folder": str(source)}, remote=""), out, "PULL")
+        assert f"PULL_REMOTE={source}" in out.read_text()
+
+    def test_a_missing_local_folder_is_not_saved_unless_confirmed(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("fuelrod_backup.storage.rclone_available", lambda: False)
+        out = tmp_path / ".backup"
+        init_prompts._save_remote_target(self._q({"Folder": str(tmp_path / "nope")}), out, "PULL")
+        assert not out.exists()  # the fake confirm() answers no
 
 
 class TestArgs:
