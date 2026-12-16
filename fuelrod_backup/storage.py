@@ -27,7 +27,8 @@ from rich.table import Table
 from .config import Config
 from .fileutil import human_file_size
 from .notify import EXIT_FAILURE, EXIT_OK
-from .output import emit, error, json_enabled, register, warn
+from .output import die as _die
+from .output import emit, json_enabled, register, warn
 
 console = register(Console())
 
@@ -89,14 +90,6 @@ def _section(title: str) -> None:
     console.print()
     console.rule(f"[bold cyan]{title}[/]")
     console.print()
-
-
-def _die(msg: str) -> None:
-    if json_enabled():
-        error(msg)
-        sys.exit(EXIT_FAILURE)
-    console.print(f"[bold red]ERROR:[/] {msg}")
-    sys.exit(EXIT_FAILURE)
 
 
 def parse_remote(spec: str) -> Remote:
