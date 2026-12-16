@@ -21,6 +21,7 @@ from psycopg import sql as pgsql
 
 from .config import Config
 from .fileutil import gunzip_to_temp
+from .output import warn
 from .pgdump_dir import unpacked
 from .procenv import minimal_env
 
@@ -423,9 +424,11 @@ class PgRunner:
         """
         Drop *tables* (``(schema, name)`` pairs) so an incremental dump can recreate them.
 
-        Foreign keys that other tables hold onto the dropped ones are remembered and
-        returned as ``ALTER TABLE … ADD CONSTRAINT`` statements for :meth:`reattach_tables`.
-        Refuses when views or rules depend on a table: dropping those would silently lose them.
+        Foreign keys that other tables hold onto the dropped ones are remembered and returned as
+        ``ALTER TABLE … ADD CONSTRAINT`` statements, and so are the views and materialized views that
+        read from them (directly or through other views): their definitions, owners, grants, comments and
+        materialized-view indexes. :meth:`reattach_tables` replays them once the tables are back.
+        Refuses only when something other than a view (a rule on a table) depends on a table.
         """
         if not tables:
             return []
@@ -439,19 +442,7 @@ class PgRunner:
             if not oids:
                 return []
 
-            cur.execute(
-                "SELECT DISTINCT v.relname FROM pg_depend d "
-                "JOIN pg_rewrite r ON r.oid = d.objid AND d.classid = 'pg_rewrite'::regclass "
-                "JOIN pg_class v ON v.oid = r.ev_class "
-                "WHERE d.refobjid = ANY(%s) AND v.oid <> ALL(%s)",
-                (oids, oids),
-            )
-            dependents = sorted(r[0] for r in cur.fetchall())
-            if dependents:
-                raise PgError(
-                    "Cannot replace tables from an incremental dump: view(s) "
-                    f"{', '.join(dependents)} depend on them. Restore a full backup instead."
-                )
+            view_statements = self._capture_dependent_views(conn, cur, oids)
 
             cur.execute(
                 "SELECT conrelid::regclass::text, conname, pg_get_constraintdef(oid) "
@@ -465,10 +456,66 @@ class PgRunner:
 
             for schema, name in tables:
                 cur.execute(pgsql.SQL("DROP TABLE IF EXISTS {} CASCADE").format(pgsql.Identifier(schema, name)))
-        return fk_statements
+        return fk_statements + view_statements
+
+    @staticmethod
+    def _capture_dependent_views(conn, cur, oids: list[int]) -> list[str]:
+        """Statements that re-create every view / materialized view that depends on the tables *oids*."""
+        cur.execute(
+            "WITH RECURSIVE dep(oid, depth) AS ("
+            " SELECT r.ev_class, 1 FROM pg_depend d"
+            "  JOIN pg_rewrite r ON r.oid = d.objid AND d.classid = 'pg_rewrite'::regclass"
+            "  WHERE d.refclassid = 'pg_class'::regclass AND d.refobjid = ANY(%s) AND r.ev_class <> ALL(%s)"
+            " UNION"
+            " SELECT r.ev_class, dep.depth + 1 FROM dep"
+            "  JOIN pg_depend d ON d.refclassid = 'pg_class'::regclass AND d.refobjid = dep.oid"
+            "  JOIN pg_rewrite r ON r.oid = d.objid AND d.classid = 'pg_rewrite'::regclass"
+            "  WHERE r.ev_class <> dep.oid"
+            ") "
+            "SELECT c.oid, n.nspname, c.relname, c.relkind, pg_get_userbyid(c.relowner), c.relispopulated, "
+            " c.reloptions, pg_get_viewdef(c.oid, true), obj_description(c.oid, 'pg_class') "
+            "FROM (SELECT oid, max(depth) AS depth FROM dep GROUP BY oid) x "
+            "JOIN pg_class c ON c.oid = x.oid JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "ORDER BY x.depth, n.nspname, c.relname",
+            (oids, oids),
+        )
+        found = cur.fetchall()
+        blocked = sorted(f"{row[1]}.{row[2]}" for row in found if row[3] not in ("v", "m"))
+        if blocked:
+            raise PgError(
+                f"Cannot replace tables from an incremental dump: rule(s) on {', '.join(blocked)} depend on them. "
+                "Restore a full backup instead."
+            )
+
+        statements: list[str] = []
+        for oid, schema, name, kind, owner, populated, options, definition, comment in found:
+            qualified = pgsql.Identifier(schema, name).as_string(conn)
+            keyword = "MATERIALIZED VIEW" if kind == "m" else "VIEW"
+            with_opts = f" WITH ({', '.join(options)})" if options else ""
+            body = str(definition).rstrip().rstrip(";")
+            tail = ("" if populated else " WITH NO DATA") if kind == "m" else ""
+            statements.append(f"CREATE {keyword} {qualified}{with_opts} AS {body}{tail}")
+            if kind == "m":
+                cur.execute("SELECT pg_get_indexdef(indexrelid) FROM pg_index WHERE indrelid = %s ORDER BY 1", (oid,))
+                statements.extend(str(r[0]) for r in cur.fetchall())
+            statements.append(f"ALTER {keyword} {qualified} OWNER TO {pgsql.Identifier(owner).as_string(conn)}")
+            cur.execute(
+                "SELECT CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(a.grantee) END, "
+                "a.privilege_type, a.is_grantable FROM pg_class c, aclexplode(c.relacl) a "
+                "WHERE c.oid = %s AND a.grantee <> c.relowner ORDER BY 1, 2",
+                (oid,),
+            )
+            for grantee, privilege, grantable in cur.fetchall():
+                who = "PUBLIC" if grantee == "PUBLIC" else pgsql.Identifier(grantee).as_string(conn)
+                statements.append(
+                    f"GRANT {privilege} ON {qualified} TO {who}" + (" WITH GRANT OPTION" if grantable else "")
+                )
+            if comment:
+                statements.append(f"COMMENT ON {keyword} {qualified} IS {pgsql.Literal(comment).as_string(conn)}")
+        return statements
 
     def reattach_tables(self, dbname: str, fk_statements: list[str]) -> None:
-        """Re-create the foreign keys :meth:`detach_tables` had to drop."""
+        """Re-create the foreign keys and views :meth:`detach_tables` had to drop."""
         if not fk_statements:
             return
         with self._connect(dbname, autocommit=True) as conn, conn.cursor() as cur:
@@ -476,7 +523,11 @@ class PgRunner:
                 try:
                     cur.execute(statement)  # type: ignore[arg-type]
                 except psycopg.Error as exc:
-                    raise PgError(f"Could not restore foreign key after incremental restore: {exc}") from exc
+                    # Owner, grants and comments are cosmetic next to the object itself: warn, never fail the restore.
+                    if statement.startswith(("GRANT ", "COMMENT ON ")) or " OWNER TO " in statement:
+                        warn(f"could not apply `{statement[:80]}` after the incremental restore: {exc}")
+                        continue
+                    raise PgError(f"Could not recreate an object after incremental restore: {exc}") from exc
 
     def ensure_schemas(self, dbname: str, schemas: list[str]) -> None:
         """
