@@ -249,14 +249,8 @@ def _active_chain_files(backup_dir: Path) -> set[str]:
     return protected
 
 
-def incremental_chain(db_dir: Path, base_file: Path, kind: str = "tables") -> list[Path]:
-    """
-    Incremental dumps that belong on top of *base_file*, in apply order.
-
-    Only dumps newer than the base are applied, so restoring an old base plus
-    everything after it reproduces the state at the newest dump. Differential
-    backups are cumulative from the base, so only the newest one applies.
-    """
+def incremental_candidates(db_dir: Path, base_file: Path) -> list[Path]:
+    """Every increment that belongs to *base_file*'s chain, oldest first (nothing is trimmed for the engine)."""
     if not base_file.is_file():
         return []
     base_mtime = base_file.stat().st_mtime
@@ -271,10 +265,33 @@ def incremental_chain(db_dir: Path, base_file: Path, kind: str = "tables") -> li
         # A sidecar exists but is unreadable or points at a vanished base: the
         # ownership of these increments cannot be proven, so restore only the base.
         return []
-    candidates = [
+    return [
         p for p in _increment_files(db_dir)
         if p.name != base_file.name and p.stat().st_mtime > base_mtime
     ]
+
+
+def incremental_chain(
+    db_dir: Path, base_file: Path, kind: str = "tables", upto: Path | str | None = None,
+) -> list[Path]:
+    """
+    Incremental dumps that belong on top of *base_file*, in apply order.
+
+    Only dumps newer than the base are applied, so restoring an old base plus
+    everything after it reproduces the state at the newest dump. Differential
+    backups are cumulative from the base, so only the newest one applies.
+
+    *upto* (a file or file name) stops the chain at that increment, for a restore to an earlier point;
+    for ``differential`` it is the one differential to apply. It must belong to this chain
+    (``ValueError`` otherwise).
+    """
+    candidates = incremental_candidates(db_dir, base_file)
+    if upto is not None:
+        name = Path(upto).name
+        names = [p.name for p in candidates]
+        if name not in names:
+            raise ValueError(f"{name} is not an increment of {base_file.name}")
+        candidates = candidates[: names.index(name) + 1]
     if kind == "differential":
         return candidates[-1:]
     return candidates

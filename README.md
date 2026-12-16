@@ -239,6 +239,11 @@ overlapping a backup.
 - `--no-owner` — restore with `--no-owner --no-privileges`
 - `--dry-run` — print the plan and exit without changing anything
 - `--incremental-chain` — after restoring the chosen base, apply every newer `_inc` dump in order
+- `--incremental-upto FILE` — apply the chain only up to that increment (a point-in-time restore); implies `--incremental-chain`.
+  Passing an `_inc` file as `--file` does the same. Interactive restore asks which increment to stop at
+- `--incremental-only` — restore just the increment named by `--file`, on its own, onto the **existing** target database (no base,
+  no earlier increments, nothing dropped). PostgreSQL replaces the tables it holds; MariaDB replays its binlog SQL. Not
+  available for SQL Server, whose differentials need their base. Interactively, picking an `_inc` file offers this choice
 - `--force` — restore even if the target database has active connections
 - `--safety-dump` — dump the existing target database before overwriting it
 - `--yes, -y` — required to actually execute a non-interactive restore
@@ -372,7 +377,7 @@ off the list has its old chain released so it ages out normally. `fuelrod-backup
 lists the databases on the server and keeps the JSON list in your config file for you.
 
 The first run always writes a full base. Later runs write an increment, or nothing at all when the
-engine reports no changes. Restore with `--incremental-chain`:
+engine reports no changes. Restore with `--incremental-chain` (or `--incremental-upto <increment>` to stop earlier):
 
 ```bash
 fuelrod-backup restore -n -p fuelrod -d app --file app_20260101_000000.dump     --incremental-chain --target-db app --yes

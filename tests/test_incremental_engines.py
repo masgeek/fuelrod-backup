@@ -84,6 +84,113 @@ class TestNonTableState:
             _increment_base(inc)
 
 
+class TestChainUpto:
+    def _chain(self, tmp_path, ext="dump"):
+        base = _write_at(tmp_path / f"app_20260101_000000.{ext}", 100)
+        incs = [_write_at(tmp_path / f"app_20260102_00000{i}_inc.{ext}", 200 + i) for i in range(3)]
+        return base, incs
+
+    def test_stops_at_the_chosen_increment(self, tmp_path):
+        base, incs = self._chain(tmp_path)
+        chain = incremental_chain(tmp_path, base, upto=incs[1].name)
+        assert [p.name for p in chain] == [incs[0].name, incs[1].name]
+
+    def test_accepts_a_path(self, tmp_path):
+        base, incs = self._chain(tmp_path)
+        assert incremental_chain(tmp_path, base, upto=incs[0]) == [incs[0]]
+
+    def test_differential_applies_just_the_chosen_one(self, tmp_path):
+        base, incs = self._chain(tmp_path, "bak")
+        chain = incremental_chain(tmp_path, base, kind="differential", upto=incs[1].name)
+        assert chain == [incs[1]]
+
+    def test_an_increment_outside_the_chain_is_refused(self, tmp_path):
+        base, _ = self._chain(tmp_path)
+        with pytest.raises(ValueError, match="not an increment"):
+            incremental_chain(tmp_path, base, upto="other_inc.dump")
+
+    def test_picking_an_increment_restores_up_to_it(self, tmp_path):
+        from fuelrod_backup.restore import _is_increment, _resolve_chain
+
+        base, incs = self._chain(tmp_path)
+        adapter = MagicMock(supports_incremental=True, incremental_kind="tables")
+        picked = _is_increment(incs[1])
+        assert picked == incs[1] and _is_increment(base) is None
+        assert _resolve_chain(base, False, adapter, picked.name) == incs[:2]
+
+    def test_bad_upto_stops_the_restore(self, tmp_path):
+        from fuelrod_backup.restore import _resolve_chain
+
+        base, _ = self._chain(tmp_path)
+        adapter = MagicMock(supports_incremental=True, incremental_kind="tables")
+        with pytest.raises(SystemExit):
+            _resolve_chain(base, True, adapter, "nope_inc.dump")
+
+
+class TestSingleIncrement:
+    def _adapter(self, kind="tables", exists=True):
+        return MagicMock(supports_incremental=True, incremental_kind=kind, supports_toc=True,
+                         db_exists=MagicMock(return_value=exists))
+
+    def test_a_full_backup_is_not_an_increment(self, tmp_path):
+        from fuelrod_backup.restore import _check_single_increment
+
+        with pytest.raises(SystemExit):
+            _check_single_increment(self._adapter(), _write(tmp_path / "app_20260101_000000.dump"))
+
+    def test_a_differential_cannot_be_restored_alone(self, tmp_path):
+        from fuelrod_backup.restore import _check_single_increment
+
+        with pytest.raises(SystemExit):
+            _check_single_increment(self._adapter("differential"), _write(tmp_path / "app_1_inc.bak"))
+
+    def test_an_increment_passes_and_needs_an_existing_target(self, tmp_path):
+        from fuelrod_backup.restore import _check_single_increment, _require_existing_target
+
+        _check_single_increment(self._adapter(), _write(tmp_path / "app_1_inc.dump"))
+        _require_existing_target(self._adapter(exists=True), "app")
+        with pytest.raises(SystemExit):
+            _require_existing_target(self._adapter(exists=False), "app")
+
+    def test_postgres_applies_only_the_increment(self, tmp_path, monkeypatch):
+        from fuelrod_backup import restore
+        from fuelrod_backup.restore import RestorePlan
+
+        inc = _write(tmp_path / "app_1_inc.dump")
+        adapter = self._adapter()
+        adapter.read_toc.return_value = ""
+        adapter.detach_tables.return_value = []
+        calls = []
+        monkeypatch.setattr(restore, "_execute_pg_restore_v2", lambda f, db, args, cfg: calls.append(f))
+        monkeypatch.setattr(restore, "_guard_target", lambda *a, **k: None)
+        monkeypatch.setattr(restore, "_notify_finished", lambda *a, **k: None)
+        monkeypatch.setattr(restore, "_decrypt_for_restore", lambda p, cfg: p)
+
+        restore._perform_restore(Config(), adapter, inc, "app", RestorePlan(), increment_only=True,
+                                 interactive=False)
+
+        assert calls == [inc]  # no base pg_restore, no schema work, no drop
+        adapter.ensure_schemas.assert_not_called()
+        adapter.detach_tables.assert_called_once()
+        adapter.reattach_tables.assert_called_once()
+
+    def test_mariadb_replays_the_increment_alone(self, tmp_path, monkeypatch):
+        from fuelrod_backup import restore
+        from fuelrod_backup.restore import RestorePlan
+
+        inc = _write(tmp_path / "app_1_inc.sql")
+        adapter = self._adapter("binlog")
+        adapter.supports_toc = False
+        monkeypatch.setattr(restore, "_guard_target", lambda *a, **k: None)
+        monkeypatch.setattr(restore, "_notify_finished", lambda *a, **k: None)
+
+        restore._perform_restore(Config(), adapter, inc, "app", RestorePlan(), increment_only=True,
+                                 interactive=False)
+
+        adapter.restore_db.assert_called_once()
+        adapter.restore_chain.assert_not_called()
+
+
 class TestDifferentialChain:
     def test_only_the_newest_differential_applies(self, tmp_path):
         base = _write_at(tmp_path / "app_20260101_000000.bak", 100)
