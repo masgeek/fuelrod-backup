@@ -41,6 +41,29 @@ KNOWN_PROVIDERS = ("s3", "b2", "sftp", "s3compliant", "azureblob", "webdav")
 class StorageError(RuntimeError):
     """Raised when a transfer fails; never leaves local files deleted."""
 
+
+class UploadStopped(StorageError):
+    """rclone stopped on purpose partway through: the transfer cap (``capped``) or a provider upload limit."""
+
+    def __init__(self, message: str, *, capped: bool) -> None:
+        super().__init__(message)
+        self.capped = capped
+
+
+# rclone exit codes: 7 = fatal error that retrying cannot fix (e.g. Drive's daily upload limit with
+# --drive-stop-on-upload-limit), 8 = the --max-transfer cap was reached.
+_EXIT_FATAL, _EXIT_MAX_TRANSFER = 7, 8
+
+
+def _upload_error(returncode: int, stderr: bytes) -> StorageError:
+    err = stderr.decode(errors="replace").strip()
+    reason = err.splitlines()[-1] if err else f"rclone exited {returncode}"
+    if returncode == _EXIT_MAX_TRANSFER:
+        return UploadStopped(reason, capped=True)
+    if returncode == _EXIT_FATAL:
+        return UploadStopped(reason, capped=False)
+    return StorageError(reason)
+
 # Transfer tuning shared by every provider.
 TRANSFER_ARGS = [
     "--create-empty-src-dirs",
@@ -53,6 +76,24 @@ TRANSFER_ARGS = [
     "--retries", "3",
     "--low-level-retries", "10",
 ]
+
+
+def _limit_args(cfg: Config, max_transfer: str | None) -> list[str]:
+    """Flags that make a push stop before a provider's daily limit does: the data cap and Drive's own limit."""
+    # Backend flags are accepted for any remote and only act on Google Drive (also behind a crypt remote), so
+    # hitting Drive's daily upload limit ends the push at once instead of retrying into an account flag.
+    args = ["--drive-stop-on-upload-limit"]
+    cap = (cfg.push_max_transfer if max_transfer is None else max_transfer).strip()
+    if cap and cap.lower() not in ("0", "off", "none", "unlimited"):
+        from .quota import parse_size
+
+        try:
+            size = parse_size(cap)
+        except ValueError as exc:
+            _die(f"PUSH_MAX_TRANSFER / --max-transfer: {exc}")
+        # cautious: do not start a file that would not fit under the cap, so no upload is cut off midway.
+        args += ["--max-transfer", str(size), "--cutoff-mode", "cautious"]
+    return args
 
 
 def _speed_args(cfg: Config, provider: str, bwlimit: str | None) -> list[str]:
@@ -114,8 +155,25 @@ def parse_remote(spec: str) -> Remote:
     return Remote(spec=raw, provider=provider, path=tail.strip("/"))
 
 
+def _ignore_local_size(cfg: Config | None) -> bool:
+    """
+    Whether to skip rclone's size comparison for plain folders.
+
+    Google Drive for Desktop and OneDrive (Windows) and their macOS clients report a rounded-up size right after a
+    write (9733 bytes shown as 10240), which rclone's after-copy check calls "corrupted on transfer". Linux has
+    no such client, so ``auto`` leaves the check on there; LOCAL_IGNORE_SIZE forces it either way (a FUSE mount
+    on Linux can show the same). rclone still compares hashes where both sides can give one.
+    """
+    mode = cfg.local_ignore_size if cfg is not None else "auto"
+    if mode in ("true", "false"):
+        return mode == "true"
+    return sys.platform in ("win32", "darwin")
+
+
 def provider_args(provider: str, cfg: Config | None = None) -> list[str]:
     """Provider-specific rclone flags."""
+    if provider == "local":
+        return ["--ignore-size"] if _ignore_local_size(cfg) else []
     if provider in ("s3", "s3compliant"):
         args: list[str] = []
         if cfg is None:
@@ -489,8 +547,7 @@ def _upload(base_dir: Path, remote_path: str, transfer_args: list[str], count: i
         except FileNotFoundError as exc:
             raise StorageError("rclone not found in PATH") from exc
         if result.returncode != 0:
-            err = result.stderr.decode(errors="replace").strip()
-            raise StorageError(err.splitlines()[-1] if err else f"rclone exited {result.returncode}")
+            raise _upload_error(result.returncode, result.stderr or b"")
         return
 
     if json_enabled():
@@ -506,8 +563,7 @@ def _upload(base_dir: Path, remote_path: str, transfer_args: list[str], count: i
         except FileNotFoundError as exc:
             raise StorageError("rclone not found in PATH") from exc
         if result.returncode != 0:
-            err = result.stderr.decode(errors="replace").strip()
-            raise StorageError(err.splitlines()[-1] if err else f"rclone exited {result.returncode}")
+            raise _upload_error(result.returncode, result.stderr or b"")
         return
 
     # Non-JSON mode: let rclone stream its native high-performance progress bar to the console.
@@ -524,8 +580,7 @@ def _upload(base_dir: Path, remote_path: str, transfer_args: list[str], count: i
     except FileNotFoundError as exc:
         raise StorageError("rclone not found in PATH") from exc
     if result.returncode != 0:
-        err = result.stderr.decode(errors="replace").strip()
-        raise StorageError(err.splitlines()[-1] if err else f"rclone exited with code {result.returncode}")
+        raise _upload_error(result.returncode, result.stderr or b"")
 
     console.print("[green]Upload complete.[/]")
 
@@ -664,7 +719,7 @@ def _print_upload_table(base_dir: Path, files: list[Path], to_upload: list[Path]
 
 def _build_transfer_args(
         cfg: Config, provider: str, *, patterns: list[str], schemas: list[str], use_list: bool, force: bool,
-        bwlimit: str | None, transfers: int | None, checkers: int | None,
+        bwlimit: str | None, transfers: int | None, checkers: int | None, max_transfer: str | None = None,
 ) -> list[str]:
     """rclone flags for the upload: provider and speed settings, overrides, and the include filters."""
     transfer_args = list(TRANSFER_ARGS) + provider_args(provider, cfg)
@@ -674,6 +729,8 @@ def _build_transfer_args(
             while flag in transfer_args:
                 i = transfer_args.index(flag)
                 del transfer_args[i:i + 2]
+    else:
+        transfer_args += _limit_args(cfg, max_transfer)
     if transfers is not None:
         for i, arg in enumerate(transfer_args):
             if arg == "--transfers":
@@ -709,12 +766,55 @@ def _upload_files(
         transfer_args += ["--files-from", str(files_from)]
     try:
         _upload(base_dir, remote_path, transfer_args, len(to_upload))
+    except UploadStopped as exc:
+        # rclone stopped on purpose (the transfer cap or a provider limit): keep what arrived, leave the rest.
+        arrived = _arrived(base_dir, remote_path, to_upload)
+        _record_push(base_dir, remote_path, arrived, provider_args(provider, cfg))
+        left = len(to_upload) - len(arrived)
+        if not exc.capped:
+            _die(
+                f"Upload stopped by the provider after {len(arrived)} of {len(to_upload)} file(s): {exc}. "
+                f"The other {left} stay local; push again once the limit resets."
+            )
+        warn(
+            f"Transfer cap reached: {len(arrived)} of {len(to_upload)} file(s) uploaded, {left} left for the next "
+            "push (raise PUSH_MAX_TRANSFER or pass --max-transfer to send more)."
+        )
+        return
     except StorageError as exc:
         _die(f"Upload failed — no local files were deleted: {exc}")
     finally:
         if files_from is not None:
             files_from.unlink(missing_ok=True)
     _record_push(base_dir, remote_path, to_upload, provider_args(provider, cfg))
+
+
+def _arrived(base_dir: Path, remote_path: str, files: list[Path]) -> list[Path]:
+    """The files among *files* that are on the remote at their local size (after an upload that stopped midway)."""
+    import json
+    import tempfile
+
+    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as fh:
+        fh.write("\n".join(_rel(base_dir, f) for f in files) + "\n")
+        listing = Path(fh.name)
+    try:
+        code, out, _err = _run_rclone(["lsjson", remote_path, "-R", "--files-only", "--files-from", str(listing)])
+    finally:
+        listing.unlink(missing_ok=True)
+    if code != 0:
+        return []  # cannot tell: record nothing, so nothing is deleted locally and the next push re-checks
+    try:
+        remote = {e["Path"]: e["Size"] for e in json.loads(out or "[]")}
+    except (ValueError, KeyError, TypeError):
+        return []
+    arrived = []
+    for f in files:
+        try:
+            if remote.get(_rel(base_dir, f)) == f.stat().st_size:
+                arrived.append(f)
+        except OSError:
+            continue
+    return arrived
 
 
 def _delete_uploaded_locally(
@@ -808,6 +908,7 @@ class SyncOptions:
     transfers: int | None = None
     checkers: int | None = None
     bwlimit: str | None = None
+    max_transfer: str | None = None
     since: int | None = None
     until: int | None = None
     schemas: list[str] = field(default_factory=list)
@@ -897,7 +998,7 @@ def _sync_one(cfg: Config, opts: SyncOptions, *, collect: list | None = None, ou
     transfers = cfg.push_transfers if transfers is None else transfers
     transfer_args = _build_transfer_args(
         cfg, provider, patterns=patterns, schemas=schemas, use_list=use_list, force=opts.force,
-        bwlimit=opts.bwlimit, transfers=transfers, checkers=opts.checkers,
+        bwlimit=opts.bwlimit, transfers=transfers, checkers=opts.checkers, max_transfer=opts.max_transfer,
     )
 
     # ── Execute: upload, local cleanup, remote prune, quota ────────────────────

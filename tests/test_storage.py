@@ -62,6 +62,46 @@ class TestProviderArgs:
     def test_unknown_provider_adds_nothing(self):
         assert provider_args("sftp", Config()) == []
 
+    @pytest.mark.parametrize(("platform", "expected"), [
+        ("win32", ["--ignore-size"]), ("darwin", ["--ignore-size"]), ("linux", []),
+    ])
+    def test_auto_skips_the_size_check_only_where_cloud_folders_exist(self, monkeypatch, platform, expected):
+        """Drive for Desktop / OneDrive show a rounded-up size after a write; rclone would call that corruption."""
+        monkeypatch.setattr("fuelrod_backup.storage.sys.platform", platform)
+        assert provider_args("local", Config()) == expected
+
+    @pytest.mark.parametrize(("platform", "mode", "expected"), [
+        ("linux", "true", ["--ignore-size"]), ("win32", "false", []), ("darwin", "false", []),
+    ])
+    def test_the_setting_overrides_the_platform_default(self, monkeypatch, platform, mode, expected):
+        monkeypatch.setattr("fuelrod_backup.storage.sys.platform", platform)
+        cfg = Config()
+        cfg.local_ignore_size = mode
+        assert provider_args("local", cfg) == expected
+
+    def test_other_providers_never_get_it(self, monkeypatch):
+        monkeypatch.setattr("fuelrod_backup.storage.sys.platform", "win32")
+        assert "--ignore-size" not in provider_args("s3", Config())
+
+    def test_local_pushes_and_the_manifest_write_carry_it(self, monkeypatch):
+        from fuelrod_backup.storage import _build_transfer_args
+
+        monkeypatch.setattr("fuelrod_backup.storage.sys.platform", "win32")
+        args = _build_transfer_args(
+            Config(), "local", patterns=["*"], schemas=[], use_list=False, force=False,
+            bwlimit=None, transfers=None, checkers=None,
+        )
+        assert "--ignore-size" in args
+
+    def test_setting_is_read_from_the_config(self, tmp_path, clean_env):
+        from fuelrod_backup.config import load_config
+
+        f = tmp_path / ".backup"
+        f.write_text("DB_PASSWORD=x\nLOCAL_IGNORE_SIZE=TRUE\n", encoding="utf-8")
+        assert load_config(f).local_ignore_size == "true"
+        f.write_text("DB_PASSWORD=x\nLOCAL_IGNORE_SIZE=maybe\n", encoding="utf-8")
+        assert load_config(f).local_ignore_size == "auto"
+
 
 # ──────────────────────────────────────────────────────────────────────────────
 #  Environment isolation

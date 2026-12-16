@@ -598,6 +598,14 @@ with `--json` or without a terminal, and `--dry-run` only previews. Deleting is 
 never synced, so check `list` first. Remote copies are not touched; limit those with `quota` or `sync --days`.
 Manifests are removed with their backups, and `manifest.json` is refreshed.
 
+Every run names the folder it is purging. Besides the backups it also removes the leftovers in scope: `manifest_*.txt`
+files whose dump is already gone, and empty folders (a database folder with nothing in it, dated n8n folders, an
+engine folder once empty). That housekeeping runs even when no backup is due, needs no confirmation and is listed in
+`--dry-run`. `--dir PATH` (`-D`, repeatable) purges other backup folders instead of `BASE_DIR`; on a terminal with
+`RESTORE_DIRS` set (and no `--dir` or `--yes`) it asks which of those folders to purge. Folders are never created and
+rclone remotes are skipped. With `--json` and several folders the payload has a `locations` list, one entry per folder.
+
+- `--dir, -D PATH` — backup folder to purge (repeatable; default `BASE_DIR`)
 - `--include-incremental` — also purge databases that use incremental backups
 - `--config, -c PATH`, `--json`
 
@@ -885,6 +893,19 @@ providers, caps the upload at **2 MB/s** with 10 API calls per second. On a fast
 reason a push is slow: set `PUSH_BWLIMIT=0` (or `--bwlimit 0`) for unlimited, or a figure such as `10M`. Also
 `PUSH_TRANSFERS` / `--transfers` (files at once, 4), `PUSH_STREAMS` (connections per large file, 4; S3 multipart) and
 `PUSH_TPSLIMIT` (keep it low for Google Drive). `init push` asks for all of these.
+
+**Stopping before a provider does.** `PUSH_MAX_TRANSFER=20G` (or `push --max-transfer 20G`, `0` = no cap) ends a push
+once that much data has gone up: rclone does not start a file that would not fit, the files that arrived are recorded
+as pushed, and the rest go on the next push (exit 0, with a warning). Every push to a remote also passes
+`--drive-stop-on-upload-limit`, so Google Drive's daily upload limit ends the push at once (exit 1) instead of
+retrying into an account flag; the files that arrived are still recorded and nothing unconfirmed is deleted locally.
+
+**Folders managed by Google Drive for Desktop or OneDrive.** Right after a write they report a rounded-up size (a
+9,733-byte manifest shows as 10,240), which rclone reports as `corrupted on transfer: sizes differ`. With
+`LOCAL_IGNORE_SIZE=auto` (the default) copies to or from a plain folder skip the size comparison on Windows and macOS,
+where those clients exist, and keep it on Linux; set `true` or `false` to force either (a FUSE mount on Linux can need
+`true`). rclone still compares hashes where both sides can give one. For a pull from such a folder, mark it "Available
+offline" so files are not downloaded from Google on first read.
 
 ## Manifest
 
