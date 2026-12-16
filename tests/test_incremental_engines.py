@@ -1019,6 +1019,45 @@ class TestPurge:
         assert "orphaned manifest file(s)" in done.output
         assert not folder.exists()  # dump, both manifests and the now-empty folder are gone
 
+    def test_a_terminal_run_picks_one_folder_to_purge(self, tmp_path, monkeypatch):
+        from typer.testing import CliRunner
+
+        import fuelrod_backup.cli as cli_mod
+        from fuelrod_backup import prompt as q
+
+        main, other = tmp_path / "main", tmp_path / "other"
+        for root in (main, other):
+            self._entries(root, [50])
+        cfg_file = tmp_path / ".backup"
+        cfg_file.write_text(
+            f"BASE_DIR={main.as_posix()}\nDB_TYPE=postgres\nRESTORE_DIRS={other.as_posix()} | gdrive:backups\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr("fuelrod_backup.commands.maintenance._stdin_is_tty", lambda: True)
+        seen: dict = {}
+        answer = {"value": str(other)}
+
+        def select(message, choices, default=None):
+            seen["choices"], seen["default"] = [c.value for c in choices], default
+            return type("A", (), {"ask": staticmethod(lambda: answer["value"])})()
+
+        def no_checkbox(*a, **k):
+            raise AssertionError("the folder prompt must be single-select")
+
+        monkeypatch.setattr(q, "select", select)
+        monkeypatch.setattr(q, "checkbox", no_checkbox)
+        monkeypatch.setattr(q, "Choice", lambda title, value=None: type("C", (), {"value": value})())
+        monkeypatch.setattr(q, "confirm", lambda *a, **k: type("A", (), {"ask": staticmethod(lambda: True)})())
+        run = CliRunner().invoke
+        done = run(cli_mod.app, ["purge", "--all", "-c", str(cfg_file)])
+        assert [Path(c) for c in seen["choices"]] == [main, other], "remotes are never offered"
+        assert Path(seen["default"]) == main, "BASE_DIR is preselected"
+        assert not list(other.glob("**/*.dump")) and list(main.glob("**/*.dump")), done.output
+
+        answer["value"] = None  # cancelled
+        assert run(cli_mod.app, ["purge", "--all", "-c", str(cfg_file)]).exit_code == 4
+        assert list(main.glob("**/*.dump"))
+
     def test_dir_chooses_which_location_is_purged(self, tmp_path, monkeypatch):
         from typer.testing import CliRunner
 

@@ -609,7 +609,7 @@ Every run names the folder it is purging. Besides the backups it also removes th
 files whose dump is already gone, and empty folders (a database folder with nothing in it, dated n8n folders, an
 engine folder once empty). That housekeeping runs even when no backup is due, needs no confirmation and is listed in
 `--dry-run`. `--dir PATH` (`-D`, repeatable) purges other backup folders instead of `BASE_DIR`; on a terminal with
-`RESTORE_DIRS` set (and no `--dir` or `--yes`) it asks which of those folders to purge. Folders are never created and
+`RESTORE_DIRS` set (and no `--dir` or `--yes`) it asks which one of those folders to purge. Folders are never created and
 rclone remotes are skipped. With `--json` and several folders the payload has a `locations` list, one entry per folder.
 
 - `--dir, -D PATH` — backup folder to purge (repeatable; default `BASE_DIR`)

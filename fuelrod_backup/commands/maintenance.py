@@ -21,6 +21,7 @@ from .common import (
     _apply_docker_override,
     _enable_json,
     _fail,
+    _stdin_is_tty,
     _validate_db_type,
     console,
 )
@@ -95,20 +96,19 @@ def purge_cmd(
     else:
         locations = [Path(cfg.base_dir)] if cfg.base_dir else []
         others = [r for r in cfg.restore_roots() if not looks_remote(r) and Path(r) != Path(cfg.base_dir or "")]
-        if others and not yes and not json_enabled() and sys.stdin.isatty():
+        if others and not yes and not json_enabled() and _stdin_is_tty():
             from .. import prompt as q
 
             roots = [cfg.base_dir, *others] if cfg.base_dir else others
-            picked = q.checkbox(
-                "Which backup folder(s) should be purged?",
-                choices=[q.Choice(r, value=r, checked=(r == cfg.base_dir)) for r in roots],
+            picked = q.select(
+                "Which backup folder should be purged?",
+                choices=[q.Choice(r, value=r) for r in roots],
+                default=cfg.base_dir or None,
             ).ask()
             if picked is None:
                 console.print("[yellow]Aborted — nothing was deleted.[/]")
                 raise typer.Exit(code=EXIT_ABORTED)
-            if not picked:
-                _fail("No folder chosen.", EXIT_USAGE)
-            locations = [Path(r) for r in picked]
+            locations = [Path(picked)]
     if not locations:
         _fail("No backup folder: set BASE_DIR or pass --dir.", EXIT_FAILURE)
     for loc in locations:
@@ -257,7 +257,7 @@ def purge_cmd(
                 _emit({**summary, "status": "dry-run", "plan": [e.file for e in plan.doomed]})
             return
         if not yes:
-            if json_enabled() or not sys.stdin.isatty():
+            if json_enabled() or not _stdin_is_tty():
                 _fail("Purging deletes files for good: add --yes (or use --dry-run to preview).", EXIT_USAGE)
             from .. import prompt as q
 
