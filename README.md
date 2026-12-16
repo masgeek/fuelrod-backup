@@ -377,7 +377,11 @@ off the list has its old chain released so it ages out normally. `fuelrod-backup
 lists the databases on the server and keeps the JSON list in your config file for you.
 
 The first run always writes a full base. Later runs write an increment, or nothing at all when the
-engine reports no changes. Restore with `--incremental-chain` (or `--incremental-upto <increment>` to stop earlier):
+engine reports no changes. To start a new chain on demand, run `fuelrod-backup backup --full` (narrow it with
+`--db app`): every incremental database in the run gets a full dump even when nothing changed. The old base and its
+increments stop being protected and age out under `KEEP_DAYS` / `KEEP_LAST` / `RETENTION` (MariaDB and SQL Server
+remove the old increments straight away). Databases that are not incremental are unaffected, and
+`backup --dry-run --full` shows what it would do. Restore with `--incremental-chain` (or `--incremental-upto <increment>` to stop earlier):
 
 ```bash
 fuelrod-backup restore -n -p fuelrod -d app --file app_20260101_000000.dump     --incremental-chain --target-db app --yes
@@ -956,6 +960,24 @@ NOTIFY_HOOK_FAILURE=/usr/local/bin/backup-alert {status} {command} --summary "{s
 
 An operator abort is **not** success: it exits `4`, so automation can tell "nothing was done
 because a human said no" from "everything worked".
+
+### Checking for missing backups (`verify --missing`)
+
+`verify` proves the files that exist are intact; `verify --missing` looks for what is **absent**. It asks the
+server which databases the backup should cover (`BACKUP_DATABASES` / `BACKUP_EXCLUDE_DATABASES`, or `--db`) and
+reports, per database:
+
+- **no backup** — no folder or no dump files (fails);
+- **stale** — the newest backup is older than `--max-age` (default `2d`, `0` = never; warns);
+- **empty file** — a 0-byte dump (fails);
+- **manifest** — a dump without its `manifest_<stamp>.txt` (warns);
+- **chain base / increment** — an incremental chain whose base or listed increments are not on disk. This fails,
+  or only warns when `PUSH_DELETE_LOCAL` is on, since the files may live on the destination now (`pull` them);
+- **chain state** — incremental is on for a database that never started a chain (warns).
+
+Exit code `3` when anything is missing, `0` otherwise (warnings do not fail). If the server cannot be reached
+it says so and checks the folders that exist. `--json` adds a `findings` list. Run it after a schedule to catch a
+database that silently stopped being backed up.
 
 ## Machine-readable output
 

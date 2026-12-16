@@ -508,6 +508,21 @@ class _DifferentialAdapter:
 
 
 class TestDifferentialBackupOne:
+    def test_forced_full_starts_a_new_chain_and_drops_the_old_differential(self, tmp_path):
+        cfg = _cfg(tmp_path, DbType.MSSQL)
+        adapter = _DifferentialAdapter()
+        old_base = _backup_one("app", cfg, adapter)
+        diff = _backup_one("app", cfg, adapter)
+        assert diff is not None and diff.name.endswith("_inc.bak")
+
+        cfg.force_full = True
+        new_base = _backup_one("app", cfg, adapter)
+
+        assert new_base is not None and "_inc" not in new_base.name and new_base.name != old_base.name
+        assert not diff.exists(), "the superseded chain's differential is removed with the new base"
+        state = _load_incremental_state(tmp_path / "mssql" / "app")
+        assert state["base"] == new_base.name and state["chain_depth"] == 0
+
     def test_full_then_differential(self, tmp_path):
         cfg = _cfg(tmp_path, DbType.MSSQL)
         adapter = _DifferentialAdapter()

@@ -55,6 +55,7 @@ class Config:
     backup_databases: list[str] = field(default_factory=list)  # empty = every database
     exclude_databases: list[str] = field(default_factory=list)  # BACKUP_EXCLUDE_DATABASES: never backed up
     exclude_databases_cli: list[str] = field(default_factory=list)  # --exclude-db: also filters an explicit --db
+    force_full: bool = False  # --full (run-time only): incremental databases start a new chain with a full dump
     # Operations: retention profile, lifecycle hooks, size-trend warning
     keep_last: int = 0  # keep only the newest N backups per database (0 = off)
     replace_window: int = 0  # BACKUP_REPLACE_WINDOW in seconds; a new full backup replaces earlier ones this recent
