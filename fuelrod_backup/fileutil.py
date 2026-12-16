@@ -45,6 +45,26 @@ def human_size(num_bytes: int | float) -> str:
     return f"{size:.1f} TB"
 
 
+def find_empty_dirs(root: Path, ignore: frozenset[Path] | set[Path] = frozenset()) -> list[Path]:
+    """
+    The directories under *root* that :func:`remove_empty_dirs` would delete, without deleting anything.
+
+    Files listed in *ignore* count as already gone, so a preview can include the folders a purge is about to empty.
+    """
+    import os
+
+    empty: set[Path] = set()
+    found: list[Path] = []
+    for current, dirs, files in os.walk(root, topdown=False):
+        path = Path(current)
+        if path == Path(root):
+            continue
+        if all((path / f) in ignore for f in files) and all((path / d) in empty for d in dirs):
+            empty.add(path)
+            found.append(path)
+    return found
+
+
 def remove_empty_dirs(root: Path) -> list[Path]:
     """
     Delete directories under *root* that hold nothing (also ones that only held other empty folders).

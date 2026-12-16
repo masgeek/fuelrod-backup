@@ -54,6 +54,14 @@ def purge_cmd(
                 help="Also purge databases that are backed up incrementally (they are skipped by default).",
             ),
         ] = False,
+        directory: Annotated[
+            list[Path],
+            typer.Option(
+                "--dir", "-D",
+                help="Backup folder to purge (repeatable). Default: BASE_DIR; on a terminal with RESTORE_DIRS set, "
+                     "you are asked which of those folders to purge.",
+            ),
+        ] = [],
         dry_run: Annotated[bool, typer.Option("--dry-run", help="Show what would be deleted and exit.")] = False,
         yes: Annotated[bool, typer.Option("--yes", "-y", help="Do not ask for confirmation.")] = False,
         as_json: Annotated[bool, _JSON_OPT] = False,
@@ -67,10 +75,10 @@ def purge_cmd(
     Backups that were never synced off-site are deleted too, so check `list` first.
     """
     from ..backup import _active_chain_files
-    from ..fileutil import human_size, remove_empty_dirs
+    from ..fileutil import find_empty_dirs, human_size
     from ..lock import LockError, run_lock
     from ..manifest import write_local
-    from ..purge import build_plan, collect, delete_plan, incremental_databases
+    from ..purge import _stamp, build_plan, collect, delete_plan, find_orphan_manifests, incremental_databases
 
     _enable_json(as_json)
     for name in engine:
@@ -80,86 +88,202 @@ def purge_cmd(
     if everything and (older_than is not None or keep_last is not None):
         _fail("--all cannot be combined with --older-than or --keep-last.", EXIT_USAGE)
     cfg = load_config(config_file)
-    if not cfg.base_dir or not Path(cfg.base_dir).is_dir():
-        _fail(f"Backup directory not found: {cfg.base_dir}", EXIT_FAILURE)
-    base = Path(cfg.base_dir)
+    from ..config import looks_remote
 
-    skip: set[tuple[str, str]] = set()
-    if not include_incremental:
-        try:
-            configs = load_all_configs(config_file)
-        except SystemExit:
-            configs = [cfg]
-        skip = incremental_databases(base, configs or [cfg])
-    entries = collect(cfg.base_dir, list(engine) or None, list(database) or None)
-    plan = build_plan(
-        entries, older_than_days=older_than, keep_last=keep_last, everything=everything,
-        chain_files=_active_chain_files(base), skip_databases=skip,
-    )
-    skipped_names = [f"{eng}/{db}" for eng, db in sorted(plan.skipped)]
-    summary = {
-        "command": "purge", "base_dir": cfg.base_dir, "dry_run": dry_run,
-        "files": len(plan.doomed), "bytes": plan.total_bytes, "protected": len(plan.protected),
-        "skipped_incremental": skipped_names,
-    }
-    if skipped_names and not json_enabled():
-        console.print(
-            f"[dim]Skipping {len(skipped_names)} database(s) backed up incrementally: {', '.join(skipped_names)} "
-            "(--include-incremental to purge them too).[/]"
-        )
-    if not plan.doomed:
-        if json_enabled():
-            emit({**summary, "status": "nothing-to-do"})
-        else:
-            console.print("[green]Nothing to purge.[/]")
-        return
-
-    if not json_enabled():
-        from rich.table import Table
-
-        table = Table(show_header=True, header_style="bold")
-        for col in ("Engine", "Database", "File", "Size"):
-            table.add_column(col, overflow="fold")
-        for e in plan.doomed:
-            table.add_row(e.engine, e.database, Path(e.file).name, human_size(e.size))
-        console.print(table)
-        kept = f"; {len(plan.protected)} kept as part of a live incremental chain." if plan.protected else "."
-        console.print(f"[bold]{len(plan.doomed)} file(s), {human_size(plan.total_bytes)}[/] would be deleted{kept}")
-        console.print("[yellow]Local files only; copies already pushed off-site are not touched.[/]")
-    if dry_run:
-        if json_enabled():
-            emit({**summary, "status": "dry-run", "plan": [e.file for e in plan.doomed]})
-        return
-    if not yes:
-        if json_enabled() or not sys.stdin.isatty():
-            _fail("Purging deletes files for good: add --yes (or use --dry-run to preview).", EXIT_USAGE)
-        from .. import prompt as q
-
-        if not q.confirm(f"Delete these {len(plan.doomed)} file(s) permanently?", default=False).ask():
-            console.print("[yellow]Aborted — nothing was deleted.[/]")
-            raise typer.Exit(code=EXIT_ABORTED)
-
-    engines_involved = sorted({e.engine for e in plan.doomed})
-    try:
-        from contextlib import ExitStack
-
-        with ExitStack() as stack:
-            for name in engines_involved:
-                stack.enter_context(run_lock(cfg.base_dir, name, "purge"))
-            removed = delete_plan(plan, base, everything=everything)
-    except LockError as exc:
-        _fail(str(exc), EXIT_FAILURE)
-    remove_empty_dirs(base)
-    if cfg.manifest:
-        try:
-            write_local(base)
-        except OSError as exc:
-            warn(f"could not update manifest.json: {exc}")
-    if json_enabled():
-        emit({**summary, "status": "ok", "removed": len(removed)})
+    if directory:
+        locations = [Path(d).expanduser() for d in directory]
     else:
-        console.print(f"[green]✓[/] Deleted {len(plan.doomed)} backup(s), {human_size(plan.total_bytes)} freed.")
+        locations = [Path(cfg.base_dir)] if cfg.base_dir else []
+        others = [r for r in cfg.restore_roots() if not looks_remote(r) and Path(r) != Path(cfg.base_dir or "")]
+        if others and not yes and not json_enabled() and sys.stdin.isatty():
+            from .. import prompt as q
 
+            roots = [cfg.base_dir, *others] if cfg.base_dir else others
+            picked = q.checkbox(
+                "Which backup folder(s) should be purged?",
+                choices=[q.Choice(r, value=r, checked=(r == cfg.base_dir)) for r in roots],
+            ).ask()
+            if picked is None:
+                console.print("[yellow]Aborted — nothing was deleted.[/]")
+                raise typer.Exit(code=EXIT_ABORTED)
+            if not picked:
+                _fail("No folder chosen.", EXIT_USAGE)
+            locations = [Path(r) for r in picked]
+    if not locations:
+        _fail("No backup folder: set BASE_DIR or pass --dir.", EXIT_FAILURE)
+    for loc in locations:
+        if not loc.is_dir():
+            _fail(f"Backup directory not found: {loc}", EXIT_FAILURE)
+
+    payloads: list[dict] = []
+
+    def _emit(payload: dict) -> None:
+        if len(locations) > 1:
+            payloads.append(payload)
+        else:
+            emit(payload)
+
+    def _purge_one(base: Path) -> None:
+        skip: set[tuple[str, str]] = set()
+        if not include_incremental:
+            try:
+                configs = load_all_configs(config_file)
+            except SystemExit:
+                configs = [cfg]
+            skip = incremental_databases(base, configs or [cfg])
+        entries = collect(str(base), list(engine) or None, list(database) or None)
+        plan = build_plan(
+            entries, older_than_days=older_than, keep_last=keep_last, everything=everything,
+            chain_files=_active_chain_files(base), skip_databases=skip,
+        )
+        plan.orphan_manifests = find_orphan_manifests(
+            base, entries, plan, engines=set(engine), databases=set(database), skip_databases=skip,
+        )
+        skipped_names = [f"{eng}/{db}" for eng, db in sorted(plan.skipped)]
+
+        # Empty folders go too, within the same engine/database scope as the files.
+        if database:
+            engines_in_scope = list(engine) or [p.name for p in base.iterdir() if p.is_dir()]
+            folder_roots = [base / e / d for e in engines_in_scope for d in database]
+        elif engine:
+            folder_roots = [base / e for e in engine]
+        else:
+            folder_roots = [base]
+
+        def _in_scope(path: Path) -> bool:
+            return any(path == r or r in path.parents for r in folder_roots)
+
+        going: set[Path] = set(plan.orphan_manifests)
+        for e in plan.doomed:
+            dump = Path(e.file)
+            going.add(dump)
+            going.update(dump.parent.glob(f"manifest_{_stamp(dump)}.txt"))
+        empty_folders = [p for p in find_empty_dirs(base, going) if _in_scope(p)]
+
+        def _clear_folders() -> int:
+            removed_dirs = 0
+            for folder in find_empty_dirs(base):  # deepest first
+                if _in_scope(folder):
+                    try:
+                        folder.rmdir()
+                        removed_dirs += 1
+                    except OSError:
+                        pass
+            return removed_dirs
+
+        def _delete(engines_involved: list[str]) -> list[Path]:
+            try:
+                from contextlib import ExitStack
+
+                with ExitStack() as stack:
+                    for name in engines_involved:
+                        stack.enter_context(run_lock(str(base), name, "purge"))
+                    return delete_plan(plan, base, everything=everything)
+            except LockError as exc:
+                _fail(str(exc), EXIT_FAILURE)
+
+        def _refresh_manifest() -> None:
+            if cfg.manifest:
+                try:
+                    write_local(base)
+                except OSError as exc:
+                    warn(f"could not update manifest.json: {exc}")
+
+        orphans = len(plan.orphan_manifests)
+        summary = {
+            "command": "purge", "base_dir": str(base), "dry_run": dry_run,
+            "files": len(plan.doomed), "bytes": plan.total_bytes, "protected": len(plan.protected),
+            "skipped_incremental": skipped_names, "orphan_manifests": orphans, "empty_folders": len(empty_folders),
+        }
+        if not json_enabled():
+            scope = ", ".join([*engine, *database]) or "every engine and database"
+            console.print(f"[bold]Purging local backups in[/] {base}  [dim]({scope})[/]", soft_wrap=True)
+            if skipped_names:
+                console.print(
+                    f"[dim]Skipping {len(skipped_names)} database(s) backed up incrementally: "
+                    f"{', '.join(skipped_names)} (--include-incremental to purge them too).[/]"
+                )
+        extras = ", ".join(
+            part for part in (
+                f"{orphans} orphaned manifest file(s)" if orphans else "",
+                f"{len(empty_folders)} empty folder(s)" if empty_folders else "",
+            ) if part
+        )
+
+        if not plan.doomed:  # only leftovers (manifests of backups that are gone, empty folders), if anything
+            if not extras:
+                if json_enabled():
+                    _emit({**summary, "status": "nothing-to-do"})
+                else:
+                    console.print("[green]Nothing to purge.[/]")
+                return
+            if dry_run:
+                if json_enabled():
+                    _emit({**summary, "status": "dry-run", "plan": [str(p) for p in plan.orphan_manifests]})
+                else:
+                    console.print(
+                        f"[yellow]No backups to delete; {extras} in {base} would be removed.[/]", soft_wrap=True,
+                    )
+                return
+            _delete(sorted({p.parent.parent.name for p in plan.orphan_manifests}))
+            removed_folders = _clear_folders()
+            _refresh_manifest()
+            if json_enabled():
+                _emit({**summary, "status": "ok", "removed": 0, "removed_folders": removed_folders})
+            else:
+                console.print(f"[green]✓[/] No backups to delete; removed {extras} from {base}.", soft_wrap=True)
+            return
+
+        if not json_enabled():
+            from rich.table import Table
+
+            table = Table(show_header=True, header_style="bold")
+            for col in ("Engine", "Database", "File", "Size"):
+                table.add_column(col, overflow="fold")
+            for e in plan.doomed:
+                table.add_row(e.engine, e.database, Path(e.file).name, human_size(e.size))
+            console.print(table)
+            kept = f"; {len(plan.protected)} kept as part of a live incremental chain." if plan.protected else "."
+            console.print(
+                f"[bold]{len(plan.doomed)} file(s), {human_size(plan.total_bytes)}[/] "
+                f"would be deleted from {base}{kept}",
+                soft_wrap=True,
+            )
+            if extras:
+                console.print(f"{extras} would be removed too.")
+            console.print("[yellow]Local files only; copies already pushed off-site are not touched.[/]")
+        if dry_run:
+            if json_enabled():
+                _emit({**summary, "status": "dry-run", "plan": [e.file for e in plan.doomed]})
+            return
+        if not yes:
+            if json_enabled() or not sys.stdin.isatty():
+                _fail("Purging deletes files for good: add --yes (or use --dry-run to preview).", EXIT_USAGE)
+            from .. import prompt as q
+
+            if not q.confirm(f"Delete these {len(plan.doomed)} file(s) from {base} permanently?", default=False).ask():
+                console.print("[yellow]Aborted — nothing was deleted.[/]")
+                raise typer.Exit(code=EXIT_ABORTED)
+
+        involved = {e.engine for e in plan.doomed} | {p.parent.parent.name for p in plan.orphan_manifests}
+        removed = _delete(sorted(involved))
+        removed_folders = _clear_folders()
+        _refresh_manifest()
+        if json_enabled():
+            _emit({**summary, "status": "ok", "removed": len(removed), "removed_folders": removed_folders})
+        else:
+            console.print(
+                f"[green]✓[/] Deleted {len(plan.doomed)} backup(s) from {base}, {human_size(plan.total_bytes)} freed"
+                + (f"; removed {orphans} orphaned manifest file(s)" if orphans else "")
+                + (f"{' and' if orphans else ';'} {removed_folders} empty folder(s)" if removed_folders else "")
+                + ".",
+                soft_wrap=True,
+            )
+
+    for location in locations:
+        _purge_one(location)
+    if payloads:
+        emit({"command": "purge", "locations": payloads})
 
 def exec_cmd(
         ctx: typer.Context,
