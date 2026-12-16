@@ -26,7 +26,7 @@ from rich.panel import Panel
 from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
 
 from .config import Config, DbType
-from .fileutil import human_size
+from .fileutil import human_size, is_online_only
 from .manifest import MANIFEST_NAME, read_remote_full, refresh_remote
 from .notify import EXIT_FAILURE, EXIT_OK
 from .output import emit, error, json_enabled, register, warn
@@ -96,6 +96,8 @@ class PullContext:
     latest: int = 0  # newest backups per database to download (0 = all)
     chains: dict[str, dict] = field(default_factory=dict)  # engine/database -> chain recorded in the manifest
     only: set[str] | None = None  # exact ``engine/database/file`` paths picked by hand
+    local_source: bool = False  # the server is a folder on this machine (e.g. Google Drive for Desktop)
+    offline_noted: set = field(default_factory=set)  # one "online only" warning per pull, not per database
 
 
 def _lsf_dirs(remote_path: str, extra: list[str]) -> list[str]:
@@ -209,6 +211,19 @@ def _local_has(job: PullJob, f: RemoteFile) -> bool:
         return False
 
 
+def _warn_online_only(job: PullJob, to_fetch: list[RemoteFile], ctx: PullContext) -> None:
+    """A source folder in Google Drive for Desktop streams "online only" files from Google on first read."""
+    pending = [f for f in to_fetch if is_online_only(Path(job.source) / f.path)]
+    if not pending or "warned" in ctx.offline_noted:
+        return
+    ctx.offline_noted.add("warned")
+    warn(
+        f"{len(pending)} of the files to pull ({human_size(sum(f.size for f in pending))}) are \"online only\" in the "
+        "source folder: each is downloaded from the cloud the first time it is read, which is the slow part. "
+        "Mark the folder \"Available offline\" in Google Drive for Desktop (or OneDrive) and pull again."
+    )
+
+
 def _write_list(paths: list[str]) -> Path:
     with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as fh:
         fh.write("\n".join(paths) + "\n")
@@ -313,6 +328,9 @@ def _run_job(job: PullJob, ctx: PullContext) -> PullResult:
             + (f", {excluded} excluded" if excluded else "")
         )
 
+    if to_fetch and ctx.local_source:
+        _warn_online_only(job, to_fetch, ctx)
+
     if to_fetch:
         listing = _write_list([f.path for f in to_fetch])
         try:
@@ -388,7 +406,9 @@ def build_args(
         "--transfers", str(transfers),
         "--checkers", str(checkers),
         # One large dump over several connections is what saturates a fast link; below 64 MB it is not worth it.
-        "--multi-thread-streams", str(max(1, streams)),
+        # A folder on this machine gains nothing from parallel ranges, and on a cloud-backed drive (Google Drive for
+        # Desktop) they make it fetch the same file several times over.
+        "--multi-thread-streams", "1" if provider == "local" else str(max(1, streams)),
         "--multi-thread-cutoff", "64M",
         "--buffer-size", "32M",
         "--retries", "3",
@@ -759,6 +779,7 @@ def run_pull(cfg: Config, opts: PullOptions | None = None, **kwargs) -> int:
         latest=plan.latest,
         only=plan.only,
         chains=plan.chains,
+        local_source=target.provider == "local",
     )
 
     workers = min(o.workers, len(plan.jobs))

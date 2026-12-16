@@ -21,6 +21,20 @@ def gunzip_to_temp(src: Path, suffix: str = ".dump") -> Path:
     return tmp
 
 
+# Windows cloud-file attributes: a placeholder whose content downloads from the cloud the first time it is read
+# (Google Drive for Desktop "online only", OneDrive "Files On-Demand").
+_ONLINE_ONLY = 0x400000 | 0x40000 | 0x1000  # RECALL_ON_DATA_ACCESS | RECALL_ON_OPEN | OFFLINE
+
+
+def is_online_only(path: Path) -> bool:
+    """True when *path* is a cloud placeholder (reading it downloads it first). Always False off Windows."""
+    try:
+        attrs = getattr(path.stat(), "st_file_attributes", 0)
+    except OSError:
+        return False
+    return bool(attrs & _ONLINE_ONLY)
+
+
 def human_size(num_bytes: int | float) -> str:
     """Format a byte count as B / KB / MB / GB / TB (1024-based), e.g. ``1.5 GB``."""
     size = float(num_bytes)
