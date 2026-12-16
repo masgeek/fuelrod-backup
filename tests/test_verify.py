@@ -345,3 +345,49 @@ class TestVerifyLocations:
         monkeypatch.setattr("fuelrod_backup.commands.common._stdin_is_tty", lambda: False)
         assert self._run(monkeypatch, cfg, []).exit_code == 0  # BASE_DIR only
 
+
+class TestSeveralDatabases:
+    """`--db` is repeatable: every named database folder is checked, not just the first."""
+
+    def _tree(self, tmp_path):
+        for db in ("app", "crm", "other"):
+            _touch(tmp_path / "p" / "mariadb" / db / f"{db}.sql", b"-- dump\nSELECT 1;\n")
+        return tmp_path
+
+    def test_discover_accepts_a_list_a_string_or_nothing(self, tmp_path):
+        base = self._tree(tmp_path)
+        names = lambda **kw: sorted(p.stem for p in discover_artifacts(base, **kw))  # noqa: E731
+        assert names(database=["app", "crm"]) == ["app", "crm"]
+        assert names(database="app") == ["app"]
+        assert names(database=None) == ["app", "crm", "other"]
+        assert names(database=[]) == ["app", "crm", "other"]
+
+    def test_the_command_checks_every_named_database(self, tmp_path, monkeypatch):
+        from typer.testing import CliRunner
+
+        from fuelrod_backup import cli
+
+        base = self._tree(tmp_path)
+        _touch(base / "p" / "mariadb" / "crm" / "bad.zip", b"PK\x03\x04 broken")
+        monkeypatch.setattr("fuelrod_backup.commands.status.load_config", lambda *a, **k: _cfg(base))
+        first_only = CliRunner().invoke(cli.app, ["verify", "-d", "app"])
+        both = CliRunner().invoke(cli.app, ["verify", "-d", "app", "-d", "crm"])
+        assert first_only.exit_code == 0
+        assert both.exit_code == 3, "crm is the second --db and holds the broken archive"
+        assert "other.sql" not in both.output
+
+    def test_restore_test_picks_every_named_database(self, tmp_path, monkeypatch):
+        from fuelrod_backup import restoretest
+
+        base = tmp_path
+        monkeypatch.setattr(
+            restoretest, "list_backups",
+            lambda base_dir, engines, database: [
+                type("E", (), {"database": d, "incremental": False, "file": f"{d}.sql"})()
+                for d in ("app", "crm", "other")
+            ],
+        )
+        assert sorted(restoretest._newest_full(str(base), "mariadb", ["app", "crm"])) == ["app", "crm"]
+        assert sorted(restoretest._newest_full(str(base), "mariadb", "crm")) == ["crm"]
+        assert sorted(restoretest._newest_full(str(base), "mariadb", None)) == ["app", "crm", "other"]
+
