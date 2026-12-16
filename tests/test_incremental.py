@@ -278,3 +278,85 @@ class TestBackupOne:
         cfg = _cfg(tmp_path)
         with pytest.raises(SystemExit):
             _backup_one(bad, cfg, _adapter({}))
+
+
+class TestForceFull:
+    """`backup --full`: an incremental database starts a new chain with a full dump."""
+
+    def _chain(self, tmp_path):
+        cfg = _cfg(tmp_path)
+        base = _backup_one("app", cfg, _adapter({"public.users": 10, "public.orders": 5}))
+        inc = _backup_one("app", cfg, _adapter({"public.users": 10, "public.orders": 9}))
+        assert base is not None and inc is not None and "_inc" in inc.name
+        return cfg, base, inc
+
+    def test_a_full_dump_is_written_even_when_nothing_changed(self, tmp_path):
+        cfg = _cfg(tmp_path)
+        _backup_one("app", cfg, _adapter({"public.users": 10}))
+        assert _backup_one("app", cfg, _adapter({"public.users": 10})) is None  # normally: nothing to do
+
+        cfg.force_full = True
+        adapter = _adapter({"public.users": 10})
+        out = _backup_one("app", cfg, adapter)
+
+        assert out is not None and "_inc" not in out.name
+        adapter.backup_tables.assert_not_called()
+        state = _load_incremental_state(tmp_path / "postgres" / "app")
+        assert state["base"] == out.name and state["chain_depth"] == 0 and state["increments"] == []
+
+    def test_the_old_chain_is_released_to_normal_retention(self, tmp_path):
+        from fuelrod_backup.backup import _active_chain_files
+
+        cfg, base, inc = self._chain(tmp_path)
+        folder = tmp_path / "postgres" / "app"
+        assert {base.name, inc.name} <= _active_chain_files(tmp_path / "postgres")
+
+        cfg.force_full = True
+        new_base = _backup_one("app", cfg, _adapter({"public.users": 10, "public.orders": 9}))
+
+        assert new_base is not None and new_base.name not in (base.name, inc.name)
+        assert _load_incremental_state(folder)["base"] == new_base.name
+        live = _active_chain_files(tmp_path / "postgres")
+        assert new_base.name in live and base.name not in live and inc.name not in live, (
+            "the old base and increments stop being protected, so KEEP_DAYS / KEEP_LAST / RETENTION remove them"
+        )
+
+    def test_the_next_run_continues_the_new_chain(self, tmp_path):
+        cfg, _base, _inc = self._chain(tmp_path)
+        cfg.force_full = True
+        new_base = _backup_one("app", cfg, _adapter({"public.users": 10, "public.orders": 9}))
+
+        cfg.force_full = False
+        nxt = _backup_one("app", cfg, _adapter({"public.users": 10, "public.orders": 12}))
+
+        assert nxt is not None and "_inc" in nxt.name
+        assert _load_incremental_state(tmp_path / "postgres" / "app")["base"] == new_base.name
+
+    def test_databases_outside_the_incremental_list_are_untouched(self, tmp_path):
+        cfg = _cfg(tmp_path)
+        cfg.incremental_databases = ["crm"]
+        cfg.force_full = True
+        out = _backup_one("app", cfg, _adapter({"public.users": 10}))
+
+        assert out is not None and "_inc" not in out.name
+        assert not (tmp_path / "postgres" / "app" / ".incremental_state.json").exists()
+
+    def test_the_dry_run_shows_a_forced_full(self, tmp_path):
+        from fuelrod_backup.backup_plan import FULL, INCREMENT, plan_database
+
+        cfg, _base, _inc = self._chain(tmp_path)
+        adapter = _adapter({"public.users": 10, "public.orders": 20})
+        assert plan_database("app", cfg, adapter).action == INCREMENT
+
+        cfg.force_full = True
+        row = plan_database("app", cfg, adapter)
+        assert row.action == FULL and "--full" in row.detail
+
+    def test_the_dry_run_keeps_the_reason_for_databases_that_are_not_incremental(self, tmp_path):
+        from fuelrod_backup.backup_plan import FULL, plan_database
+
+        cfg = _cfg(tmp_path)
+        cfg.incremental_databases = ["crm"]
+        cfg.force_full = True
+        row = plan_database("app", cfg, _adapter({}))
+        assert row.action == FULL and "INCREMENTAL_DATABASES" in row.detail and "--full" not in row.detail

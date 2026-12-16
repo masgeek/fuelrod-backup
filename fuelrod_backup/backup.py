@@ -785,7 +785,9 @@ def _backup_one(
         kind = "tables"
 
     # ── Plan ───────────────────────────────────────────────────────────────────
-    plan = _plan_chain(db, cfg, adapter, db_dir, kind, force_full=_force_full, phase=_phase, task_id=task_id)
+    plan = _plan_chain(
+        db, cfg, adapter, db_dir, kind, force_full=_force_full or cfg.force_full, phase=_phase, task_id=task_id,
+    )
     if plan is None:
         return None
     ext = adapter.dump_extension

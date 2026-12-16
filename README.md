@@ -377,7 +377,11 @@ off the list has its old chain released so it ages out normally. `fuelrod-backup
 lists the databases on the server and keeps the JSON list in your config file for you.
 
 The first run always writes a full base. Later runs write an increment, or nothing at all when the
-engine reports no changes. Restore with `--incremental-chain` (or `--incremental-upto <increment>` to stop earlier):
+engine reports no changes. To start a new chain on demand, run `fuelrod-backup backup --full` (narrow it with
+`--db app`): every incremental database in the run gets a full dump even when nothing changed. The old base and its
+increments stop being protected and age out under `KEEP_DAYS` / `KEEP_LAST` / `RETENTION` (MariaDB and SQL Server
+remove the old increments straight away). Databases that are not incremental are unaffected, and
+`backup --dry-run --full` shows what it would do. Restore with `--incremental-chain` (or `--incremental-upto <increment>` to stop earlier):
 
 ```bash
 fuelrod-backup restore -n -p fuelrod -d app --file app_20260101_000000.dump     --incremental-chain --target-db app --yes

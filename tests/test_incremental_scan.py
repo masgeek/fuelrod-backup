@@ -520,6 +520,38 @@ class TestBackupDryRun:
         out = result.output
         assert "postgres" in out and "mariadb" in out and out.index("postgres") < out.index("mariadb")
 
+    def test_full_reaches_the_plan_and_the_backup(self, tmp_path, monkeypatch):
+        from typer.testing import CliRunner
+
+        cfg = self._cfg(tmp_path)
+        cfg.incremental = True
+        monkeypatch.setattr("fuelrod_backup.commands.backup_restore.load_all_configs", lambda *a, **k: [cfg])
+        monkeypatch.setattr("fuelrod_backup.adapters.get_adapter", lambda c: self._adapter())
+        result = CliRunner().invoke(cli.app, ["backup", "--dry-run", "--full"])
+        assert result.exit_code == 0, result.output
+        assert "--full" in result.output.replace("\n", " ")
+        assert cfg.force_full is True
+
+        seen = []
+        monkeypatch.setattr("fuelrod_backup.commands.backup_restore._choose_cfg", lambda *a, **k: cfg)
+        monkeypatch.setattr("fuelrod_backup.backup.run_backup", lambda c, **kw: seen.append(c.force_full))
+        for args, expected in (
+            (["backup", "--no-interactive", "--full"], True),
+            (["backup", "--no-interactive"], False),
+        ):
+            cfg.force_full = False
+            result = CliRunner().invoke(cli.app, args)
+            assert result.exit_code == 0, result.output
+            assert seen[-1] is expected
+
+    def test_full_says_so_when_incremental_backups_are_off(self, tmp_path, capsys):
+        from fuelrod_backup.commands.backup_restore import _apply_force_full
+
+        cfg = self._cfg(tmp_path)  # incremental off
+        _apply_force_full(cfg, True)
+        assert cfg.force_full is True
+        assert "incremental backups are off" in capsys.readouterr().out.replace("\n", " ")
+
 
 class TestAppliedIndicator:
     def _scan(self, **cfg_values):
