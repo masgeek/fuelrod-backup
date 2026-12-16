@@ -1274,22 +1274,22 @@ def run_parallel_backup(
         console=console,
     ) as progress:
         with ThreadPoolExecutor(max_workers=len(configs)) as pool:
-            task_ids = {
-                cfg: progress.add_task(f"[dim]{cfg.db_type.value}[/]  starting…", total=None)
+            # Keyed by position: Config is a mutable dataclass, so it is unhashable.
+            task_ids = [
+                progress.add_task(f"[dim]{cfg.db_type.value}[/]  starting…", total=None)
                 for cfg in configs
-            }
+            ]
             futures = {
                 pool.submit(
-                    _backup_engine, cfg, progress, task_ids[cfg],
+                    _backup_engine, cfg, progress, task_ids[idx],
                     databases=databases, compress=compress, keep_days=keep_days, schemas=schemas,
-                ): cfg
-                for cfg in configs
+                ): idx
+                for idx, cfg in enumerate(configs)
             }
             results: list[tuple[str, bool, str]] = []
             for fut in as_completed(futures):
                 engine, ok, err = fut.result()
-                cfg_done = futures[fut]
-                tid = task_ids[cfg_done]
+                tid = task_ids[futures[fut]]
                 if ok:
                     progress.update(tid, description=f"[green]✓ {engine}[/]")
                 else:
