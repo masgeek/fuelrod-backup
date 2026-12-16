@@ -250,10 +250,10 @@ def verify(
 
 
 def _each_location(cfg, directory: list[Path]):
-    """One config per backup folder to check: --dir values, else BASE_DIR (a terminal run may pick several)."""
+    """One config per backup folder to check: the --dir values, else BASE_DIR or the one folder picked on a terminal."""
     import dataclasses
 
-    locations = _choose_backup_dirs(cfg, directory or None, question="Which backup folder(s) should be verified?")
+    locations = _choose_backup_dirs(cfg, directory or None, question="Which backup folder should be verified?")
     if len(locations) > 1 and json_enabled():
         _fail("--json works with a single backup folder; pass one --dir.", EXIT_USAGE)
     for loc in locations:

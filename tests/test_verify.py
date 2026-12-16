@@ -288,13 +288,17 @@ class TestVerifyLocations:
             monkeypatch.setattr("fuelrod_backup.commands.common._stdin_is_tty", lambda: True)
             seen = {}
 
-            def checkbox(message, choices):
-                seen["choices"] = [(c.value, c.checked) for c in choices]
+            def select(message, choices, default=None):
+                seen["choices"] = [c.value for c in choices]
+                seen["default"] = default
                 return type("A", (), {"ask": staticmethod(lambda: picked)})()
 
-            monkeypatch.setattr(q, "checkbox", checkbox)
-            monkeypatch.setattr(q, "Choice", lambda title, value=None, checked=False: type(
-                "C", (), {"value": value, "checked": checked})())
+            def no_checkbox(*a, **k):
+                raise AssertionError("the folder prompt must be single-select")
+
+            monkeypatch.setattr(q, "select", select)
+            monkeypatch.setattr(q, "checkbox", no_checkbox)
+            monkeypatch.setattr(q, "Choice", lambda title, value=None: type("C", (), {"value": value})())
             self.seen = seen
         return CliRunner().invoke(cli.app, ["verify", *args])
 
@@ -320,23 +324,24 @@ class TestVerifyLocations:
         result = self._run(monkeypatch, _cfg(good), ["--json", "--dir", str(good), "--dir", str(other)])
         assert result.exit_code == 2
 
-    def test_a_terminal_run_asks_which_restore_folders_to_verify(self, tmp_path, monkeypatch):
+    def test_a_terminal_run_asks_which_restore_folder_to_verify(self, tmp_path, monkeypatch):
         good, other = self._folders(tmp_path)
         cfg = _cfg(good)
         cfg.restore_dirs = [str(other), "gdrive:backups"]
-        result = self._run(monkeypatch, cfg, [], picked=[str(other)])
+        result = self._run(monkeypatch, cfg, [], picked=str(other))
         assert result.exit_code == 3, result.output
-        assert self.seen["choices"] == [(str(good), True), (str(other), False)], "remotes are never offered"
+        assert self.seen["choices"] == [str(good), str(other)], "remotes are never offered"
+        assert self.seen["default"] == str(good), "BASE_DIR is preselected"
+        assert str(good) not in "".join(result.output.split()), "only the chosen folder is verified"
 
-        result = self._run(monkeypatch, cfg, [], picked=[str(good)])
+        result = self._run(monkeypatch, cfg, [], picked=str(good))
         assert result.exit_code == 0
 
-    def test_cancelling_or_ticking_nothing(self, tmp_path, monkeypatch):
+    def test_cancelling_the_folder_prompt_aborts(self, tmp_path, monkeypatch):
         good, other = self._folders(tmp_path)
         cfg = _cfg(good)
         cfg.restore_dirs = [str(other)]
         assert self._run(monkeypatch, cfg, [], picked=None).exit_code == 4
-        assert self._run(monkeypatch, cfg, [], picked=[]).exit_code == 2
 
     def test_no_question_without_a_terminal_or_with_dir(self, tmp_path, monkeypatch):
         good, other = self._folders(tmp_path)
