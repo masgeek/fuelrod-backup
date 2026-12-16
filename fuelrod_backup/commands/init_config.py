@@ -269,17 +269,20 @@ def _collect_engine_settings(q, engine: str, prefix: str, raw: dict[str, str]) -
     return settings
 
 
-def _init_multi_engine(q, output: Path, updating: bool, existing_raw: dict[str, str]) -> None:
-    from ..config import _ENGINE_PREFIXES
+_ENGINE_LABELS = {
+    "postgres": "PostgreSQL",
+    "mariadb":  "MariaDB / MySQL",
+    "mssql":    "Microsoft SQL Server",
+}
+_ENGINE_COMMENTS = {
+    "postgres": "PostgreSQL (PG_*)",
+    "mariadb":  "MariaDB / MySQL (MY_*)",
+    "mssql":    "MSSQL (MS_*)",
+}
 
-    engine_labels = {
-        "postgres": "PostgreSQL",
-        "mariadb":  "MariaDB / MySQL",
-        "mssql":    "Microsoft SQL Server",
-    }
-    prefixes = dict(_ENGINE_PREFIXES)  # {engine: prefix}
 
-    # Pre-select engines that already have prefixed keys in the file
+def _ask_engines(q, prefixes: dict[str, str], existing_raw: dict[str, str]) -> list[str]:
+    """Which engines to configure; those already present in the file are pre-selected."""
     active = {e for e, p in prefixes.items() if any(k.startswith(p) for k in existing_raw)}
 
     console.print()
@@ -288,7 +291,7 @@ def _init_multi_engine(q, output: Path, updating: bool, existing_raw: dict[str, 
     selected_engines: list[str] = q.checkbox(
         "Select engines (Space to toggle, Enter to confirm)",
         choices=[
-            q.Choice(title=engine_labels[e], value=e, checked=(e in default_active))
+            q.Choice(title=_ENGINE_LABELS[e], value=e, checked=(e in default_active))
             for e in prefixes
         ],
     ).ask() or []
@@ -296,15 +299,11 @@ def _init_multi_engine(q, output: Path, updating: bool, existing_raw: dict[str, 
     if not selected_engines:
         console.print("[yellow]No engines selected — aborted.[/]")
         raise typer.Exit(0)
+    return selected_engines
 
-    # Collect per-engine settings
-    engine_settings: dict[str, dict[str, str]] = {}
-    for engine in selected_engines:
-        prefix = prefixes[engine]
-        console.print(f"\n[bold cyan]━━━ {engine_labels[engine]} ({prefix}*) ━━━[/]")
-        engine_settings[engine] = _collect_engine_settings(q, engine, prefix, existing_raw)
 
-    # Shared settings
+def _ask_shared_settings(q, output: Path, existing_raw: dict[str, str]) -> tuple[str, bool, int, int]:
+    """BASE_DIR, COMPRESS_FILE, KEEP_DAYS and CONNECTION_TIMEOUT shared by every engine."""
     console.print()
     console.rule("[bold cyan]Shared settings[/]")
     ex_base    = existing_raw.get("BASE_DIR",          str(output.parent / "db-backup"))
@@ -330,8 +329,13 @@ def _init_multi_engine(q, output: Path, updating: bool, existing_raw: dict[str, 
         conn_timeout = max(1, int(timeout_str))
     except ValueError:
         conn_timeout = 30
+    return base_dir, compress, keep_days, conn_timeout
 
-    # Summary
+
+def _print_multi_engine_summary(
+        output: Path, selected_engines: list[str], engine_settings: dict[str, dict[str, str]],
+        base_dir: str, compress: bool, keep_days: int, conn_timeout: int,
+) -> None:
     console.print()
     console.print(Panel("[bold]Config summary — multi-engine[/]", expand=False))
     console.print(f"  Output file : [bold]{output}[/]")
@@ -350,17 +354,12 @@ def _init_multi_engine(q, output: Path, updating: bool, existing_raw: dict[str, 
         console.print(f"  [{engine}] {mode_str}  user={settings['USERNAME']}  pass={pass_display}")
     console.print()
 
-    action = "Update" if updating else "Write"
-    if not q.confirm(f"{action} config file?", default=True).ask():
-        console.print("[yellow]Aborted.[/]")
-        raise typer.Exit(0)
 
-    # Build file
-    engine_comment = {
-        "postgres": "PostgreSQL (PG_*)",
-        "mariadb":  "MariaDB / MySQL (MY_*)",
-        "mssql":    "MSSQL (MS_*)",
-    }
+def _multi_engine_lines(
+        updating: bool, prefixes: dict[str, str], selected_engines: list[str],
+        engine_settings: dict[str, dict[str, str]], base_dir: str, compress: bool, keep_days: int, conn_timeout: int,
+) -> list[str]:
+    """The .backup file content for the multi-engine wizard."""
     lines: list[str] = [
         "# fuelrod-backup configuration — multi-engine mode",
         f"# {'Updated' if updating else 'Generated'} by: fuelrod-backup init",
@@ -374,16 +373,18 @@ def _init_multi_engine(q, output: Path, updating: bool, existing_raw: dict[str, 
         f"CONNECTION_TIMEOUT={conn_timeout}",
         "",
     ]
-
     for engine in selected_engines:
         prefix = prefixes[engine]
-        settings = engine_settings[engine]
-        lines += [f"# ── {engine_comment[engine]} ──────────────────────────────────────"]
-        for short, val in settings.items():
+        lines += [f"# ── {_ENGINE_COMMENTS[engine]} ──────────────────────────────────────"]
+        for short, val in engine_settings[engine].items():
             lines.append(f"{prefix}{short}={val}")
         lines.append("")
+    return lines
 
-    # Off-site sync
+
+def _offer_offsite_remote(q, output: Path, updating: bool, existing_raw: dict[str, str]) -> list[str]:
+    """Optionally configure an off-site sync remote; returns the config lines to append."""
+    lines: list[str] = []
     if q.confirm("\nConfigure an off-site sync remote now?", default=False).ask():
         remote_type = q.select(
             "Remote configuration type",
@@ -395,17 +396,42 @@ def _init_multi_engine(q, output: Path, updating: bool, existing_raw: dict[str, 
         ).ask()
 
         if remote_type == "s3":
-            s3_keys = _init_s3_remote(q, output, updating, existing_raw)
-            for k, v in s3_keys.items():
-                lines.append(f"{k}={v}")
-            if s3_keys:
-                lines.append("")
+            keys = _init_s3_remote(q, output, updating, existing_raw)
         else:
-            gen_keys = _init_generic_remote(q, output, updating, existing_raw)
-            for k, v in gen_keys.items():
-                lines.append(f"{k}={v}")
-            if gen_keys:
-                lines.append("")
+            keys = _init_generic_remote(q, output, updating, existing_raw)
+        for k, v in keys.items():
+            lines.append(f"{k}={v}")
+        if keys:
+            lines.append("")
+    return lines
+
+
+def _init_multi_engine(q, output: Path, updating: bool, existing_raw: dict[str, str]) -> None:
+    from ..config import _ENGINE_PREFIXES
+
+    prefixes = dict(_ENGINE_PREFIXES)  # {engine: prefix}
+    selected_engines = _ask_engines(q, prefixes, existing_raw)
+
+    engine_settings: dict[str, dict[str, str]] = {}
+    for engine in selected_engines:
+        prefix = prefixes[engine]
+        console.print(f"\n[bold cyan]━━━ {_ENGINE_LABELS[engine]} ({prefix}*) ━━━[/]")
+        engine_settings[engine] = _collect_engine_settings(q, engine, prefix, existing_raw)
+
+    base_dir, compress, keep_days, conn_timeout = _ask_shared_settings(q, output, existing_raw)
+    _print_multi_engine_summary(
+        output, selected_engines, engine_settings, base_dir, compress, keep_days, conn_timeout,
+    )
+
+    action = "Update" if updating else "Write"
+    if not q.confirm(f"{action} config file?", default=True).ask():
+        console.print("[yellow]Aborted.[/]")
+        raise typer.Exit(0)
+
+    lines = _multi_engine_lines(
+        updating, prefixes, selected_engines, engine_settings, base_dir, compress, keep_days, conn_timeout,
+    )
+    lines += _offer_offsite_remote(q, output, updating, existing_raw)
 
     # An engine that was configured before but is no longer selected must really go away,
     # otherwise --all-engines would still pick up its PG_/MY_/MS_ credentials.
@@ -631,28 +657,6 @@ def _init_single_engine(q, output: Path, updating: bool, existing_cfg, existing_
 
     lines = _single_engine_lines(updating, answers)
 
-    # Off-site sync
-    if q.confirm("\nConfigure an off-site sync remote now?", default=False).ask():
-        remote_type = q.select(
-            "Remote configuration type",
-            choices=[
-                q.Choice("Guided S3 Setup", value="s3"),
-                q.Choice("Generic rclone remote", value="generic"),
-            ],
-            default="s3",
-        ).ask()
-
-        if remote_type == "s3":
-            s3_keys = _init_s3_remote(q, output, updating, existing_raw)
-            for k, v in s3_keys.items():
-                lines.append(f"{k}={v}")
-            if s3_keys:
-                lines.append("")
-        else:
-            gen_keys = _init_generic_remote(q, output, updating, existing_raw)
-            for k, v in gen_keys.items():
-                lines.append(f"{k}={v}")
-            if gen_keys:
-                lines.append("")
+    lines += _offer_offsite_remote(q, output, updating, existing_raw)
 
     _write_config(output, lines, updating)

@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from rich.console import Console
@@ -27,7 +27,8 @@ from rich.table import Table
 from .config import Config
 from .fileutil import human_file_size
 from .notify import EXIT_FAILURE, EXIT_OK
-from .output import emit, error, json_enabled, register, warn
+from .output import die as _die
+from .output import emit, json_enabled, register, warn
 
 console = register(Console())
 
@@ -89,14 +90,6 @@ def _section(title: str) -> None:
     console.print()
     console.rule(f"[bold cyan]{title}[/]")
     console.print()
-
-
-def _die(msg: str) -> None:
-    if json_enabled():
-        error(msg)
-        sys.exit(EXIT_FAILURE)
-    console.print(f"[bold red]ERROR:[/] {msg}")
-    sys.exit(EXIT_FAILURE)
 
 
 def parse_remote(spec: str) -> Remote:
@@ -791,29 +784,31 @@ def _enforce_remote_quota(
         return None
 
 
-def _sync_one(
-        cfg: Config,
-        *,
-        remote: str | None = None,
-        dry_run: bool = False,
-        age_days: int | None = None,
-        include_patterns: list[str] | None = None,
-        delete_local: bool = True,
-        show_remotes: bool = False,
-        transfers: int | None = None,
-        checkers: int | None = None,
-        bwlimit: str | None = None,
-        since: int | None = None,
-        until: int | None = None,
-        schemas: list[str] = [],
-        interactive: bool = True,
-        latest: int | None = None,
-        quota: str | None = None,
-        collect: list | None = None,
-        out: dict | None = None,
-        force: bool = False,
-) -> int:
+@dataclass
+class SyncOptions:
+    """Every knob of one sync/push run; ``run_sync`` accepts them as keyword arguments."""
+
+    remote: str | list[str] | None = None
+    dry_run: bool = False
+    age_days: int | None = None
+    include_patterns: list[str] | None = None
+    delete_local: bool = True
+    show_remotes: bool = False
+    transfers: int | None = None
+    checkers: int | None = None
+    bwlimit: str | None = None
+    since: int | None = None
+    until: int | None = None
+    schemas: list[str] = field(default_factory=list)
+    interactive: bool = True
+    latest: int | None = None
+    quota: str | None = None
+    force: bool = False
+
+
+def _sync_one(cfg: Config, opts: SyncOptions, *, collect: list | None = None, out: dict | None = None) -> int:
     """Sync backups to one destination (rclone remote or local folder), then prune old files there."""
+    schemas, since, until, transfers = list(opts.schemas), opts.since, opts.until, opts.transfers
 
     def _out(payload: dict) -> None:
         if collect is not None:
@@ -821,7 +816,7 @@ def _sync_one(
         else:
             emit(payload)
 
-    if show_remotes:
+    if opts.show_remotes:
         names = list_remotes()
         if json_enabled():
             emit({"command": "sync", "action": "list-remotes", "remotes": names})
@@ -837,20 +832,20 @@ def _sync_one(
         _die("rclone not found in PATH. Install it from https://rclone.org/install/")
 
     # ── Plan: destination, limits, what to send ────────────────────────────────
-    target = _resolve_target(cfg, remote)
+    target = _resolve_target(cfg, opts.remote)
     provider = target.provider
     remote_path = target.location
-    quota_bytes = _resolve_quota_bytes(cfg, quota)
+    quota_bytes = _resolve_quota_bytes(cfg, opts.quota)
     # Age pruning only runs when --days is given. It used to default to 2 days, which deleted freshly
     # uploaded backups that were older than that straight away; use --days or a quota to limit the remote.
-    days = age_days if age_days is not None else 0
-    prune_by_age = age_days is not None
+    days = opts.age_days if opts.age_days is not None else 0
+    prune_by_age = opts.age_days is not None
     prune_text = f"files older than {days} days on remote" if prune_by_age else "off (set --days N or a quota)"
-    patterns = include_patterns or cfg.push_include or ["*"]
-    keep_latest = cfg.push_latest if latest is None else max(0, latest)
+    patterns = opts.include_patterns or cfg.push_include or ["*"]
+    keep_latest = cfg.push_latest if opts.latest is None else max(0, opts.latest)
 
     base_dir = _resolve_base_dir(cfg)
-    if interactive and not json_enabled():
+    if opts.interactive and not json_enabled():
         schemas, since, until = _ask_folders_and_range(base_dir, schemas, since, until)
         patterns = _INTERACTIVE_PATTERNS
 
@@ -860,7 +855,7 @@ def _sync_one(
             _die(f"Destination {dest_dir} is inside the backup folder {base_dir}; choose a folder outside it.")
 
     if not json_enabled():
-        _print_sync_header(base_dir, remote_path, provider, keep_latest, prune_text, dry_run)
+        _print_sync_header(base_dir, remote_path, provider, keep_latest, prune_text, opts.dry_run)
 
     _section("Files to sync")
     files = _select_files(base_dir, patterns, since=since, until=until, schemas=schemas, keep_latest=keep_latest)
@@ -880,7 +875,7 @@ def _sync_one(
 
     # Files the ledger already shows at this destination are not sent again (unless --force).
     to_upload = list(files)
-    if cfg.push_skip_uploaded and not force:
+    if cfg.push_skip_uploaded and not opts.force:
         to_upload = [f for f in files if not _confirmed_pushed(base_dir, f, [remote_path])]
     already = len(files) - len(to_upload)
     use_list = bool(keep_latest) or already > 0  # an explicit file list replaces the include patterns
@@ -890,13 +885,13 @@ def _sync_one(
 
     transfers = cfg.push_transfers if transfers is None else transfers
     transfer_args = _build_transfer_args(
-        cfg, provider, patterns=patterns, schemas=schemas, use_list=use_list, force=force,
-        bwlimit=bwlimit, transfers=transfers, checkers=checkers,
+        cfg, provider, patterns=patterns, schemas=schemas, use_list=use_list, force=opts.force,
+        bwlimit=opts.bwlimit, transfers=transfers, checkers=opts.checkers,
     )
 
     # ── Execute: upload, local cleanup, remote prune, quota ────────────────────
     _section("Uploading")
-    if dry_run:
+    if opts.dry_run:
         console.print(f"  [dim][DRY RUN] Would copy {len(to_upload)} file(s) {base_dir}/ → {remote_path}[/]")
         for f in to_upload:
             console.print(f"  [dim]  {f.relative_to(base_dir)}[/]")
@@ -907,20 +902,21 @@ def _sync_one(
     else:
         _upload_files(cfg, provider, base_dir, remote_path, transfer_args, to_upload, use_list)
 
-    removed = _delete_uploaded_locally(cfg, base_dir, files, remote_path, dry_run) if delete_local else 0
+    removed = _delete_uploaded_locally(cfg, base_dir, files, remote_path, opts.dry_run) if opts.delete_local else 0
 
     pruned: list[str] = []
     prune_errors: list[str] = []
     if prune_by_age:
         pruned, prune_errors = _prune_remote_by_age(
-            cfg, provider, remote_path, patterns, days, dry_run=dry_run, transfers=transfers, checkers=checkers,
+            cfg, provider, remote_path, patterns, days,
+            dry_run=opts.dry_run, transfers=transfers, checkers=opts.checkers,
         )
 
     quota_report = None
     if quota_bytes:
-        quota_report = _enforce_remote_quota(cfg, provider, remote_path, quota_bytes, dry_run, prune_errors)
+        quota_report = _enforce_remote_quota(cfg, provider, remote_path, quota_bytes, opts.dry_run, prune_errors)
 
-    if cfg.manifest and not dry_run:
+    if cfg.manifest and not opts.dry_run:
         from .chains import chains_from_states
 
         _refresh_destination_manifest(remote_path, provider_args(provider, cfg), chains_from_states(base_dir))
@@ -936,12 +932,12 @@ def _sync_one(
             "files": len(files),
             "latest": keep_latest,
             "quota": quota_report.to_dict() if quota_report else None,
-            "uploaded": 0 if dry_run else len(to_upload),
+            "uploaded": 0 if opts.dry_run else len(to_upload),
             "skipped_already_uploaded": already,
             "removed_locally": removed,
             "pruned_patterns": pruned,
             "prune_errors": prune_errors,
-            "dry_run": dry_run,
+            "dry_run": opts.dry_run,
         })
     else:
         console.print()
@@ -982,25 +978,16 @@ def resolve_destinations(cfg: Config, remote: str | list[str] | None = None) -> 
     return found
 
 
-def run_sync(
-        cfg: Config,
-        *,
-        remote: str | list[str] | None = None,
-        show_remotes: bool = False,
-        delete_local: bool = True,
-        interactive: bool = True,
-        **kwargs,
-) -> int:
+def run_sync(cfg: Config, opts: SyncOptions | None = None, **kwargs) -> int:
     """Push backups to one or several destinations. Local files are deleted only after every upload succeeded."""
-    if show_remotes:
-        return _sync_one(cfg, show_remotes=True)
-    dests = resolve_destinations(cfg, remote)
+    opts = replace(opts or SyncOptions(), **kwargs)
+    if opts.show_remotes:
+        return _sync_one(cfg, SyncOptions(show_remotes=True))
+    dests = resolve_destinations(cfg, opts.remote)
     if len(dests) <= 1:
-        return _sync_one(
-            cfg, remote=dests[0] if dests else None, delete_local=delete_local, interactive=interactive, **kwargs,
-        )
+        return _sync_one(cfg, replace(opts, remote=dests[0] if dests else None))
 
-    dry_run = bool(kwargs.get("dry_run"))
+    delete_local, interactive, dry_run = opts.delete_local, opts.interactive, opts.dry_run
     if not json_enabled():
         console.print()
         console.print(Panel(
@@ -1019,8 +1006,8 @@ def run_sync(
         this: dict = {}
         try:
             code = _sync_one(
-                cfg, remote=dest, delete_local=False, interactive=False,
-                collect=collected if json_enabled() else None, out=this, **kwargs,
+                cfg, replace(opts, remote=dest, delete_local=False, interactive=False),
+                collect=collected if json_enabled() else None, out=this,
             )
         except SystemExit as exc:  # _die inside one destination must not stop the others
             code = exc.code if isinstance(exc.code, int) and exc.code else EXIT_FAILURE
