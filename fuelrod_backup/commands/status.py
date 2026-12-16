@@ -179,6 +179,19 @@ def verify(
                      "run asks which folder(s) to verify.",
             ),
         ] = [],
+        missing: Annotated[
+            bool,
+            typer.Option(
+                "--missing",
+                help="Check what is absent instead of what is corrupt: databases with no backup (or a stale one), "
+                     "missing manifests, empty files, and incremental chains without their base or increments.",
+            ),
+        ] = False,
+        max_age: Annotated[
+            str,
+            typer.Option("--max-age", help="With --missing: warn when a database's newest backup is older than this "
+                                           "(e.g. 36h, 2d; 0 = never)."),
+        ] = "2d",
         db_type: Annotated[str | None, _DB_TYPE_OPT] = None,
         as_json: Annotated[bool, _JSON_OPT] = False,
         config_file: Annotated[Path | None, _CONFIG_OPT] = None,
@@ -188,11 +201,27 @@ def verify(
     Checks each artifact under BASE_DIR: gzip/zip integrity, SQL headers,
     SQL Server backup headers, and — when pg_restore is available — the
     PostgreSQL table of contents. Exits non-zero if any artifact fails.
+    --missing looks for what is absent instead (exit 3 when something is).
     """
     from ..verify import run_verify
 
     _enable_json(as_json)
     _validate_db_type(db_type)
+    if missing:
+        from ..completeness import run_missing
+        from ..config import parse_duration
+
+        try:
+            age = parse_duration(max_age) if max_age.strip() not in ("0", "") else 0
+        except ValueError as exc:
+            _fail(f"--max-age: {exc}", EXIT_USAGE)
+        cfg = _choose_cfg(config_file, engine or db_type, interactive=not as_json, loader=load_config)
+        code = 0
+        for here in _each_location(cfg, directory):
+            code = run_missing(here, databases=list(databases) or None, max_age=age) or code
+        if code:
+            raise typer.Exit(code=code)
+        return
     if restore_test:
         from ..restoretest import run_restore_test
 

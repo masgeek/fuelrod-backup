@@ -51,6 +51,7 @@
 | `purge.py` | Local backup deletion plan for `purge` (age / keep-last / all, chain-aware) |
 | `remotes.py` | rclone remote listing (`remotes`): name, type and the settings that use each |
 | `catalog.py` | Backup listing (`list`) and the size-drop check |
+| `completeness.py` | `verify --missing`: databases with no or a stale backup, missing manifests, broken chains |
 | `restoretest.py` | `verify --restore-test`: restore the newest backups into a throwaway database |
 | `fileutil.py` | gunzip helper, human-readable sizes, empty-folder removal |
 | `procenv.py` | Minimal subprocess environments |

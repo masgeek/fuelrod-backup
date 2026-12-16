@@ -67,6 +67,9 @@ def plan_database(db: str, cfg: Config, adapter: DbAdapter) -> PlanRow:
         )
         return full(f"full dump ({why})")
 
+    if cfg.force_full:
+        return full("full dump (--full: starts a new incremental chain and retires the current one)")
+
     state = _load_incremental_state(db_dir, allow_pushed=True)
     from_remote = False
     if state is None:
