@@ -35,6 +35,18 @@ def no_config_console(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _plain_help_output(monkeypatch):
+    """
+    Typer forces colour on CI (GITHUB_ACTIONS / FORCE_COLOR), which splits ``--db-type`` into escape codes
+    and breaks tests that look for option names in ``--help`` output. Tests always see plain text.
+    """
+    import typer.rich_utils as rich_utils
+
+    monkeypatch.setattr(rich_utils, "FORCE_TERMINAL", False, raising=False)
+    monkeypatch.setenv("NO_COLOR", "1")
+
+
+@pytest.fixture(autouse=True)
 def _no_real_rclone(monkeypatch):
     """
     Tests must never run a real rclone: CI has none, and a developer machine that does would hide tests
