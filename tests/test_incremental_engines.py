@@ -926,9 +926,122 @@ class TestPurge:
         assert run(cli_mod.app, ["purge", "--older-than", "10", "-c", str(cfg_file)]).exit_code == 2  # no --yes
         dry = run(cli_mod.app, ["purge", "--older-than", "10", "--dry-run", "-c", str(cfg_file)])
         assert dry.exit_code == 0 and list((tmp_path / "postgres" / "app").glob("*.dump"))
+        assert f"Purging local backups in {tmp_path}" in dry.output  # the location is named up front
+        assert f"would be deleted from {tmp_path}" in dry.output
         done = run(cli_mod.app, ["purge", "--older-than", "10", "--yes", "-c", str(cfg_file)])
         assert done.exit_code == 0, done.output
+        assert f"from {tmp_path}" in done.output
         assert not list((tmp_path / "postgres").glob("**/*.dump"))
+
+    def test_empty_folders_are_purged_too_even_when_no_backup_is_due(self, tmp_path):
+        from typer.testing import CliRunner
+
+        import fuelrod_backup.cli as cli_mod
+
+        for rel in ("postgres/gone", "postgres/old/2026-01-01", "n8n/n8n/2026-12-01"):
+            (tmp_path / rel).mkdir(parents=True)
+        keep = tmp_path / "postgres" / "app"
+        keep.mkdir()
+        (keep / "app_1.dump").write_bytes(b"x")
+        cfg_file = tmp_path / ".backup"
+        cfg_file.write_text(f"BASE_DIR={tmp_path.as_posix()}\nDB_TYPE=postgres\n", encoding="utf-8")
+        run = CliRunner().invoke
+        dry = run(cli_mod.app, ["purge", "--older-than", "3650", "--dry-run", "-c", str(cfg_file)])
+        assert dry.exit_code == 0 and "6 empty folder(s)" in dry.output and (tmp_path / "postgres" / "gone").is_dir()
+        done = run(cli_mod.app, ["purge", "--older-than", "3650", "-c", str(cfg_file)])  # nothing is old: no --yes
+        assert done.exit_code == 0, done.output
+        assert "removed 6 empty folder(s)" in done.output
+        assert not (tmp_path / "postgres" / "gone").exists() and not (tmp_path / "n8n").exists()
+        assert (keep / "app_1.dump").is_file()
+
+    def test_empty_folder_purge_respects_the_engine_and_database_scope(self, tmp_path):
+        from typer.testing import CliRunner
+
+        import fuelrod_backup.cli as cli_mod
+
+        (tmp_path / "postgres" / "a").mkdir(parents=True)
+        (tmp_path / "postgres" / "b").mkdir()
+        (tmp_path / "mariadb" / "a").mkdir(parents=True)
+        cfg_file = tmp_path / ".backup"
+        cfg_file.write_text(f"BASE_DIR={tmp_path.as_posix()}\nDB_TYPE=postgres\n", encoding="utf-8")
+        done = CliRunner().invoke(cli_mod.app, ["purge", "--all", "-d", "a", "-c", str(cfg_file)])
+        assert done.exit_code == 0, done.output
+        assert not (tmp_path / "postgres" / "a").exists() and not (tmp_path / "mariadb" / "a").exists()
+        assert (tmp_path / "postgres" / "b").is_dir()
+
+    def test_manifests_whose_dump_is_gone_are_purged_and_live_ones_stay(self, tmp_path):
+        from typer.testing import CliRunner
+
+        import fuelrod_backup.cli as cli_mod
+
+        self._entries(tmp_path, [1])  # app_20261201_000000.dump, recent
+        folder = tmp_path / "postgres" / "app"
+        (folder / "manifest_20261201_000000.txt").write_text("live", encoding="utf-8")
+        (folder / "manifest_20200101_000000.txt").write_text("orphan", encoding="utf-8")
+        cfg_file = tmp_path / ".backup"
+        cfg_file.write_text(f"BASE_DIR={tmp_path.as_posix()}\nDB_TYPE=postgres\n", encoding="utf-8")
+        run = CliRunner().invoke
+        dry = run(cli_mod.app, ["purge", "--older-than", "3650", "--dry-run", "-c", str(cfg_file)])
+        assert "1 orphaned manifest file(s)" in dry.output and (folder / "manifest_20200101_000000.txt").exists()
+        done = run(cli_mod.app, ["purge", "--older-than", "3650", "-c", str(cfg_file)])
+        assert done.exit_code == 0, done.output
+        assert not (folder / "manifest_20200101_000000.txt").exists()
+        assert (folder / "manifest_20261201_000000.txt").exists() and list(folder.glob("*.dump"))
+
+    def test_a_purged_dump_takes_its_manifest_and_stray_ones_along(self, tmp_path):
+        from typer.testing import CliRunner
+
+        import fuelrod_backup.cli as cli_mod
+
+        self._entries(tmp_path, [50])
+        folder = tmp_path / "postgres" / "app"
+        (folder / "manifest_20261201_000000.txt").write_text("mine", encoding="utf-8")
+        (folder / "manifest_20190101_000000.txt").write_text("stray", encoding="utf-8")
+        cfg_file = tmp_path / ".backup"
+        cfg_file.write_text(f"BASE_DIR={tmp_path.as_posix()}\nDB_TYPE=postgres\n", encoding="utf-8")
+        done = CliRunner().invoke(cli_mod.app, ["purge", "--older-than", "10", "--yes", "-c", str(cfg_file)])
+        assert done.exit_code == 0, done.output
+        assert "orphaned manifest file(s)" in done.output
+        assert not folder.exists()  # dump, both manifests and the now-empty folder are gone
+
+    def test_dir_chooses_which_location_is_purged(self, tmp_path, monkeypatch):
+        from typer.testing import CliRunner
+
+        import fuelrod_backup.cli as cli_mod
+
+        main, other, third = tmp_path / "main", tmp_path / "other", tmp_path / "third"
+        for root in (main, other, third):
+            self._entries(root, [50])
+        cfg_file = tmp_path / ".backup"
+        cfg_file.write_text(f"BASE_DIR={main.as_posix()}\nDB_TYPE=postgres\n", encoding="utf-8")
+        run = CliRunner().invoke
+        one = run(cli_mod.app, ["purge", "--all", "--dir", str(other), "--yes", "-c", str(cfg_file)])
+        assert one.exit_code == 0, one.output
+        assert f"Purging local backups in {other}" in one.output
+        assert not list(other.glob("**/*.dump")) and list(main.glob("**/*.dump")) and list(third.glob("**/*.dump"))
+        from fuelrod_backup.commands import maintenance
+
+        emitted: list[dict] = []
+        monkeypatch.setattr(maintenance, "_enable_json", lambda _flag: None)  # --json would null the shared consoles
+        monkeypatch.setattr(maintenance, "json_enabled", lambda: True)
+        monkeypatch.setattr(maintenance, "emit", emitted.append)
+        args = ["purge", "--all", "-D", str(main), "-D", str(third), "--yes", "-c", str(cfg_file)]
+        two = run(cli_mod.app, args)
+        assert two.exit_code == 0, two.output
+        assert len(emitted) == 1 and emitted[0]["command"] == "purge"
+        assert [p["base_dir"] for p in emitted[0]["locations"]] == [str(main), str(third)]
+        assert not list(main.glob("**/*.dump")) and not list(third.glob("**/*.dump"))
+
+    def test_a_missing_location_is_refused(self, tmp_path):
+        from typer.testing import CliRunner
+
+        import fuelrod_backup.cli as cli_mod
+
+        cfg_file = tmp_path / ".backup"
+        cfg_file.write_text(f"BASE_DIR={tmp_path.as_posix()}\nDB_TYPE=postgres\n", encoding="utf-8")
+        args = ["purge", "--all", "--dir", str(tmp_path / "nope"), "-y", "-c", str(cfg_file)]
+        bad = CliRunner().invoke(cli_mod.app, args)
+        assert bad.exit_code == 1 and "not found" in bad.output
 
     def test_incremental_databases_are_skipped_entirely(self, tmp_path):
         from fuelrod_backup.purge import build_plan
