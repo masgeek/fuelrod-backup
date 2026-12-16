@@ -343,6 +343,9 @@ so it can gate a cron job or a restore drill.
 - `--checksum, -k` — also compute a SHA-256 for each artifact
 - `--deep` — fully decompress and CRC-check every archive (slow on large trees)
 - `--parallel, -j INT` — concurrent workers (default: `min(8, CPU count)`)
+- `--dir, -D PATH` — backup folder to verify instead of `BASE_DIR` (repeatable). On a terminal, with other local
+  folders in `RESTORE_DIRS` and no `--dir`, it asks which folder(s) to verify (`BASE_DIR` is ticked). Each folder is
+  verified in turn and the exit code is non-zero if any fails; `--json` needs a single folder
 - `--restore-test` — **restore drill**: restore the newest full backup of each database into a throwaway database,
   check it has tables, then drop it (exit 3 if a drill fails)
 - `--db-type, -t` — engine for `--restore-test`

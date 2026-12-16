@@ -9,13 +9,14 @@ import typer
 
 from ..config import load_config
 from ..engine_select import load_config_choosing_engine as _choose_cfg
-from ..notify import EXIT_FAILURE
+from ..notify import EXIT_FAILURE, EXIT_USAGE
 from ..output import emit, json_enabled
 from .common import (
     _CONFIG_OPT,
     _DB_TYPE_OPT,
     _DOCKER_OPT,
     _JSON_OPT,
+    _choose_backup_dirs,
     _enable_json,
     _engine_cfgs,
     _fail,
@@ -170,6 +171,14 @@ def verify(
                 help="Restore the newest full backup per database into a throwaway database and sanity-check it.",
             ),
         ] = False,
+        directory: Annotated[
+            list[Path],
+            typer.Option(
+                "--dir", "-D",
+                help="Backup folder to verify instead of BASE_DIR (repeatable). With RESTORE_DIRS set, a terminal "
+                     "run asks which folder(s) to verify.",
+            ),
+        ] = [],
         db_type: Annotated[str | None, _DB_TYPE_OPT] = None,
         as_json: Annotated[bool, _JSON_OPT] = False,
         config_file: Annotated[Path | None, _CONFIG_OPT] = None,
@@ -195,18 +204,33 @@ def verify(
     cfg = load_config(config_file, db_type_override=db_type)
     if engine:
         _validate_db_type(engine)
-    code = run_verify(
-        cfg,
-        engine=engine,
-        project=project,
-        database=databases[0] if databases else None,
-        latest_only=latest,
-        checksum=checksum,
-        deep=deep,
-        parallel=parallel,
-    )
+    code = 0
+    for here in _each_location(cfg, directory):
+        code = run_verify(
+            here,
+            engine=engine,
+            project=project,
+            database=databases[0] if databases else None,
+            latest_only=latest,
+            checksum=checksum,
+            deep=deep,
+            parallel=parallel,
+        ) or code
     if code:
         raise typer.Exit(code=code)
+
+
+def _each_location(cfg, directory: list[Path]):
+    """One config per backup folder to check: --dir values, else BASE_DIR (a terminal run may pick several)."""
+    import dataclasses
+
+    locations = _choose_backup_dirs(cfg, directory or None, question="Which backup folder(s) should be verified?")
+    if len(locations) > 1 and json_enabled():
+        _fail("--json works with a single backup folder; pass one --dir.", EXIT_USAGE)
+    for loc in locations:
+        if len(locations) > 1 and not json_enabled():
+            console.print(f"\n[bold cyan]═══ {loc} ═══[/]")
+        yield dataclasses.replace(cfg, base_dir=str(loc))
 
 
 def test_connection(
