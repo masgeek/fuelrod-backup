@@ -94,4 +94,10 @@ def die(message: str) -> NoReturn:
     sys.exit(1)
 
 
+def fail_step(progress, task_id, label: str, message: str) -> NoReturn:
+    """Mark a progress-bar step as failed (``✗ <label>``), then :func:`die` with *message*."""
+    progress.update(task_id, description=f"[red]✗ {label}[/]", total=1, completed=1)
+    die(message)
+
+
 _error_console = register(Console())
