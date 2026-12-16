@@ -484,3 +484,22 @@ class TestVerifyMissing:
         assert bad.exit_code == 3 and "crm" in bad.output and "no backup" in bad.output
 
         assert CliRunner().invoke(cli.app, ["verify", "--missing", "--max-age", "soon"]).exit_code == 2
+
+    def test_missing_honours_the_chosen_folder(self, tmp_path, monkeypatch):
+        from typer.testing import CliRunner
+
+        from fuelrod_backup import cli
+
+        cfg = self._cfg(tmp_path / "primary")
+        cfg.incremental = False
+        (tmp_path / "primary").mkdir()
+        other = self._cfg(tmp_path / "other")
+        other.incremental = False
+        _backup_one("app", other, _adapter({}))  # only the other folder holds a backup
+        monkeypatch.setattr("fuelrod_backup.commands.status._choose_cfg", lambda *a, **k: cfg)
+        monkeypatch.setattr("fuelrod_backup.adapters.get_adapter", lambda c: self._adapter("app"))
+
+        assert CliRunner().invoke(cli.app, ["verify", "--missing"]).exit_code == 3
+        ok = CliRunner().invoke(cli.app, ["verify", "--missing", "--dir", str(tmp_path / "other")])
+        assert ok.exit_code == 0, ok.output
+

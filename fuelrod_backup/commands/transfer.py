@@ -32,7 +32,12 @@ def pull_cmd(
         ] = None,
         dest: Annotated[
             Path | None,
-            typer.Option("--dest", help="Local destination directory (default: BASE_DIR).", file_okay=False),
+            typer.Option(
+                "--dest",
+                help="Local destination directory (default: BASE_DIR; with RESTORE_DIRS set, a terminal run asks "
+                     "which folder to pull into).",
+                file_okay=False,
+            ),
         ] = None,
         engine: Annotated[
             list[str],
@@ -180,6 +185,9 @@ def pull_cmd(
         if not yes:
             console.print("[yellow]Aborted.[/]")
             raise typer.Exit(code=EXIT_ABORTED)
+    asked = dest is None
+    if asked and not dry_run and _interactive_pull():
+        dest = _choose_pull_dest(cfg)
     code = run_pull(
         cfg,
         remote=remote or None,
@@ -207,6 +215,66 @@ def pull_cmd(
     )
     if code:
         raise typer.Exit(code=code)
+    if dest is not None and not dry_run and _interactive_pull():
+        _remember_pull_dest(cfg, dest, config_file)
+
+
+def _interactive_pull() -> bool:
+    from .common import _stdin_is_tty
+
+    return _stdin_is_tty() and not json_enabled()
+
+
+def _local_roots(cfg) -> list[str]:
+    """The local folders a pull can fill: BASE_DIR first, then the local RESTORE_DIRS (never an rclone remote)."""
+    from ..config import looks_remote
+
+    return [r for r in cfg.restore_roots() if not looks_remote(r)]
+
+
+def _choose_pull_dest(cfg) -> Path | None:
+    """Ask which known backup folder to pull into; None keeps the default (BASE_DIR)."""
+    from .. import prompt as q
+
+    roots = _local_roots(cfg)
+    if len(roots) < 2:
+        return None
+    other = "Another folder…"
+    choices = [q.Choice(title=f"{r}{'  (BASE_DIR)' if r == cfg.base_dir else ''}", value=r) for r in roots]
+    choices.append(q.Choice(title=other, value=other))
+    picked = q.select("Pull into which folder?", choices=choices, default=roots[0]).ask()
+    if not picked:
+        console.print("[yellow]Aborted.[/]")
+        raise typer.Exit(code=EXIT_ABORTED)
+    if picked == other:
+        picked = (q.text("Folder to pull into:").ask() or "").strip().strip('"')
+        if not picked:
+            console.print("[yellow]Aborted.[/]")
+            raise typer.Exit(code=EXIT_ABORTED)
+    return None if picked == cfg.base_dir else Path(picked).expanduser()
+
+
+def _remember_pull_dest(cfg, dest: Path, config_file: Path | None) -> None:
+    """After a pull into a folder `restore` does not know yet, offer to add it to RESTORE_DIRS."""
+    import os
+
+    from .. import prompt as q
+    from ..config import _find_config_file, split_paths
+
+    key = os.path.normcase(os.path.abspath(dest))
+    if any(os.path.normcase(os.path.abspath(os.path.expanduser(r))) == key for r in _local_roots(cfg)):
+        return
+    target = config_file or _find_config_file()
+    if target is None or not Path(target).is_file():
+        return
+    if not q.confirm(f"Add {dest} to RESTORE_DIRS so restore and purge offer it?", default=True).ask():
+        return
+    from ..config import _parse_env_file
+    from .config_files import _update_config_keys
+
+    roots = split_paths(_parse_env_file(Path(target)).get("RESTORE_DIRS", ""))
+    _update_config_keys(Path(target), {"RESTORE_DIRS": " | ".join([*roots, str(Path(dest).resolve())])})
+    console.print(f"  [green]✓[/] RESTORE_DIRS now includes {Path(dest).resolve()}")
 
 
 def sync_cmd(

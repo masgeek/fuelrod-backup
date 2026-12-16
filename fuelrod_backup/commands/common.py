@@ -76,3 +76,38 @@ def _engine_cfgs(config_file: Path | None, db_type: str | None, use_docker: bool
 
 def _stdin_is_tty() -> bool:
     return sys.stdin.isatty()
+
+
+def _choose_backup_dirs(cfg, explicit: list[Path] | None, *, question: str, ask: bool = True) -> list[Path]:
+    """Which local backup folders a command works on.
+
+    Explicit `--dir` values win. Otherwise BASE_DIR, and on a terminal with other local RESTORE_DIRS configured a
+    checkbox (BASE_DIR ticked) offers the rest. Cancelling exits 4; ticking nothing is a usage error.
+    """
+    from ..config import looks_remote
+    from ..notify import EXIT_ABORTED, EXIT_FAILURE
+
+    if explicit:
+        locations = [Path(d).expanduser() for d in explicit]
+    else:
+        locations = [Path(cfg.base_dir)] if cfg.base_dir else []
+        others = [r for r in cfg.restore_roots() if not looks_remote(r) and Path(r) != Path(cfg.base_dir or "")]
+        if others and ask and not json_enabled() and _stdin_is_tty():
+            from .. import prompt as q
+
+            roots = [cfg.base_dir, *others] if cfg.base_dir else others
+            picked = q.checkbox(
+                question, choices=[q.Choice(r, value=r, checked=(r == cfg.base_dir)) for r in roots],
+            ).ask()
+            if picked is None:
+                console.print("[yellow]Aborted.[/]")
+                raise typer.Exit(code=EXIT_ABORTED)
+            if not picked:
+                _fail("No folder chosen.", EXIT_USAGE)
+            locations = [Path(r) for r in picked]
+    if not locations:
+        _fail("No backup folder: set BASE_DIR or pass --dir.", EXIT_FAILURE)
+    for loc in locations:
+        if not loc.is_dir():
+            _fail(f"Backup directory not found: {loc}", EXIT_FAILURE)
+    return locations

@@ -261,3 +261,87 @@ class TestRunVerify:
         empty.base_dir = ""
         with pytest.raises(SystemExit):
             run_verify(empty)
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+#  Choosing the folder to verify
+# ──────────────────────────────────────────────────────────────────────────────
+
+class TestVerifyLocations:
+    def _folders(self, tmp_path):
+        good, other = tmp_path / "good", tmp_path / "other"
+        _touch(good / "p" / "mariadb" / "app" / "a.sql", b"-- dump\nSELECT 1;\n")
+        _touch(other / "p" / "mariadb" / "app" / "b.zip", b"PK\x03\x04 broken")
+        return good, other
+
+    _NO_PROMPT = object()
+
+    def _run(self, monkeypatch, cfg, args, picked=_NO_PROMPT):
+        from typer.testing import CliRunner
+
+        from fuelrod_backup import cli
+
+        monkeypatch.setattr("fuelrod_backup.commands.status.load_config", lambda *a, **k: cfg)
+        if picked is not self._NO_PROMPT:
+            from fuelrod_backup import prompt as q
+
+            monkeypatch.setattr("fuelrod_backup.commands.common._stdin_is_tty", lambda: True)
+            seen = {}
+
+            def checkbox(message, choices):
+                seen["choices"] = [(c.value, c.checked) for c in choices]
+                return type("A", (), {"ask": staticmethod(lambda: picked)})()
+
+            monkeypatch.setattr(q, "checkbox", checkbox)
+            monkeypatch.setattr(q, "Choice", lambda title, value=None, checked=False: type(
+                "C", (), {"value": value, "checked": checked})())
+            self.seen = seen
+        return CliRunner().invoke(cli.app, ["verify", *args])
+
+    def test_dir_picks_the_folder_and_repeats_check_each_one(self, tmp_path, monkeypatch):
+        good, other = self._folders(tmp_path)
+        cfg = _cfg(good)
+        assert self._run(monkeypatch, cfg, ["--dir", str(other)]).exit_code == 3
+        assert self._run(monkeypatch, cfg, ["--dir", str(good)]).exit_code == 0
+        both = self._run(monkeypatch, cfg, ["--dir", str(good), "--dir", str(other)])
+        flat = "".join(both.output.split())  # the console wraps long paths
+        assert both.exit_code == 3 and str(good) in flat and str(other) in flat
+
+    def test_a_missing_folder_is_refused(self, tmp_path, monkeypatch):
+        good, _other = self._folders(tmp_path)
+        result = self._run(monkeypatch, _cfg(good), ["--dir", str(tmp_path / "nope")])
+        assert result.exit_code == 1 and "not found" in result.output
+
+    def test_json_needs_a_single_folder(self, tmp_path, monkeypatch):
+        good, other = self._folders(tmp_path)
+        monkeypatch.setattr("fuelrod_backup.commands.status._enable_json", lambda *a, **k: None)
+        monkeypatch.setattr("fuelrod_backup.commands.common.json_enabled", lambda: True)
+        monkeypatch.setattr("fuelrod_backup.commands.status.json_enabled", lambda: True)
+        result = self._run(monkeypatch, _cfg(good), ["--json", "--dir", str(good), "--dir", str(other)])
+        assert result.exit_code == 2
+
+    def test_a_terminal_run_asks_which_restore_folders_to_verify(self, tmp_path, monkeypatch):
+        good, other = self._folders(tmp_path)
+        cfg = _cfg(good)
+        cfg.restore_dirs = [str(other), "gdrive:backups"]
+        result = self._run(monkeypatch, cfg, [], picked=[str(other)])
+        assert result.exit_code == 3, result.output
+        assert self.seen["choices"] == [(str(good), True), (str(other), False)], "remotes are never offered"
+
+        result = self._run(monkeypatch, cfg, [], picked=[str(good)])
+        assert result.exit_code == 0
+
+    def test_cancelling_or_ticking_nothing(self, tmp_path, monkeypatch):
+        good, other = self._folders(tmp_path)
+        cfg = _cfg(good)
+        cfg.restore_dirs = [str(other)]
+        assert self._run(monkeypatch, cfg, [], picked=None).exit_code == 4
+        assert self._run(monkeypatch, cfg, [], picked=[]).exit_code == 2
+
+    def test_no_question_without_a_terminal_or_with_dir(self, tmp_path, monkeypatch):
+        good, other = self._folders(tmp_path)
+        cfg = _cfg(good)
+        cfg.restore_dirs = [str(other)]
+        monkeypatch.setattr("fuelrod_backup.commands.common._stdin_is_tty", lambda: False)
+        assert self._run(monkeypatch, cfg, []).exit_code == 0  # BASE_DIR only
+
