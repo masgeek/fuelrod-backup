@@ -156,3 +156,60 @@ class TestPostgresIncremental:
         finally:
             with connect("postgres") as admin:
                 admin.execute(f'DROP DATABASE IF EXISTS "{target}" WITH (FORCE)')
+
+    def test_views_over_a_replaced_table_are_recreated(self, pg_cfg, pg_source, tmp_path):
+        """An increment drops and re-creates `items`; the views reading it (directly or via another view) survive."""
+        import time
+
+        import psycopg
+
+        from fuelrod_backup.backup import _backup_one, incremental_chain
+        from fuelrod_backup.restore import RestorePlan, _perform_restore
+
+        def connect(dbname: str):
+            return psycopg.connect(
+                host=pg_cfg.host, port=pg_cfg.port, user=pg_cfg.user, password=pg_cfg.password,
+                dbname=dbname, autocommit=True,
+            )
+
+        pg_cfg.incremental = True
+        adapter = get_adapter(pg_cfg)
+        with connect(pg_source) as conn:
+            conn.execute("CREATE VIEW item_names AS SELECT id, name FROM items")
+            conn.execute(
+                "CREATE VIEW item_count WITH (security_barrier = true) AS SELECT count(*) AS n FROM item_names"
+            )
+            conn.execute("CREATE MATERIALIZED VIEW item_snapshot AS SELECT id FROM item_names")
+            conn.execute("CREATE UNIQUE INDEX item_snapshot_id ON item_snapshot (id)")
+            conn.execute("COMMENT ON VIEW item_names IS 'the names'")
+        time.sleep(1.5)  # pg_stat counters are flushed asynchronously
+
+        full = _backup_one(pg_source, pg_cfg, adapter)
+        assert full is not None
+        with connect(pg_source) as conn:
+            conn.execute("INSERT INTO items (name) VALUES ('d')")
+        time.sleep(1.5)
+        increment = _backup_one(pg_source, pg_cfg, adapter)
+        assert increment is not None and "_inc" in increment.name
+
+        target = pg_source + "_r"
+        with connect("postgres") as admin:
+            admin.execute(f'CREATE DATABASE "{target}"')
+        try:
+            _perform_restore(
+                pg_cfg, adapter, full, target,
+                RestorePlan(toc=adapter.read_toc(full), role_args=["--no-owner"]),
+                extra_files=incremental_chain(full.parent, full, adapter.incremental_kind),
+                interactive=False, force=True,
+            )
+            with connect(target) as conn:
+                assert conn.execute("SELECT count(*) FROM items").fetchone()[0] == 4
+                assert conn.execute("SELECT n FROM item_count").fetchone()[0] == 4
+                assert conn.execute("SELECT count(*) FROM item_snapshot").fetchone()[0] == 4
+                comment = conn.execute("SELECT obj_description('item_names'::regclass, 'pg_class')").fetchone()[0]
+                assert comment == "the names"
+                index = conn.execute("SELECT 1 FROM pg_indexes WHERE indexname = 'item_snapshot_id'").fetchone()
+                assert index is not None
+        finally:
+            with connect("postgres") as admin:
+                admin.execute(f'DROP DATABASE IF EXISTS "{target}" WITH (FORCE)')
