@@ -271,6 +271,14 @@ def sync_cmd(
                 "--bwlimit", help="Upload bandwidth cap, e.g. 10M, or 0 for unlimited (default: PUSH_BWLIMIT).",
             ),
         ] = None,
+        max_transfer: Annotated[
+            str | None,
+            typer.Option(
+                "--max-transfer",
+                help="Most data this push uploads, e.g. 20G, or 0 for no cap (default: PUSH_MAX_TRANSFER). "
+                     "The push stops cleanly at the cap; the rest goes on the next push.",
+            ),
+        ] = None,
         since: Annotated[
             int | None,
             typer.Option("--since", help="Only upload files modified in the last N days."),
@@ -331,6 +339,7 @@ def sync_cmd(
         transfers=transfers,
         checkers=checkers,
         bwlimit=bwlimit,
+        max_transfer=max_transfer,
         since=since,
         until=until,
         schemas=list(schema),

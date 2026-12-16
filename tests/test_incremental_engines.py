@@ -84,6 +84,113 @@ class TestNonTableState:
             _increment_base(inc)
 
 
+class TestChainUpto:
+    def _chain(self, tmp_path, ext="dump"):
+        base = _write_at(tmp_path / f"app_20260101_000000.{ext}", 100)
+        incs = [_write_at(tmp_path / f"app_20260102_00000{i}_inc.{ext}", 200 + i) for i in range(3)]
+        return base, incs
+
+    def test_stops_at_the_chosen_increment(self, tmp_path):
+        base, incs = self._chain(tmp_path)
+        chain = incremental_chain(tmp_path, base, upto=incs[1].name)
+        assert [p.name for p in chain] == [incs[0].name, incs[1].name]
+
+    def test_accepts_a_path(self, tmp_path):
+        base, incs = self._chain(tmp_path)
+        assert incremental_chain(tmp_path, base, upto=incs[0]) == [incs[0]]
+
+    def test_differential_applies_just_the_chosen_one(self, tmp_path):
+        base, incs = self._chain(tmp_path, "bak")
+        chain = incremental_chain(tmp_path, base, kind="differential", upto=incs[1].name)
+        assert chain == [incs[1]]
+
+    def test_an_increment_outside_the_chain_is_refused(self, tmp_path):
+        base, _ = self._chain(tmp_path)
+        with pytest.raises(ValueError, match="not an increment"):
+            incremental_chain(tmp_path, base, upto="other_inc.dump")
+
+    def test_picking_an_increment_restores_up_to_it(self, tmp_path):
+        from fuelrod_backup.restore import _is_increment, _resolve_chain
+
+        base, incs = self._chain(tmp_path)
+        adapter = MagicMock(supports_incremental=True, incremental_kind="tables")
+        picked = _is_increment(incs[1])
+        assert picked == incs[1] and _is_increment(base) is None
+        assert _resolve_chain(base, False, adapter, picked.name) == incs[:2]
+
+    def test_bad_upto_stops_the_restore(self, tmp_path):
+        from fuelrod_backup.restore import _resolve_chain
+
+        base, _ = self._chain(tmp_path)
+        adapter = MagicMock(supports_incremental=True, incremental_kind="tables")
+        with pytest.raises(SystemExit):
+            _resolve_chain(base, True, adapter, "nope_inc.dump")
+
+
+class TestSingleIncrement:
+    def _adapter(self, kind="tables", exists=True):
+        return MagicMock(supports_incremental=True, incremental_kind=kind, supports_toc=True,
+                         db_exists=MagicMock(return_value=exists))
+
+    def test_a_full_backup_is_not_an_increment(self, tmp_path):
+        from fuelrod_backup.restore import _check_single_increment
+
+        with pytest.raises(SystemExit):
+            _check_single_increment(self._adapter(), _write(tmp_path / "app_20260101_000000.dump"))
+
+    def test_a_differential_cannot_be_restored_alone(self, tmp_path):
+        from fuelrod_backup.restore import _check_single_increment
+
+        with pytest.raises(SystemExit):
+            _check_single_increment(self._adapter("differential"), _write(tmp_path / "app_1_inc.bak"))
+
+    def test_an_increment_passes_and_needs_an_existing_target(self, tmp_path):
+        from fuelrod_backup.restore import _check_single_increment, _require_existing_target
+
+        _check_single_increment(self._adapter(), _write(tmp_path / "app_1_inc.dump"))
+        _require_existing_target(self._adapter(exists=True), "app")
+        with pytest.raises(SystemExit):
+            _require_existing_target(self._adapter(exists=False), "app")
+
+    def test_postgres_applies_only_the_increment(self, tmp_path, monkeypatch):
+        from fuelrod_backup import restore
+        from fuelrod_backup.restore import RestorePlan
+
+        inc = _write(tmp_path / "app_1_inc.dump")
+        adapter = self._adapter()
+        adapter.read_toc.return_value = ""
+        adapter.detach_tables.return_value = []
+        calls = []
+        monkeypatch.setattr(restore, "_execute_pg_restore_v2", lambda f, db, args, cfg: calls.append(f))
+        monkeypatch.setattr(restore, "_guard_target", lambda *a, **k: None)
+        monkeypatch.setattr(restore, "_notify_finished", lambda *a, **k: None)
+        monkeypatch.setattr(restore, "_decrypt_for_restore", lambda p, cfg: p)
+
+        restore._perform_restore(Config(), adapter, inc, "app", RestorePlan(), increment_only=True,
+                                 interactive=False)
+
+        assert calls == [inc]  # no base pg_restore, no schema work, no drop
+        adapter.ensure_schemas.assert_not_called()
+        adapter.detach_tables.assert_called_once()
+        adapter.reattach_tables.assert_called_once()
+
+    def test_mariadb_replays_the_increment_alone(self, tmp_path, monkeypatch):
+        from fuelrod_backup import restore
+        from fuelrod_backup.restore import RestorePlan
+
+        inc = _write(tmp_path / "app_1_inc.sql")
+        adapter = self._adapter("binlog")
+        adapter.supports_toc = False
+        monkeypatch.setattr(restore, "_guard_target", lambda *a, **k: None)
+        monkeypatch.setattr(restore, "_notify_finished", lambda *a, **k: None)
+
+        restore._perform_restore(Config(), adapter, inc, "app", RestorePlan(), increment_only=True,
+                                 interactive=False)
+
+        adapter.restore_db.assert_called_once()
+        adapter.restore_chain.assert_not_called()
+
+
 class TestDifferentialChain:
     def test_only_the_newest_differential_applies(self, tmp_path):
         base = _write_at(tmp_path / "app_20260101_000000.bak", 100)
@@ -819,9 +926,122 @@ class TestPurge:
         assert run(cli_mod.app, ["purge", "--older-than", "10", "-c", str(cfg_file)]).exit_code == 2  # no --yes
         dry = run(cli_mod.app, ["purge", "--older-than", "10", "--dry-run", "-c", str(cfg_file)])
         assert dry.exit_code == 0 and list((tmp_path / "postgres" / "app").glob("*.dump"))
+        assert f"Purging local backups in {tmp_path}" in dry.output  # the location is named up front
+        assert f"would be deleted from {tmp_path}" in dry.output
         done = run(cli_mod.app, ["purge", "--older-than", "10", "--yes", "-c", str(cfg_file)])
         assert done.exit_code == 0, done.output
+        assert f"from {tmp_path}" in done.output
         assert not list((tmp_path / "postgres").glob("**/*.dump"))
+
+    def test_empty_folders_are_purged_too_even_when_no_backup_is_due(self, tmp_path):
+        from typer.testing import CliRunner
+
+        import fuelrod_backup.cli as cli_mod
+
+        for rel in ("postgres/gone", "postgres/old/2026-01-01", "n8n/n8n/2026-12-01"):
+            (tmp_path / rel).mkdir(parents=True)
+        keep = tmp_path / "postgres" / "app"
+        keep.mkdir()
+        (keep / "app_1.dump").write_bytes(b"x")
+        cfg_file = tmp_path / ".backup"
+        cfg_file.write_text(f"BASE_DIR={tmp_path.as_posix()}\nDB_TYPE=postgres\n", encoding="utf-8")
+        run = CliRunner().invoke
+        dry = run(cli_mod.app, ["purge", "--older-than", "3650", "--dry-run", "-c", str(cfg_file)])
+        assert dry.exit_code == 0 and "6 empty folder(s)" in dry.output and (tmp_path / "postgres" / "gone").is_dir()
+        done = run(cli_mod.app, ["purge", "--older-than", "3650", "-c", str(cfg_file)])  # nothing is old: no --yes
+        assert done.exit_code == 0, done.output
+        assert "removed 6 empty folder(s)" in done.output
+        assert not (tmp_path / "postgres" / "gone").exists() and not (tmp_path / "n8n").exists()
+        assert (keep / "app_1.dump").is_file()
+
+    def test_empty_folder_purge_respects_the_engine_and_database_scope(self, tmp_path):
+        from typer.testing import CliRunner
+
+        import fuelrod_backup.cli as cli_mod
+
+        (tmp_path / "postgres" / "a").mkdir(parents=True)
+        (tmp_path / "postgres" / "b").mkdir()
+        (tmp_path / "mariadb" / "a").mkdir(parents=True)
+        cfg_file = tmp_path / ".backup"
+        cfg_file.write_text(f"BASE_DIR={tmp_path.as_posix()}\nDB_TYPE=postgres\n", encoding="utf-8")
+        done = CliRunner().invoke(cli_mod.app, ["purge", "--all", "-d", "a", "-c", str(cfg_file)])
+        assert done.exit_code == 0, done.output
+        assert not (tmp_path / "postgres" / "a").exists() and not (tmp_path / "mariadb" / "a").exists()
+        assert (tmp_path / "postgres" / "b").is_dir()
+
+    def test_manifests_whose_dump_is_gone_are_purged_and_live_ones_stay(self, tmp_path):
+        from typer.testing import CliRunner
+
+        import fuelrod_backup.cli as cli_mod
+
+        self._entries(tmp_path, [1])  # app_20261201_000000.dump, recent
+        folder = tmp_path / "postgres" / "app"
+        (folder / "manifest_20261201_000000.txt").write_text("live", encoding="utf-8")
+        (folder / "manifest_20200101_000000.txt").write_text("orphan", encoding="utf-8")
+        cfg_file = tmp_path / ".backup"
+        cfg_file.write_text(f"BASE_DIR={tmp_path.as_posix()}\nDB_TYPE=postgres\n", encoding="utf-8")
+        run = CliRunner().invoke
+        dry = run(cli_mod.app, ["purge", "--older-than", "3650", "--dry-run", "-c", str(cfg_file)])
+        assert "1 orphaned manifest file(s)" in dry.output and (folder / "manifest_20200101_000000.txt").exists()
+        done = run(cli_mod.app, ["purge", "--older-than", "3650", "-c", str(cfg_file)])
+        assert done.exit_code == 0, done.output
+        assert not (folder / "manifest_20200101_000000.txt").exists()
+        assert (folder / "manifest_20261201_000000.txt").exists() and list(folder.glob("*.dump"))
+
+    def test_a_purged_dump_takes_its_manifest_and_stray_ones_along(self, tmp_path):
+        from typer.testing import CliRunner
+
+        import fuelrod_backup.cli as cli_mod
+
+        self._entries(tmp_path, [50])
+        folder = tmp_path / "postgres" / "app"
+        (folder / "manifest_20261201_000000.txt").write_text("mine", encoding="utf-8")
+        (folder / "manifest_20190101_000000.txt").write_text("stray", encoding="utf-8")
+        cfg_file = tmp_path / ".backup"
+        cfg_file.write_text(f"BASE_DIR={tmp_path.as_posix()}\nDB_TYPE=postgres\n", encoding="utf-8")
+        done = CliRunner().invoke(cli_mod.app, ["purge", "--older-than", "10", "--yes", "-c", str(cfg_file)])
+        assert done.exit_code == 0, done.output
+        assert "orphaned manifest file(s)" in done.output
+        assert not folder.exists()  # dump, both manifests and the now-empty folder are gone
+
+    def test_dir_chooses_which_location_is_purged(self, tmp_path, monkeypatch):
+        from typer.testing import CliRunner
+
+        import fuelrod_backup.cli as cli_mod
+
+        main, other, third = tmp_path / "main", tmp_path / "other", tmp_path / "third"
+        for root in (main, other, third):
+            self._entries(root, [50])
+        cfg_file = tmp_path / ".backup"
+        cfg_file.write_text(f"BASE_DIR={main.as_posix()}\nDB_TYPE=postgres\n", encoding="utf-8")
+        run = CliRunner().invoke
+        one = run(cli_mod.app, ["purge", "--all", "--dir", str(other), "--yes", "-c", str(cfg_file)])
+        assert one.exit_code == 0, one.output
+        assert f"Purging local backups in {other}" in one.output
+        assert not list(other.glob("**/*.dump")) and list(main.glob("**/*.dump")) and list(third.glob("**/*.dump"))
+        from fuelrod_backup.commands import maintenance
+
+        emitted: list[dict] = []
+        monkeypatch.setattr(maintenance, "_enable_json", lambda _flag: None)  # --json would null the shared consoles
+        monkeypatch.setattr(maintenance, "json_enabled", lambda: True)
+        monkeypatch.setattr(maintenance, "emit", emitted.append)
+        args = ["purge", "--all", "-D", str(main), "-D", str(third), "--yes", "-c", str(cfg_file)]
+        two = run(cli_mod.app, args)
+        assert two.exit_code == 0, two.output
+        assert len(emitted) == 1 and emitted[0]["command"] == "purge"
+        assert [p["base_dir"] for p in emitted[0]["locations"]] == [str(main), str(third)]
+        assert not list(main.glob("**/*.dump")) and not list(third.glob("**/*.dump"))
+
+    def test_a_missing_location_is_refused(self, tmp_path):
+        from typer.testing import CliRunner
+
+        import fuelrod_backup.cli as cli_mod
+
+        cfg_file = tmp_path / ".backup"
+        cfg_file.write_text(f"BASE_DIR={tmp_path.as_posix()}\nDB_TYPE=postgres\n", encoding="utf-8")
+        args = ["purge", "--all", "--dir", str(tmp_path / "nope"), "-y", "-c", str(cfg_file)]
+        bad = CliRunner().invoke(cli_mod.app, args)
+        assert bad.exit_code == 1 and "not found" in bad.output
 
     def test_incremental_databases_are_skipped_entirely(self, tmp_path):
         from fuelrod_backup.purge import build_plan

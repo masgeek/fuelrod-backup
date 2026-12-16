@@ -239,6 +239,11 @@ overlapping a backup.
 - `--no-owner` — restore with `--no-owner --no-privileges`
 - `--dry-run` — print the plan and exit without changing anything
 - `--incremental-chain` — after restoring the chosen base, apply every newer `_inc` dump in order
+- `--incremental-upto FILE` — apply the chain only up to that increment (a point-in-time restore); implies `--incremental-chain`.
+  Passing an `_inc` file as `--file` does the same. Interactive restore asks which increment to stop at
+- `--incremental-only` — restore just the increment named by `--file`, on its own, onto the **existing** target database (no base,
+  no earlier increments, nothing dropped). PostgreSQL replaces the tables it holds; MariaDB replays its binlog SQL. Not
+  available for SQL Server, whose differentials need their base. Interactively, picking an `_inc` file offers this choice
 - `--force` — restore even if the target database has active connections
 - `--safety-dump` — dump the existing target database before overwriting it
 - `--yes, -y` — required to actually execute a non-interactive restore
@@ -372,7 +377,7 @@ off the list has its old chain released so it ages out normally. `fuelrod-backup
 lists the databases on the server and keeps the JSON list in your config file for you.
 
 The first run always writes a full base. Later runs write an increment, or nothing at all when the
-engine reports no changes. Restore with `--incremental-chain`:
+engine reports no changes. Restore with `--incremental-chain` (or `--incremental-upto <increment>` to stop earlier):
 
 ```bash
 fuelrod-backup restore -n -p fuelrod -d app --file app_20260101_000000.dump     --incremental-chain --target-db app --yes
@@ -593,6 +598,14 @@ with `--json` or without a terminal, and `--dry-run` only previews. Deleting is 
 never synced, so check `list` first. Remote copies are not touched; limit those with `quota` or `sync --days`.
 Manifests are removed with their backups, and `manifest.json` is refreshed.
 
+Every run names the folder it is purging. Besides the backups it also removes the leftovers in scope: `manifest_*.txt`
+files whose dump is already gone, and empty folders (a database folder with nothing in it, dated n8n folders, an
+engine folder once empty). That housekeeping runs even when no backup is due, needs no confirmation and is listed in
+`--dry-run`. `--dir PATH` (`-D`, repeatable) purges other backup folders instead of `BASE_DIR`; on a terminal with
+`RESTORE_DIRS` set (and no `--dir` or `--yes`) it asks which of those folders to purge. Folders are never created and
+rclone remotes are skipped. With `--json` and several folders the payload has a `locations` list, one entry per folder.
+
+- `--dir, -D PATH` — backup folder to purge (repeatable; default `BASE_DIR`)
 - `--include-incremental` — also purge databases that use incremental backups
 - `--config, -c PATH`, `--json`
 
@@ -786,7 +799,7 @@ folder (`pull-history.json`). So if `push` (or you) removes the local copy, the 
 - `PULL_REMOTE` (config) — the remote to pull from by default, so a plain `pull` works (cron-friendly). Order:
   `--remote`, then `PULL_REMOTE`, then `REMOTE` / `S3_*`. `PUSH_REMOTE` is the same for `sync` / `push`.
 - `init pull` / `init push` — pick one of your configured rclone remotes (`rclone listremotes`), enter the path
-  inside it, and optionally test the connection. They write `PULL_REMOTE` / `PUSH_REMOTE` to your config file,
+  inside it, and optionally test the connection (`init pull` also accepts a local or network folder). They write `PULL_REMOTE` / `PUSH_REMOTE` to your config file,
   and `init` offers to run them at the end.
 - `--rclone PATH` / `RCLONE_CMD` (config) — rclone executable to use when it is not on `PATH`, e.g. `D:/tools/rclone.exe`.
 - `--dest PATH` — local destination (default: `BASE_DIR`)
@@ -880,6 +893,19 @@ providers, caps the upload at **2 MB/s** with 10 API calls per second. On a fast
 reason a push is slow: set `PUSH_BWLIMIT=0` (or `--bwlimit 0`) for unlimited, or a figure such as `10M`. Also
 `PUSH_TRANSFERS` / `--transfers` (files at once, 4), `PUSH_STREAMS` (connections per large file, 4; S3 multipart) and
 `PUSH_TPSLIMIT` (keep it low for Google Drive). `init push` asks for all of these.
+
+**Stopping before a provider does.** `PUSH_MAX_TRANSFER=20G` (or `push --max-transfer 20G`, `0` = no cap) ends a push
+once that much data has gone up: rclone does not start a file that would not fit, the files that arrived are recorded
+as pushed, and the rest go on the next push (exit 0, with a warning). Every push to a remote also passes
+`--drive-stop-on-upload-limit`, so Google Drive's daily upload limit ends the push at once (exit 1) instead of
+retrying into an account flag; the files that arrived are still recorded and nothing unconfirmed is deleted locally.
+
+**Folders managed by Google Drive for Desktop or OneDrive.** Right after a write they report a rounded-up size (a
+9,733-byte manifest shows as 10,240), which rclone reports as `corrupted on transfer: sizes differ`. With
+`LOCAL_IGNORE_SIZE=auto` (the default) copies to or from a plain folder skip the size comparison on Windows and macOS,
+where those clients exist, and keep it on Linux; set `true` or `false` to force either (a FUSE mount on Linux can need
+`true`). rclone still compares hashes where both sides can give one. For a pull from such a folder, mark it "Available
+offline" so files are not downloaded from Google on first read.
 
 ## Manifest
 

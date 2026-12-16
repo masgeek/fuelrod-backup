@@ -360,6 +360,44 @@ def _collect_push_destinations(q, existing_raw: dict[str, str], names: list[str]
     return {"PUSH_REMOTE": "|".join(dests)} if dests else {}
 
 
+def _collect_pull_source(q, existing_raw: dict[str, str], names: list[str]) -> dict[str, str]:
+    """Collect PULL_REMOTE: an rclone remote (S3, SFTP, ...) or a local / network folder that holds the backups."""
+    from ..storage import parse_remote
+
+    current = existing_raw.get("PULL_REMOTE", "").strip()
+    pick = ""
+    if names:
+        choices = [q.Choice(f"{n}:  (rclone remote)", value=n) for n in names]
+        choices.append(q.Choice("A local or network folder", value=""))
+        default = current.partition(":")[0] if current.partition(":")[0] in names else names[0]
+        pick = q.select("Pull from", choices=choices, default=default).ask()
+        if pick is None:
+            return {}
+    if pick:
+        return _init_rclone_target(
+            q, existing_raw, "PULL", names, "Path inside the remote (blank = remote root)",
+            must_exist=True, preselected=pick,
+        )
+
+    if not names:
+        console.print(
+            "  [yellow]No rclone remotes found.[/] Enter a folder, or a remote as name:path "
+            "(create one with [bold]rclone config[/])."
+        )
+    spec = (q.text(
+        "Folder (e.g. D:/archive/db-backup) or rclone name:path, blank to cancel", default=current,
+    ).ask() or "").strip().strip('"')
+    if not spec:
+        return {}
+    if parse_remote(spec).provider == "local":
+        folder = Path(spec).expanduser()
+        if not folder.is_dir():
+            console.print(f"  [yellow]Note:[/] {folder} does not exist right now; pull needs it to exist.")
+            if not q.confirm("Save it anyway?", default=False).ask():
+                return {}
+    return {"PULL_REMOTE": spec}
+
+
 def _save_remote_target(q, output: Path, prefix: str) -> None:
     from ..config import _parse_env_file
     from ..storage import list_remotes, rclone_available
@@ -367,7 +405,7 @@ def _save_remote_target(q, output: Path, prefix: str) -> None:
     pull = prefix == "PULL"
     existing_raw = _parse_env_file(output) if output.is_file() else {}
     title = (
-        "Pull source (download backups from an rclone remote)" if pull
+        "Pull source (download backups from an rclone remote or a folder)" if pull
         else "Push target (upload backups to an rclone remote)"
     )
     console.print()
@@ -380,23 +418,10 @@ def _save_remote_target(q, output: Path, prefix: str) -> None:
         except SystemExit:  # list_remotes exits when rclone cannot list remotes
             names = []
 
-    if not pull:
-        keys = _collect_push_destinations(q, existing_raw, names)
-    elif names:
-        keys = _init_rclone_target(
-            q, existing_raw, prefix, names,
-            "Path inside the remote (blank = remote root)" if pull
-            else "Path inside the remote to upload into (blank = remote root)",
-            must_exist=pull,
-        )
+    if pull:
+        keys = _collect_pull_source(q, existing_raw, names)
     else:
-        console.print(
-            "  [yellow]No rclone remotes found.[/] Create one with [bold]rclone config[/], then run this again."
-        )
-        spec = (q.text(
-            "rclone remote spec (name:path), blank to cancel", default=existing_raw.get(f"{prefix}_REMOTE", ""),
-        ).ask() or "").strip()
-        keys = {f"{prefix}_REMOTE": spec} if spec else {}
+        keys = _collect_push_destinations(q, existing_raw, names)
 
     label = "Pull source" if pull else "Push target"
     if not keys:

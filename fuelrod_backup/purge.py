@@ -16,6 +16,7 @@ class PurgePlan:
     doomed: list[CatalogEntry] = field(default_factory=list)
     protected: list[CatalogEntry] = field(default_factory=list)  # live incremental chains, kept unless --all
     skipped: list[tuple[str, str]] = field(default_factory=list)  # (engine, database) using incremental backups
+    orphan_manifests: list[Path] = field(default_factory=list)  # manifest_*.txt whose dump is already gone
 
     @property
     def total_bytes(self) -> int:
@@ -64,6 +65,38 @@ def build_plan(
     return plan
 
 
+def find_orphan_manifests(
+    base_dir: Path,
+    entries: list[CatalogEntry],
+    plan: PurgePlan,
+    *,
+    engines: set[str] | None = None,
+    databases: set[str] | None = None,
+    skip_databases: set[tuple[str, str]] | None = None,
+) -> list[Path]:
+    """
+    ``manifest_<stamp>.txt`` files in a database folder whose dump no longer exists (or is about to go).
+
+    A dump's own manifest is removed with it by :func:`delete_plan`; this finds the ones left behind by earlier
+    deletions. Databases in *skip_databases* are left alone, like their dumps.
+    """
+    skip_databases = skip_databases or set()
+    doomed = {e.file for e in plan.doomed}
+    live = {(e.engine, e.database, _stamp(Path(e.file))) for e in entries if e.file not in doomed}
+    going = {(e.engine, e.database, _stamp(Path(e.file))) for e in entries if e.file in doomed}
+    orphans = []
+    for manifest in sorted(base_dir.glob("*/*/manifest_*.txt")):
+        engine, database = manifest.parent.parent.name, manifest.parent.name
+        if (engines and engine not in engines) or (databases and database not in databases):
+            continue
+        if (engine, database) in skip_databases:
+            continue
+        key = (engine, database, manifest.name[len("manifest_"):-len(".txt")])
+        if key not in live and key not in going:
+            orphans.append(manifest)
+    return orphans
+
+
 def incremental_databases(base_dir: Path, configs: list) -> set[tuple[str, str]]:
     """
     ``(engine, database)`` pairs that are backed up incrementally: they hold an incremental state file, or
@@ -99,6 +132,12 @@ def delete_plan(plan: PurgePlan, base_dir: Path, *, everything: bool) -> list[Pa
                 removed.append(f)
             except FileNotFoundError:
                 pass
+    for manifest in plan.orphan_manifests:
+        try:
+            manifest.unlink()
+            removed.append(manifest)
+        except FileNotFoundError:
+            pass
     if everything:
         for state in base_dir.rglob(_STATE_FILE):
             state.unlink(missing_ok=True)

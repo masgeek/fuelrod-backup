@@ -109,6 +109,8 @@ fails when it is out of date; regenerate it with `python -m fuelrod_backup.setti
 | `PUSH_BWLIMIT` | `2M` | Upload bandwidth cap, e.g. 2M or 10M (rclone syntax); 0 or off = unlimited. The 2M default is the main reason a push is slow on a fast link | `init --section push` |
 | `PUSH_TPSLIMIT` | `10` | Remote API calls per second (0 = unlimited); a low value keeps providers such as Google Drive from flagging the account | `init --section push` |
 | `PUSH_TRANSFERS` | `4` | Files uploaded in parallel | `init --section push` |
+| `LOCAL_IGNORE_SIZE` | `auto` | Skip rclone's size check when copying to or from a plain folder. auto = on for Windows and macOS, where Google Drive for Desktop / OneDrive report a rounded-up size after a write and rclone calls it 'corrupted on transfer'; off on Linux | `init --section push` |
+| `PUSH_MAX_TRANSFER` | — | Most data one push uploads, e.g. 20G (blank = no cap). The push stops cleanly at the cap and the rest goes next time; keeps a push under Google Drive's daily upload limit | `init --section push` |
 | `PUSH_STREAMS` | `4` | Connections used to upload one large file (S3 multipart concurrency); raise it on a fast link | `init --section push` |
 | `PUSH_SKIP_UPLOADED` | `true` | Skip files the push ledger (.pushed.json) says already reached this destination with the same size; `push --force` sends everything again | `init --section push` |
 | `PUSH_SKIP_EXISTING` | `true` | Skip files whose name already exists at the destination, whatever their date or size (dump names are unique, so this stops re-uploads when a remote does not keep modification times) | `init --section push` |
@@ -141,7 +143,7 @@ fails when it is out of date; regenerate it with `python -m fuelrod_backup.setti
 <!-- settings:end -->
 
 Value conventions: booleans are `true`/`false`; lists are `|` separated (`PULL_EXCLUDE`, `PUSH_REMOTE`) or space
-separated (`N8N_SERVICES`); `PUSH_REMOTE` / `PULL_REMOTE` accept rclone remotes (`name:path`) or, for push, local
+separated (`N8N_SERVICES`); `PUSH_REMOTE` / `PULL_REMOTE` accept rclone remotes (`name:path`) or local
 folders (`D:/OneDrive/Backups`).
 
 ## Engine-specific Variables

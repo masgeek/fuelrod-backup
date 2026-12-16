@@ -127,10 +127,12 @@ kind-aware: `differential` chains resolve to the newest increment only.
    - **PostgreSQL** — TOC analysis (`pg_restore -l`); optional schema/table/role filtering; `pg_restore`.
    - **MariaDB** — pipe `.sql` (or decompress `.sql.gz` / `.zip`) through the MySQL client.
    - **MSSQL** — T-SQL `RESTORE DATABASE` via pymssql; copies `.bak` into container with `docker cp` if needed.
-4. Apply an incremental chain when requested: `restore._resolve_chain()` lists the `_inc` artifacts
+4. Apply an incremental chain when requested (`--incremental-chain`, `--incremental-upto FILE`, picking an `_inc` file, or the interactive "restore to which point?" prompt, `restore._ask_chain()`): `restore._resolve_chain()` lists the `_inc` artifacts
    newer than the base (for `differential`, only the newest). `adapter.restore_chain()` restores the
    base and layers the increments — PostgreSQL via `pg_restore`, MSSQL with
    `NORECOVERY` → `RECOVERY`, MariaDB by replaying the captured binlog SQL.
+   `--incremental-only` skips the base: `_perform_restore(increment_only=True)` applies one increment onto an existing
+   target (PostgreSQL via detach/`pg_restore`/reattach, MariaDB via `restore_db`); MSSQL refuses.
 5. Print restore summary and post-restore stats (PostgreSQL).
 
 `restore.py` also exposes a non-interactive path (`run_restore(interactive=False)`, CLI `-n`) for

@@ -32,6 +32,8 @@ CONNECTION_TIMEOUT=30
 # and PUSH_STREAMS connections carry each large file (S3 multipart).
 # PUSH_BWLIMIT=0
 # PUSH_TPSLIMIT=10
+# LOCAL_IGNORE_SIZE=auto   # auto (on for Windows/macOS) | true | false: skip the size check for plain folders
+# PUSH_MAX_TRANSFER=20G   # most data one push uploads (blank = no cap); the rest goes on the next push
 # PUSH_TRANSFERS=4
 # PUSH_STREAMS=8
 

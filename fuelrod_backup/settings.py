@@ -256,6 +256,13 @@ SETTINGS: tuple[Setting, ...] = (
       "Remote API calls per second (0 = unlimited); a low value keeps providers such as Google Drive from "
       "flagging the account", minimum=0, maximum=1000),
     S("PUSH_TRANSFERS", "push", "int", "4", "Files uploaded in parallel", minimum=1, maximum=64),
+    S("LOCAL_IGNORE_SIZE", "push", "choice", "auto",
+      "Skip rclone's size check when copying to or from a plain folder. auto = on for Windows and macOS, where "
+      "Google Drive for Desktop / OneDrive report a rounded-up size after a write and rclone calls it "
+      "'corrupted on transfer'; off on Linux", ("auto", "true", "false")),
+    S("PUSH_MAX_TRANSFER", "push", "size", "",
+      "Most data one push uploads, e.g. 20G (blank = no cap). The push stops cleanly at the cap and the rest "
+      "goes next time; keeps a push under Google Drive's daily upload limit", validate=_check_size),
     S("PUSH_STREAMS", "push", "int", "4",
       "Connections used to upload one large file (S3 multipart concurrency); raise it on a fast link",
       minimum=1, maximum=64),
