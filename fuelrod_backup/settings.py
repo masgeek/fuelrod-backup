@@ -256,6 +256,9 @@ SETTINGS: tuple[Setting, ...] = (
       "Remote API calls per second (0 = unlimited); a low value keeps providers such as Google Drive from "
       "flagging the account", minimum=0, maximum=1000),
     S("PUSH_TRANSFERS", "push", "int", "4", "Files uploaded in parallel", minimum=1, maximum=64),
+    S("PUSH_MAX_TRANSFER", "push", "size", "",
+      "Most data one push uploads, e.g. 20G (blank = no cap). The push stops cleanly at the cap and the rest "
+      "goes next time; keeps a push under Google Drive's daily upload limit", validate=_check_size),
     S("PUSH_STREAMS", "push", "int", "4",
       "Connections used to upload one large file (S3 multipart concurrency); raise it on a fast link",
       minimum=1, maximum=64),

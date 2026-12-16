@@ -64,6 +64,7 @@ class Config:
     size_warn_ratio: float = 0.5   # SIZE_WARN_RATIO — warn when a dump is < ratio x previous (0 = off)
     rclone_cmd: str = "rclone"     # RCLONE_CMD — rclone executable (name or full path, e.g. D:/tools/rclone.exe)
     # Push/pull defaults: a configured rclone remote
+    push_max_transfer: str = ""    # PUSH_MAX_TRANSFER — most data one push sends, e.g. 20G ("" = no cap)
     push_quota: str = ""           # PUSH_QUOTA — size limit for the remote backup path, e.g. 50G ("" = off)
     push_quota_target: int = 90    # PUSH_QUOTA_TARGET — prune down to this percent of the quota
     push_quota_keep: int = 1       # PUSH_QUOTA_KEEP — newest backups per database that are never pruned
@@ -417,6 +418,9 @@ def _load_pull(cfg: Config, get) -> None:
     cfg.push_skip_uploaded = get("PUSH_SKIP_UPLOADED", "true").strip().lower() not in ("false", "0", "no", "off")
     cfg.push_skip_existing = get("PUSH_SKIP_EXISTING", "true").strip().lower() not in ("false", "0", "no", "off")
     cfg.push_quota = get("PUSH_QUOTA", "").strip()
+    cfg.push_max_transfer = get("PUSH_MAX_TRANSFER", "").strip()
+    if cfg.push_max_transfer.lower() in ("0", "off", "none"):
+        cfg.push_max_transfer = ""
     try:
         cfg.push_quota_target = min(100, max(1, int(get("PUSH_QUOTA_TARGET", "90"))))
     except ValueError:

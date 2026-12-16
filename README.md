@@ -886,6 +886,12 @@ reason a push is slow: set `PUSH_BWLIMIT=0` (or `--bwlimit 0`) for unlimited, or
 `PUSH_TRANSFERS` / `--transfers` (files at once, 4), `PUSH_STREAMS` (connections per large file, 4; S3 multipart) and
 `PUSH_TPSLIMIT` (keep it low for Google Drive). `init push` asks for all of these.
 
+**Stopping before a provider does.** `PUSH_MAX_TRANSFER=20G` (or `push --max-transfer 20G`, `0` = no cap) ends a push
+once that much data has gone up: rclone does not start a file that would not fit, the files that arrived are recorded
+as pushed, and the rest go on the next push (exit 0, with a warning). Every push to a remote also passes
+`--drive-stop-on-upload-limit`, so Google Drive's daily upload limit ends the push at once (exit 1) instead of
+retrying into an account flag; the files that arrived are still recorded and nothing unconfirmed is deleted locally.
+
 ## Manifest
 
 A **global index of every backup** is kept at the root of the backup folder: `BASE_DIR/manifest.json`. It lists every
