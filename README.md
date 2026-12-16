@@ -831,8 +831,8 @@ folder (`pull-history.json`). So if `push` (or you) removes the local copy, the 
 - `--ignore-history` — also fetch files that were pulled before but are no longer in the local folder
 - `--delete-remote` / `--no-delete-remote` — after pulling, **delete the files on the server** that are verified to be in
   the local folder with the same size (default `PULL_DELETE_REMOTE`, false). Never touches a file whose download failed
-  or that is missing locally, and keeps the database folders themselves. Needs `--yes` (or a prompt in a terminal);
-  `--dry-run` previews it
+  or that is missing locally, and keeps the database folders themselves. Needs `--yes` (or a prompt in a terminal;
+  answering No just skips the deletion and the pull carries on, Ctrl-C aborts); `--dry-run` previews it
 - `--keep-remote N` — with `--delete-remote`, leave the newest N backups of each database on the server (default
   `PULL_KEEP_REMOTE`, 0)
 - `--verify` — with `--delete-remote`, also compare checksums (`rclone check`) before deleting

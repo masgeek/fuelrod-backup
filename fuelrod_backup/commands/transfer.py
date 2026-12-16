@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import sys
 from pathlib import Path
 from typing import Annotated
 
@@ -175,16 +174,21 @@ def pull_cmd(
         use_rclone(rclone)
     set_verbose(verbose)
     deleting = cfg.pull_delete_remote if delete_remote is None else delete_remote
-    if deleting and not dry_run and not yes and not json_enabled() and sys.stdin.isatty():
+    if deleting and not dry_run and not yes and not json_enabled() and _interactive_pull():
         from .. import prompt as q
 
         console.print(
             "[bold yellow]--delete-remote removes files on the server[/] once they are verified in the local folder."
         )
-        yes = bool(q.confirm("Delete the pulled files on the server?", default=False).ask())
-        if not yes:
+        answer = q.confirm("Delete the pulled files on the server?", default=False).ask()
+        if answer is None:  # Ctrl-C / Esc: the operator abandoned the whole command
             console.print("[yellow]Aborted.[/]")
             raise typer.Exit(code=EXIT_ABORTED)
+        if answer:
+            yes = True
+        else:  # "No" only declines the deletion — the pull itself carries on and keeps the server files
+            console.print("[dim]Keeping the files on the server; pulling only.[/]")
+            deleting = delete_remote = False
     asked = dest is None
     if asked and not dry_run and _interactive_pull():
         dest = _choose_pull_dest(cfg)
