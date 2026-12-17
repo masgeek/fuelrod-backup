@@ -55,6 +55,15 @@ fuelrod-backup restore -n -p fuelrod -d app --file app_20260101_000000.dump     
 - The base of a chain is never pruned by `KEEP_DAYS`. A chain holds at most `INCREMENTAL_KEEP` increments: no
   engine can drop a middle one (each holds only what changed since the run before it, or must be applied in
   sequence), so reaching the limit starts a new full base, and the old chain is removed once the new base exists.
+- **Weekly full dump (`INCREMENTAL_FULL_DAY`).** Set a weekday (`sunday`) and the first backup on or after it is a
+  full dump; every other day is an increment. A missed day only delays the full dump to the next run, and
+  `INCREMENTAL_KEEP` is then ignored. `none` (the default) keeps the length rule above. A database with no changes
+  still skips, so an idle week starts no new chain.
+- **Several chains (`INCREMENTAL_KEEP_CHAINS`).** The default of `1` deletes the previous chain's increments when a
+  new full dump lands. With `2`–`4` the newest N chains (a full dump plus its increments) stay restorable and
+  `KEEP_DAYS` / `KEEP_LAST` / `RETENTION` / `purge` leave them alone; the chain beyond N is deleted whole, with its
+  manifest, even if it was never pushed. Restoring an older full dump applies only the increments taken before the
+  next full dump. A weekly full dump with `INCREMENTAL_KEEP_CHAINS=4` keeps about four weeks.
 - If a chain cannot be extended — MSSQL reports a newer full backup than the recorded base LSN, or
   MariaDB binary logs were purged — the run automatically falls back to a fresh full dump.
 - Pointing restore at an `_inc` artifact resolves the chain's base from the sidecar and applies the
@@ -139,7 +148,7 @@ are hidden in the interactive picker. `backup --db NAME` overrides the configure
 ## `init incremental`
 
 Configure incremental backups without the full `init` wizard: turn `INCREMENTAL` on or off, set
-`INCREMENTAL_KEEP`, then tick, **per engine**, which databases use incremental backups. Each engine's databases are
+`INCREMENTAL_KEEP`, `INCREMENTAL_FULL_DAY` and `INCREMENTAL_KEEP_CHAINS`, then tick, **per engine**, which databases use incremental backups. Each engine's databases are
 listed from its own server (typed by hand when it is unreachable) and stored as a JSON list in `PG_` / `MY_` /
 `MS_INCREMENTAL_DATABASES` (plain `INCREMENTAL_DATABASES` is the shorthand for the `DB_TYPE` engine). Existing keys are
 merged, never rewritten.
