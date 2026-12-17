@@ -134,7 +134,7 @@ def purge_cmd(
         entries = collect(str(base), list(engine) or None, list(database) or None)
         plan = build_plan(
             entries, older_than_days=older_than, keep_last=keep_last, everything=everything,
-            chain_files=_active_chain_files(base), skip_databases=skip,
+            chain_files=_active_chain_files(base, cfg.incremental_keep_chains), skip_databases=skip,
         )
         plan.orphan_manifests = find_orphan_manifests(
             base, entries, plan, engines=set(engine), databases=set(database), skip_databases=skip,
