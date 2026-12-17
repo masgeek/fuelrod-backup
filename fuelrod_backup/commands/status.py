@@ -9,13 +9,14 @@ import typer
 
 from ..config import load_config
 from ..engine_select import load_config_choosing_engine as _choose_cfg
-from ..notify import EXIT_FAILURE
+from ..notify import EXIT_FAILURE, EXIT_USAGE
 from ..output import emit, json_enabled
 from .common import (
     _CONFIG_OPT,
     _DB_TYPE_OPT,
     _DOCKER_OPT,
     _JSON_OPT,
+    _choose_backup_dirs,
     _enable_json,
     _engine_cfgs,
     _fail,
@@ -170,6 +171,27 @@ def verify(
                 help="Restore the newest full backup per database into a throwaway database and sanity-check it.",
             ),
         ] = False,
+        directory: Annotated[
+            list[Path],
+            typer.Option(
+                "--dir", "-D",
+                help="Backup folder to verify instead of BASE_DIR (repeatable). With RESTORE_DIRS set, a terminal "
+                     "run asks which folder(s) to verify.",
+            ),
+        ] = [],
+        missing: Annotated[
+            bool,
+            typer.Option(
+                "--missing",
+                help="Check what is absent instead of what is corrupt: databases with no backup (or a stale one), "
+                     "missing manifests, empty files, and incremental chains without their base or increments.",
+            ),
+        ] = False,
+        max_age: Annotated[
+            str,
+            typer.Option("--max-age", help="With --missing: warn when a database's newest backup is older than this "
+                                           "(e.g. 36h, 2d; 0 = never)."),
+        ] = "2d",
         db_type: Annotated[str | None, _DB_TYPE_OPT] = None,
         as_json: Annotated[bool, _JSON_OPT] = False,
         config_file: Annotated[Path | None, _CONFIG_OPT] = None,
@@ -179,34 +201,65 @@ def verify(
     Checks each artifact under BASE_DIR: gzip/zip integrity, SQL headers,
     SQL Server backup headers, and — when pg_restore is available — the
     PostgreSQL table of contents. Exits non-zero if any artifact fails.
+    --missing looks for what is absent instead (exit 3 when something is).
     """
     from ..verify import run_verify
 
     _enable_json(as_json)
     _validate_db_type(db_type)
+    if missing:
+        from ..completeness import run_missing
+        from ..config import parse_duration
+
+        try:
+            age = parse_duration(max_age) if max_age.strip() not in ("0", "") else 0
+        except ValueError as exc:
+            _fail(f"--max-age: {exc}", EXIT_USAGE)
+        cfg = _choose_cfg(config_file, engine or db_type, interactive=not as_json, loader=load_config)
+        code = 0
+        for here in _each_location(cfg, directory):
+            code = run_missing(here, databases=list(databases) or None, max_age=age) or code
+        if code:
+            raise typer.Exit(code=code)
+        return
     if restore_test:
         from ..restoretest import run_restore_test
 
         cfg = _choose_cfg(config_file, engine or db_type, interactive=not as_json, loader=load_config)
-        code = run_restore_test(cfg, database=databases[0] if databases else None)
+        code = run_restore_test(cfg, database=list(databases) or None)
         if code:
             raise typer.Exit(code=code)
         return
     cfg = load_config(config_file, db_type_override=db_type)
     if engine:
         _validate_db_type(engine)
-    code = run_verify(
-        cfg,
-        engine=engine,
-        project=project,
-        database=databases[0] if databases else None,
-        latest_only=latest,
-        checksum=checksum,
-        deep=deep,
-        parallel=parallel,
-    )
+    code = 0
+    for here in _each_location(cfg, directory):
+        code = run_verify(
+            here,
+            engine=engine,
+            project=project,
+            database=list(databases) or None,
+            latest_only=latest,
+            checksum=checksum,
+            deep=deep,
+            parallel=parallel,
+        ) or code
     if code:
         raise typer.Exit(code=code)
+
+
+def _each_location(cfg, directory: list[Path]):
+    """One config per backup folder to check: the --dir values, else BASE_DIR or the one folder picked on a terminal."""
+    import dataclasses
+
+    locations = _choose_backup_dirs(cfg, directory or None, question="Which backup folder should be verified?")
+    if len(locations) > 1 and json_enabled():
+        _fail("--json works with a single backup folder; pass one --dir.", EXIT_USAGE)
+    for loc in locations:
+        if len(locations) > 1 and not json_enabled():
+            console.print(f"\n[bold cyan]═══ {loc} ═══[/]")
+        yield dataclasses.replace(cfg, base_dir=str(loc))
 
 
 def test_connection(

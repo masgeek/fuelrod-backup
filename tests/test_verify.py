@@ -261,3 +261,138 @@ class TestRunVerify:
         empty.base_dir = ""
         with pytest.raises(SystemExit):
             run_verify(empty)
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+#  Choosing the folder to verify
+# ──────────────────────────────────────────────────────────────────────────────
+
+class TestVerifyLocations:
+    def _folders(self, tmp_path):
+        good, other = tmp_path / "good", tmp_path / "other"
+        _touch(good / "p" / "mariadb" / "app" / "a.sql", b"-- dump\nSELECT 1;\n")
+        _touch(other / "p" / "mariadb" / "app" / "b.zip", b"PK\x03\x04 broken")
+        return good, other
+
+    _NO_PROMPT = object()
+
+    def _run(self, monkeypatch, cfg, args, picked=_NO_PROMPT):
+        from typer.testing import CliRunner
+
+        from fuelrod_backup import cli
+
+        monkeypatch.setattr("fuelrod_backup.commands.status.load_config", lambda *a, **k: cfg)
+        if picked is not self._NO_PROMPT:
+            from fuelrod_backup import prompt as q
+
+            monkeypatch.setattr("fuelrod_backup.commands.common._stdin_is_tty", lambda: True)
+            seen = {}
+
+            def select(message, choices, default=None):
+                seen["choices"] = [c.value for c in choices]
+                seen["default"] = default
+                return type("A", (), {"ask": staticmethod(lambda: picked)})()
+
+            def no_checkbox(*a, **k):
+                raise AssertionError("the folder prompt must be single-select")
+
+            monkeypatch.setattr(q, "select", select)
+            monkeypatch.setattr(q, "checkbox", no_checkbox)
+            monkeypatch.setattr(q, "Choice", lambda title, value=None: type("C", (), {"value": value})())
+            self.seen = seen
+        return CliRunner().invoke(cli.app, ["verify", *args])
+
+    def test_dir_picks_the_folder_and_repeats_check_each_one(self, tmp_path, monkeypatch):
+        good, other = self._folders(tmp_path)
+        cfg = _cfg(good)
+        assert self._run(monkeypatch, cfg, ["--dir", str(other)]).exit_code == 3
+        assert self._run(monkeypatch, cfg, ["--dir", str(good)]).exit_code == 0
+        both = self._run(monkeypatch, cfg, ["--dir", str(good), "--dir", str(other)])
+        flat = "".join(both.output.split())  # the console wraps long paths
+        assert both.exit_code == 3 and str(good) in flat and str(other) in flat
+
+    def test_a_missing_folder_is_refused(self, tmp_path, monkeypatch):
+        good, _other = self._folders(tmp_path)
+        result = self._run(monkeypatch, _cfg(good), ["--dir", str(tmp_path / "nope")])
+        assert result.exit_code == 1 and "not found" in result.output
+
+    def test_json_needs_a_single_folder(self, tmp_path, monkeypatch):
+        good, other = self._folders(tmp_path)
+        monkeypatch.setattr("fuelrod_backup.commands.status._enable_json", lambda *a, **k: None)
+        monkeypatch.setattr("fuelrod_backup.commands.common.json_enabled", lambda: True)
+        monkeypatch.setattr("fuelrod_backup.commands.status.json_enabled", lambda: True)
+        result = self._run(monkeypatch, _cfg(good), ["--json", "--dir", str(good), "--dir", str(other)])
+        assert result.exit_code == 2
+
+    def test_a_terminal_run_asks_which_restore_folder_to_verify(self, tmp_path, monkeypatch):
+        good, other = self._folders(tmp_path)
+        cfg = _cfg(good)
+        cfg.restore_dirs = [str(other), "gdrive:backups"]
+        result = self._run(monkeypatch, cfg, [], picked=str(other))
+        assert result.exit_code == 3, result.output
+        assert self.seen["choices"] == [str(good), str(other)], "remotes are never offered"
+        assert self.seen["default"] == str(good), "BASE_DIR is preselected"
+        assert str(good) not in "".join(result.output.split()), "only the chosen folder is verified"
+
+        result = self._run(monkeypatch, cfg, [], picked=str(good))
+        assert result.exit_code == 0
+
+    def test_cancelling_the_folder_prompt_aborts(self, tmp_path, monkeypatch):
+        good, other = self._folders(tmp_path)
+        cfg = _cfg(good)
+        cfg.restore_dirs = [str(other)]
+        assert self._run(monkeypatch, cfg, [], picked=None).exit_code == 4
+
+    def test_no_question_without_a_terminal_or_with_dir(self, tmp_path, monkeypatch):
+        good, other = self._folders(tmp_path)
+        cfg = _cfg(good)
+        cfg.restore_dirs = [str(other)]
+        monkeypatch.setattr("fuelrod_backup.commands.common._stdin_is_tty", lambda: False)
+        assert self._run(monkeypatch, cfg, []).exit_code == 0  # BASE_DIR only
+
+
+class TestSeveralDatabases:
+    """`--db` is repeatable: every named database folder is checked, not just the first."""
+
+    def _tree(self, tmp_path):
+        for db in ("app", "crm", "other"):
+            _touch(tmp_path / "p" / "mariadb" / db / f"{db}.sql", b"-- dump\nSELECT 1;\n")
+        return tmp_path
+
+    def test_discover_accepts_a_list_a_string_or_nothing(self, tmp_path):
+        base = self._tree(tmp_path)
+        names = lambda **kw: sorted(p.stem for p in discover_artifacts(base, **kw))  # noqa: E731
+        assert names(database=["app", "crm"]) == ["app", "crm"]
+        assert names(database="app") == ["app"]
+        assert names(database=None) == ["app", "crm", "other"]
+        assert names(database=[]) == ["app", "crm", "other"]
+
+    def test_the_command_checks_every_named_database(self, tmp_path, monkeypatch):
+        from typer.testing import CliRunner
+
+        from fuelrod_backup import cli
+
+        base = self._tree(tmp_path)
+        _touch(base / "p" / "mariadb" / "crm" / "bad.zip", b"PK\x03\x04 broken")
+        monkeypatch.setattr("fuelrod_backup.commands.status.load_config", lambda *a, **k: _cfg(base))
+        first_only = CliRunner().invoke(cli.app, ["verify", "-d", "app"])
+        both = CliRunner().invoke(cli.app, ["verify", "-d", "app", "-d", "crm"])
+        assert first_only.exit_code == 0
+        assert both.exit_code == 3, "crm is the second --db and holds the broken archive"
+        assert "other.sql" not in both.output
+
+    def test_restore_test_picks_every_named_database(self, tmp_path, monkeypatch):
+        from fuelrod_backup import restoretest
+
+        base = tmp_path
+        monkeypatch.setattr(
+            restoretest, "list_backups",
+            lambda base_dir, engines, database: [
+                type("E", (), {"database": d, "incremental": False, "file": f"{d}.sql"})()
+                for d in ("app", "crm", "other")
+            ],
+        )
+        assert sorted(restoretest._newest_full(str(base), "mariadb", ["app", "crm"])) == ["app", "crm"]
+        assert sorted(restoretest._newest_full(str(base), "mariadb", "crm")) == ["crm"]
+        assert sorted(restoretest._newest_full(str(base), "mariadb", None)) == ["app", "crm", "other"]
+

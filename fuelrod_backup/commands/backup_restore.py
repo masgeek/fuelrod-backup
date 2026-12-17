@@ -102,6 +102,14 @@ def backup(
                      "INCREMENTAL_SCHEMAS; tables in other schemas are captured by full backups only.",
             ),
         ] = [],
+        full: Annotated[
+            bool,
+            typer.Option(
+                "--full",
+                help="Start a new incremental chain: every incremental database in this run gets a full dump "
+                     "instead of an increment, and its old chain is retired. Narrow it with --db.",
+            ),
+        ] = False,
         dry_run: Annotated[
             bool,
             typer.Option(
@@ -128,7 +136,7 @@ def backup(
     if dry_run:
         _backup_dry_run(
             config_file, db_type, list(databases), exclude_db, incremental_db, incremental_schema,
-            replace_within, replace, use_docker,
+            replace_within, replace, use_docker, full,
         )
         return
     if all_engines:
@@ -138,6 +146,7 @@ def backup(
             _apply_incremental_dbs(cfg, incremental_db, incremental_schema)
             cfg.exclude_databases_cli = list(dict.fromkeys(exclude_db))
             _apply_replace_window(cfg, replace_within, replace)
+            _apply_force_full(cfg, full)
         if encrypt is not None:
             for c in configs:
                 c.encrypt = encrypt
@@ -156,6 +165,7 @@ def backup(
     _apply_incremental_dbs(cfg, incremental_db, incremental_schema)
     cfg.exclude_databases_cli = list(dict.fromkeys(exclude_db))
     _apply_replace_window(cfg, replace_within, replace)
+    _apply_force_full(cfg, full)
     if encrypt is not None:
         cfg.encrypt = encrypt
     run_backup(
@@ -423,9 +433,16 @@ def _apply_incremental_dbs(cfg, names: list[str], schemas: list[str] | None = No
         cfg.incremental_schema_map = {}  # the flag applies to every database, whatever the config says per database
 
 
+def _apply_force_full(cfg, full: bool) -> None:
+    """--full: incremental databases start a new chain with a full dump (other databases are always full)."""
+    cfg.force_full = bool(full)
+    if full and not cfg.incremental:
+        console.print(f"[dim]--full: incremental backups are off for {cfg.db_type.value}, every backup is full.[/]")
+
+
 def _backup_dry_run(
     config_file, db_type, databases, exclude_db, incremental_db, incremental_schema,
-    replace_within, replace, use_docker,
+    replace_within, replace, use_docker, full=False,
 ) -> None:
     """`backup --dry-run`: the plan for every configured engine (or just --db-type), nothing changed."""
     from ..adapters import get_adapter
@@ -441,6 +458,7 @@ def _backup_dry_run(
         _apply_incremental_dbs(cfg, incremental_db, incremental_schema)
         cfg.exclude_databases_cli = list(dict.fromkeys(exclude_db))
         _apply_replace_window(cfg, replace_within, replace)
+        cfg.force_full = bool(full)
         try:
             results.append(plan_engine(cfg, get_adapter(cfg), databases or None))
         except Exception as exc:  # noqa: BLE001 — one unreachable engine must not hide the others
