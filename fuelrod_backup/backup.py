@@ -11,7 +11,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from rich.console import Console
@@ -23,7 +23,7 @@ from . import prompt as questionary
 from .adapters import get_adapter
 from .adapters.base import DbAdapter, IncrementalUnavailable
 from .catalog import size_anomaly
-from .config import Config
+from .config import WEEKDAYS, Config
 from .crypto import CryptoError, encrypt_file, validate_config
 from .fileutil import human_size
 from .lock import LockError, run_lock
@@ -168,6 +168,103 @@ def _chain_depth(db_dir: Path, base_name: str, state: dict | None = None) -> int
     return sum(1 for p in _increment_files(db_dir) if p.stat().st_mtime > base_mtime)
 
 
+def _full_dumps(db_dir: Path) -> list[Path]:
+    """Every full dump in *db_dir* (not an increment, not a manifest), oldest first."""
+    return sorted(
+        (
+            p for p in db_dir.iterdir()
+            if p.is_file() and _INCREMENT_SUFFIX + "." not in p.name and not p.name.startswith("manifest_")
+            and p.name.endswith(_DUMP_PATTERNS_SUFFIXES)
+        ),
+        key=lambda p: (p.stat().st_mtime, p.name),
+    )
+
+
+def list_chains(db_dir: Path) -> list[tuple[Path, list[Path]]]:
+    """
+    The full chains of *db_dir*, newest first, as ``(full dump, its increments)``.
+
+    An increment belongs to the newest full dump taken before it, so a chain ends where the next full dump begins.
+    """
+    if not db_dir.is_dir():
+        return []
+    fulls = _full_dumps(db_dir)
+    increments = _increment_files(db_dir)
+    chains: list[tuple[Path, list[Path]]] = []
+    for i, base in enumerate(fulls):
+        start = base.stat().st_mtime
+        end = fulls[i + 1].stat().st_mtime if i + 1 < len(fulls) else float("inf")
+        chains.append((base, [p for p in increments if start < p.stat().st_mtime < end]))
+    return chains[::-1]
+
+
+def _chain_start(db_dir: Path, base_name: str, state: dict | None) -> datetime | None:
+    """When the chain's full dump was taken: the state's timestamp, else the file's mtime."""
+    stamp = (state or {}).get("timestamp")
+    if isinstance(stamp, str):
+        try:
+            return datetime.strptime(stamp, "%Y%m%d_%H%M%S")
+        except ValueError:
+            pass
+    base = db_dir / base_name
+    return datetime.fromtimestamp(base.stat().st_mtime) if base.is_file() else None
+
+
+def full_day_due(cfg: Config, db_dir: Path, base_name: str, state: dict | None, now: datetime | None = None) -> bool:
+    """
+    True when INCREMENTAL_FULL_DAY has come round since the chain's full dump was taken.
+
+    The first backup on or after the chosen weekday starts a new chain, so a missed day only delays the full
+    dump to the next run. False when the setting is blank or the chain's age is unknown.
+    """
+    if not cfg.incremental_full_day:
+        return False
+    started = _chain_start(db_dir, base_name, state)
+    if started is None:
+        return False
+    now = now or datetime.now()
+    target = WEEKDAYS.index(cfg.incremental_full_day)
+    last = (now - timedelta(days=(now.weekday() - target) % 7)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return started < last
+
+
+def chain_expired(cfg: Config, db_dir: Path, base_name: str, state: dict | None, now: datetime | None = None) -> str:
+    """Why the current chain must end (so the next backup is a full dump), or '' when it can take another increment."""
+    if cfg.incremental_full_day:
+        if full_day_due(cfg, db_dir, base_name, state, now):
+            return f"{cfg.incremental_full_day} has come round since the last full dump"
+        return ""
+    depth = _chain_depth(db_dir, base_name, state)
+    if depth >= cfg.incremental_keep:
+        return f"the chain is full ({depth}/{cfg.incremental_keep} increments)"
+    return ""
+
+
+def retire_chains(db_dir: Path, new_base: Path, keep_chains: int) -> list[Path]:
+    """
+    After a new full dump: delete the chains older than the newest *keep_chains*, each whole
+    (full dump, increments, manifest).
+
+    With 1 (the default) only the increments older than the new full dump go; the old full dumps are left to the
+    normal retention. Returns the removed paths.
+    """
+    if keep_chains <= 1:
+        return prune_obsolete_increments(db_dir, new_base)
+    from .purge import _stamp
+
+    removed: list[Path] = []
+    for base, increments in list_chains(db_dir)[keep_chains:]:
+        stamp = _stamp(base)
+        doomed = [*increments, base, *(db_dir.glob(f"manifest_{stamp}.txt") if stamp else [])]
+        for path in doomed:
+            try:
+                path.unlink()
+            except OSError:
+                continue
+            removed.append(path)
+    return removed
+
+
 def prune_incremental(
     db_dir: Path,
     keep: int,
@@ -225,8 +322,13 @@ def _protected_bases(backup_dir: Path) -> set[str]:
     return protected
 
 
-def _active_chain_files(backup_dir: Path) -> set[str]:
-    """Base *and* increment file names of every live incremental chain."""
+def _active_chain_files(backup_dir: Path, keep_chains: int = 1) -> set[str]:
+    """
+    Base *and* increment file names of every live incremental chain.
+
+    With *keep_chains* above 1 the newest chains of each database count as live too, so retention and purge
+    leave the whole of them alone (INCREMENTAL_KEEP_CHAINS).
+    """
     protected: set[str] = set()
     if not backup_dir.is_dir():
         return protected
@@ -239,6 +341,10 @@ def _active_chain_files(backup_dir: Path) -> set[str]:
             continue
         protected.add(base)
         protected.update(n for n in state.get("increments", []) if isinstance(n, str))
+        if keep_chains > 1:
+            for older_base, older_increments in list_chains(state_path.parent)[:keep_chains]:
+                protected.add(older_base.name)
+                protected.update(p.name for p in older_increments)
         base_path = state_path.parent / base
         if not base_path.is_file():
             continue  # the base is only on a destination: the state's own list names the increments
@@ -260,6 +366,11 @@ def incremental_candidates(db_dir: Path, base_file: Path) -> list[Path]:
     state = _load_incremental_state(db_dir)
     if state is not None:
         if state.get("base") != base_file.name:
+            # A superseded chain kept by INCREMENTAL_KEEP_CHAINS: its increments are the ones taken before the
+            # next full dump.
+            for base, increments in list_chains(db_dir):
+                if base == base_file:
+                    return increments
             return []
     elif (db_dir / _STATE_FILE).is_file():
         # A sidecar exists but is unreadable or points at a vanished base: the
@@ -571,15 +682,16 @@ def _plan_chain(
                         f"  [dim]-[/] {db} [dim]— no table changes since the last backup[/]"
                     )
                 return None
-            if _chain_depth(db_dir, base_name or "", state) >= cfg.incremental_keep:
+            if chain_expired(cfg, db_dir, base_name or "", state):
                 # Each increment only holds what changed since the run before it, so none of them can be
-                # dropped without losing changes: the chain is capped and the next full backup replaces it.
+                # dropped without losing changes: the chain ends (by length, or on INCREMENTAL_FULL_DAY) and the
+                # next full backup starts a new one.
                 state = None
                 base_name = None
                 tables = None
         elif (
             not base_name
-            or _chain_depth(db_dir, base_name, state) >= cfg.incremental_keep
+            or chain_expired(cfg, db_dir, base_name, state)
             or not adapter.can_incremental(db, state)
         ):
             # No usable chain: start a fresh one with a full dump.
@@ -742,7 +854,7 @@ def _record_chain_state(
         }
         new_state.update(state_extra)
         _save_incremental_state(db_dir, new_state)
-        prune_obsolete_increments(db_dir, dump_file)
+        retire_chains(db_dir, dump_file, cfg.incremental_keep_chains)
     else:
         # The engine cannot support increments (e.g. binlog disabled):
         # drop any stale sidecar and orphaned increments so the next run
@@ -810,7 +922,9 @@ def _backup_one(
         _record_chain_state(db, cfg, adapter, db_dir, dump_file, plan, kind, timestamp, state_extra)
 
     if cfg.replace_window > 0 and not plan.is_increment:
-        gone = _replace_recent(db_dir, dump_file, cfg.replace_window, _active_chain_files(db_dir))
+        gone = _replace_recent(
+            db_dir, dump_file, cfg.replace_window, _active_chain_files(db_dir, cfg.incremental_keep_chains),
+        )
         replaced = [p for p in gone if not p.name.startswith("manifest_")]
         if replaced and task_id is None and not json_enabled():
             window = _human_interval(cfg.replace_window)
@@ -883,7 +997,7 @@ def _cleanup_cfg(cfg: Config) -> None:
     """Retention for one engine: KEEP_LAST, else the RETENTION profile, else KEEP_DAYS."""
     base = str(cfg.backup_dir)
     # Keep every file of a live chain: an increment is useless without its base.
-    protect = _active_chain_files(Path(base))
+    protect = _active_chain_files(Path(base), cfg.incremental_keep_chains)
     if cfg.keep_last > 0:
         _prune_newest(base, cfg.keep_last, protect)
         return
