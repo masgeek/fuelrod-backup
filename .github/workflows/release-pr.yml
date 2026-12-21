@@ -64,7 +64,7 @@ jobs:
 
       - name: Create pull request
         if: steps.fresh.outputs.current == 'true'
-        uses: devops-infra/action-pull-request@v1.4.0
+        uses: devops-infra/action-pull-request@v1.4.1
         with:
           github_token: ${{ steps.app-token.outputs.token }}
           title: ${{ steps.title.outputs.text }}
