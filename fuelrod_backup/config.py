@@ -48,6 +48,8 @@ class Config:
     # the base dump is kept until a new chain supersedes it.
     incremental: bool = False
     incremental_keep: int = 5
+    incremental_full_day: str = ""  # INCREMENTAL_FULL_DAY: weekday that starts a new full chain (blank = by length)
+    incremental_keep_chains: int = 1  # INCREMENTAL_KEEP_CHAINS: full chains (full dump + increments) kept
     incremental_min_size: int = 400 * 1024 * 1024  # INCREMENTAL_MIN_SIZE (bytes): big schemas are candidates
     incremental_databases: list[str] = field(default_factory=list)  # empty = every database
     incremental_schemas: list[str] = field(default_factory=list)  # PostgreSQL: empty = every schema
@@ -240,6 +242,8 @@ def split_globs(text: str) -> list[str]:
 
 
 DEFAULT_REPLACE_WINDOW = "15m"
+# Weekday names INCREMENTAL_FULL_DAY accepts, Monday first (index = datetime.weekday()).
+WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 
 
 def _parse_min_size(text: str) -> int:
@@ -357,6 +361,12 @@ def _load_incremental(cfg: Config, get) -> None:
         cfg.incremental_keep = int(get("INCREMENTAL_KEEP", "5"))
     except ValueError:
         cfg.incremental_keep = 5
+    day = get("INCREMENTAL_FULL_DAY", "").strip().lower()
+    cfg.incremental_full_day = day if day in WEEKDAYS else ""
+    try:
+        cfg.incremental_keep_chains = max(1, int(get("INCREMENTAL_KEEP_CHAINS", "1")))
+    except ValueError:
+        cfg.incremental_keep_chains = 1
     try:
         cfg.incremental_schemas = parse_db_list(get("INCREMENTAL_SCHEMAS", ""))
     except ValueError:

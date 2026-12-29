@@ -725,9 +725,13 @@ class TestIncrementalInit:
             def checkbox(*_a, **_k):
                 return _Ask(["app"])
 
+            @staticmethod
+            def select(*_a, **_k):
+                return _Ask("none")  # INCREMENTAL_FULL_DAY: no weekly full dump
+
         import fuelrod_backup.prompt as prompt_mod
 
-        for name in ("Choice", "confirm", "text", "checkbox"):
+        for name in ("Choice", "confirm", "text", "checkbox", "select"):
             monkeypatch.setattr(prompt_mod, name, getattr(_Q, name), raising=False)
         monkeypatch.setattr(
             "fuelrod_backup.commands.init_focused.load_config", lambda *a, **k: _cfg(tmp_path, DbType.POSTGRES),

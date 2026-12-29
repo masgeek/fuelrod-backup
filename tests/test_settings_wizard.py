@@ -284,7 +284,8 @@ class TestFocusedInitCommands:
                 owners.setdefault(key, []).append(f"init {name}")
         dedicated = {  # asked by their own interactive flow rather than the generic per-feature loop
             "INCREMENTAL": "init incremental", "INCREMENTAL_KEEP": "init incremental",
-            "INCREMENTAL_MIN_SIZE": "init incremental",
+            "INCREMENTAL_MIN_SIZE": "init incremental", "INCREMENTAL_FULL_DAY": "init incremental",
+            "INCREMENTAL_KEEP_CHAINS": "init incremental",
             "INCREMENTAL_DATABASES": "init incremental", "BACKUP_DATABASES": "init databases",
             "INCREMENTAL_SCHEMAS": "init incremental", "MYSQL_BINLOG_CMD": "init incremental",
             "INCREMENTAL_DB_SCHEMAS": "init incremental", "BACKUP_EXCLUDE_DATABASES": "init databases",

@@ -187,6 +187,11 @@ MSSQL_BACKUP_DIR=/var/opt/mssql/backups
 # `incremental scan`:
 # INCREMENTAL_MIN_SIZE=400M
 # INCREMENTAL_KEEP=5
+# Weekday that starts a new full chain (none = a new chain every INCREMENTAL_KEEP increments). With it set the
+# first backup on or after that day is a full dump and the other days are increments; INCREMENTAL_KEEP is ignored.
+# INCREMENTAL_FULL_DAY=sunday
+# Full chains (full dump + its increments) kept restorable; older chains are deleted whole, even when unpushed.
+# INCREMENTAL_KEEP_CHAINS=2
 # Limit incremental backups to these databases (JSON list; blank = every database).
 # Other databases get a full dump each run. `fuelrod-backup init --section backup` maintains it.
 # INCREMENTAL_DATABASES=["app","crm"]

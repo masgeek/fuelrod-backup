@@ -169,7 +169,17 @@ SETTINGS: tuple[Setting, ...] = (
     S("INCREMENTAL_MIN_SIZE", "backup", "size", "400M",
       "Schemas (PostgreSQL) or databases (MariaDB, SQL Server) at least this big are suggested for incremental "
       "backups by `incremental scan` (e.g. 400M, 2G)", depends_on=("INCREMENTAL", "true"), validate=_check_size),
-    S("INCREMENTAL_KEEP", "backup", "int", "5", "Incremental dumps to keep per base", minimum=1,
+    S("INCREMENTAL_KEEP", "backup", "int", "5",
+      "Increments allowed on one full dump before the next backup starts a new chain "
+      "(ignored when INCREMENTAL_FULL_DAY is set)", minimum=1, depends_on=("INCREMENTAL", "true")),
+    S("INCREMENTAL_FULL_DAY", "backup", "choice", "none",
+      "Weekday that starts a new full chain: the first backup on or after it is a full dump and every other "
+      "day is an increment (none = start a new chain every INCREMENTAL_KEEP increments)",
+      ("none", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"),
+      depends_on=("INCREMENTAL", "true")),
+    S("INCREMENTAL_KEEP_CHAINS", "backup", "int", "1",
+      "Full chains (a full dump plus its increments) to keep restorable; older chains are deleted whole, "
+      "even when not pushed (1 = only the newest chain keeps its increments)", minimum=1,
       depends_on=("INCREMENTAL", "true")),
     S("BACKUP_EXCLUDE_DATABASES", "backup", "jsonlist", "",
       'DB_TYPE engine: databases that are never backed up, a JSON list such as ["scratch","test"]; they are '

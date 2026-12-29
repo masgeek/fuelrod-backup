@@ -35,10 +35,10 @@ def plan_database(db: str, cfg: Config, adapter: DbAdapter) -> PlanRow:
     """Mirror of the decisions `_backup_one` makes, with no dump, no state change and no file written."""
     from .backup import (
         _active_chain_files,
-        _chain_depth,
         _load_incremental_state,
         _replaceable,
         _validate_path_component,
+        chain_expired,
         changed_tables,
         tracked_signature,
     )
@@ -57,7 +57,9 @@ def plan_database(db: str, cfg: Config, adapter: DbAdapter) -> PlanRow:
     def full(reason: str) -> PlanRow:
         row = PlanRow(db, FULL, reason)
         if cfg.replace_window > 0:
-            gone = _replaceable(db_dir, time.time(), cfg.replace_window, _active_chain_files(db_dir))
+            gone = _replaceable(
+                db_dir, time.time(), cfg.replace_window, _active_chain_files(db_dir, cfg.incremental_keep_chains),
+            )
             row.replaces = sorted(p.name for p in gone)
         return row
 
@@ -83,16 +85,15 @@ def plan_database(db: str, cfg: Config, adapter: DbAdapter) -> PlanRow:
 
     base = str(state.get("base") or "")
     note = " (chain state from the push destination)" if from_remote else ""
-    depth = _chain_depth(db_dir, base, state)
     if kind == "tables":
         changed = changed_tables(state.get("signature", {}), tracked_signature(adapter, db, cfg))
         if not changed:
             return PlanRow(db, SKIP, f"no table changes since {base}{note}")
-        if depth >= cfg.incremental_keep:
-            return full(f"full dump (the chain has {depth}/{cfg.incremental_keep} increments: starts a new one){note}")
+        if why := chain_expired(cfg, db_dir, base, state):
+            return full(f"full dump ({why}; starts a new chain){note}")
         return PlanRow(db, INCREMENT, f"{len(changed)} changed table(s) on {base}{note}", tables=sorted(changed))
-    if not base or depth >= cfg.incremental_keep:
-        return full(f"full dump (the chain has {depth}/{cfg.incremental_keep} increments: starts a new one){note}")
+    if not base or (why := chain_expired(cfg, db_dir, base, state)):
+        return full(f"full dump ({why or 'no base'}; starts a new chain){note}")
     if not adapter.can_incremental(db, state):
         return full("full dump (the base can no longer be extended on the server)")
     if not adapter.incremental_pending(db, state):

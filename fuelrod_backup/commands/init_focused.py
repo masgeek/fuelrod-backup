@@ -124,7 +124,8 @@ def incremental_init(
 ) -> None:
     """Configure incremental backups: on/off, chain length, the binary-log reader and which databases use them.
 
-    Merges INCREMENTAL, INCREMENTAL_KEEP and MYSQL_BINLOG_CMD (default mariadb-binlog), then asks per engine
+    Merges INCREMENTAL, INCREMENTAL_KEEP, INCREMENTAL_FULL_DAY (weekly full dump), INCREMENTAL_KEEP_CHAINS and
+    MYSQL_BINLOG_CMD (default mariadb-binlog), then asks per engine
     which databases use increments (INCREMENTAL_DATABASES for the DB_TYPE engine, PG_ / MY_ / MS_INCREMENTAL_DATABASES
     for the others). For PostgreSQL it also asks which schemas are tracked (INCREMENTAL_SCHEMAS).
     """
@@ -137,7 +138,10 @@ def incremental_init(
     output = output.resolve()
     _run_advanced(
         q, output, ["backup"],
-        only_keys={"INCREMENTAL", "INCREMENTAL_KEEP", "INCREMENTAL_MIN_SIZE", "MYSQL_BINLOG_CMD"}, db_type=db_type,
+        only_keys={
+            "INCREMENTAL", "INCREMENTAL_KEEP", "INCREMENTAL_FULL_DAY", "INCREMENTAL_KEEP_CHAINS",
+            "INCREMENTAL_MIN_SIZE", "MYSQL_BINLOG_CMD",
+        }, db_type=db_type,
     )
     _configure_engine_lists(q, output, "INCREMENTAL_DATABASES", db_type)
     _configure_incremental_schemas(q, output, db_type)

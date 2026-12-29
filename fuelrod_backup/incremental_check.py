@@ -67,7 +67,7 @@ def _read_state(db_dir: Path) -> tuple[dict | None, str | None]:
 
 def check_database(cfg: Config, adapter: DbAdapter, database: str, prerequisites_ok: bool) -> DbReadiness:
     """Readiness of one database for the next ``backup`` run."""
-    from .backup import _chain_depth, changed_tables, tracked_signature
+    from .backup import _chain_depth, chain_expired, changed_tables, tracked_signature
 
     if not cfg.incremental:
         return DbReadiness(database, DISABLED, "full", "INCREMENTAL is false")
@@ -93,11 +93,9 @@ def check_database(cfg: Config, adapter: DbAdapter, database: str, prerequisites
             changed = changed_tables(state.get("signature", {}), tracked_signature(adapter, database, cfg))
         except Exception as exc:  # noqa: BLE001 — report it, do not crash the whole check
             return DbReadiness(database, BLOCKED, "full", f"could not read table change counters: {exc}", **common)
-        if changed and depth >= cfg.incremental_keep:
+        if changed and (why := chain_expired(cfg, db_dir, base, state)):
             return DbReadiness(
-                database, NEEDS_FULL, "full",
-                f"the chain is full ({depth}/{cfg.incremental_keep} increments): the next run starts a new one",
-                **common,
+                database, NEEDS_FULL, "full", f"{why}: the next run starts a new chain", **common,
             )
         if changed:
             return DbReadiness(
@@ -106,10 +104,9 @@ def check_database(cfg: Config, adapter: DbAdapter, database: str, prerequisites
             )
         return DbReadiness(database, READY, "skip (nothing changed)", f"no table changes since {base}", **common)
 
-    if depth >= cfg.incremental_keep:
+    if why := chain_expired(cfg, db_dir, base, state):
         return DbReadiness(
-            database, NEEDS_FULL, "full",
-            f"the chain is full ({depth}/{cfg.incremental_keep} increments): the next run starts a new one", **common,
+            database, NEEDS_FULL, "full", f"{why}: the next run starts a new chain", **common,
         )
     try:
         possible = adapter.can_incremental(database, state)
@@ -125,7 +122,8 @@ def check_database(cfg: Config, adapter: DbAdapter, database: str, prerequisites
     except Exception as exc:  # noqa: BLE001
         return DbReadiness(database, BLOCKED, "full", f"could not read the server position: {exc}", **common)
     nxt = "increment" if pending else "skip (nothing changed)"
-    detail = f"{depth}/{cfg.incremental_keep} increments on {base}"
+    cap = "" if cfg.incremental_full_day else f"/{cfg.incremental_keep}"
+    detail = f"{depth}{cap} increments on {base}"
     return DbReadiness(database, READY, nxt, detail, **common)
 
 
